@@ -1,0 +1,76 @@
+"""Qwen3-ASR (MLX) backend — wraps the `mlx-qwen3-asr` package.
+
+Serving is done by spawning `python -m mlx_qwen3_asr serve ...` using the SAME
+interpreter Mynah runs under (sys.executable). This guarantees the engine runs
+in our pinned 3.12 venv regardless of PATH — critical because the system python
+is 3.14 (no MLX wheels).
+
+Diarization is NOT available over HTTP (upstream: "offline only"); it is handled
+by the meeting CLI flow, not here.
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+
+from . import openai_asr
+from .base import ServeSpec, Transcript
+
+ENGINE_MODULE = "mlx_qwen3_asr"
+
+_HTTP_FEATURES = {"http", "context", "language"}
+
+
+class Qwen3MlxBackend:
+    id = "qwen3-mlx"
+
+    def serve(self, spec: ServeSpec, *, stdout, stderr) -> subprocess.Popen:
+        cmd = [
+            sys.executable,
+            "-m",
+            ENGINE_MODULE,
+            "serve",
+            "--host",
+            spec.host,
+            "--port",
+            str(spec.port),
+            "--api-key",
+            spec.api_key,
+            "--model",
+            spec.model_repo,
+            "--dtype",
+            spec.dtype,
+            *spec.extra_args,
+        ]
+        return subprocess.Popen(
+            cmd,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,  # own process group so we can signal cleanly
+        )
+
+    def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> bool:
+        return openai_asr.health(base_url, api_key, timeout=timeout)
+
+    def transcribe(
+        self,
+        base_url: str,
+        api_key: str,
+        audio_path: str,
+        *,
+        context: str | None = None,
+        response_format: str = "json",
+        timeout: float = 600.0,
+    ) -> Transcript:
+        return openai_asr.transcribe(
+            base_url,
+            api_key,
+            audio_path,
+            context=context,
+            response_format=response_format,
+            timeout=timeout,
+        )
+
+    def supports(self, feature: str) -> bool:
+        # diarize/timestamps exist in the engine but only via the offline CLI path
+        return feature in _HTTP_FEATURES

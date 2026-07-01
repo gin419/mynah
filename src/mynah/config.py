@@ -1,0 +1,212 @@
+"""Configuration: a single TOML file at ~/.mynah/config.toml.
+
+Read with stdlib tomllib (3.11+). Written on `init` from a template with a
+freshly minted api key. Parsing is tolerant: missing keys fall back to defaults
+so an older/partial config keeps working.
+"""
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+from . import paths
+from .keygen import new_api_key
+
+# ---- default cleanup prompts -------------------------------------------------
+
+DEFAULT_CLEANUP_PROMPT = (
+    "You are a transcript editor. The input is a raw speech-to-text transcript "
+    "that may mix Chinese and English. Remove filler words and interjections "
+    '(um, uh, "you know", 那个, 就是, and side remarks like "hold on, let me take '
+    'this call"), fix obvious typos and mis-recognitions, and add natural '
+    "punctuation. Preserve the speaker's original meaning and wording — do NOT "
+    "summarize or paraphrase. Keep the transcript's language(s) as-is. Return "
+    "only the cleaned transcript text."
+)
+
+DEFAULT_SUMMARY_PROMPT = (
+    "You are a meeting assistant. The input is a (possibly speaker-labelled) "
+    "transcript that may mix Chinese and English. Produce concise minutes: group "
+    "by topic/speaker, list decisions and action items. Reply in the transcript's "
+    "dominant language. Output only the minutes."
+)
+
+
+# ---- dataclasses -------------------------------------------------------------
+
+
+@dataclass
+class ServerCfg:
+    host: str = "127.0.0.1"
+    api_key: str = ""
+
+
+@dataclass
+class InstanceCfg:
+    role: str  # "dictation" | "meeting" (free-form; unique per instance)
+    engine: str = "qwen3-mlx"
+    model: str = "qwen3-asr-0.6b"  # registry id
+    port: int = 8765
+    dtype: str = "float16"
+    warmup: bool = False
+    enabled: bool = True
+
+    @property
+    def base_url(self) -> str:
+        # host filled at runtime by Config.instance_base_url; kept simple here
+        return f"http://127.0.0.1:{self.port}/v1"
+
+
+@dataclass
+class CleanupCfg:
+    backend: str = "lmstudio"  # "lmstudio" | "mlxlm" | "none"
+    endpoint: str = "http://127.0.0.1:1234/v1"
+    model: str = ""  # e.g. the model id loaded in LM Studio
+    timeout_s: int = 120
+    system_prompt: str = DEFAULT_CLEANUP_PROMPT
+    summary_prompt: str = DEFAULT_SUMMARY_PROMPT
+
+
+@dataclass
+class DiarizationCfg:
+    enabled: bool = False
+    token: str = ""  # PYANNOTE_AUTH_TOKEN; blank -> fall back to HF login token
+    model: str = "pyannote-diarization"
+
+
+@dataclass
+class PathsCfg:
+    hf_home: str = ""  # blank -> paths.default_hf_home()
+
+
+@dataclass
+class Config:
+    server: ServerCfg = field(default_factory=ServerCfg)
+    instances: list[InstanceCfg] = field(default_factory=list)
+    cleanup: CleanupCfg = field(default_factory=CleanupCfg)
+    diarization: DiarizationCfg = field(default_factory=DiarizationCfg)
+    paths: PathsCfg = field(default_factory=PathsCfg)
+
+    # -- helpers --
+    def enabled_instances(self) -> list[InstanceCfg]:
+        return [i for i in self.instances if i.enabled]
+
+    def instance_by_role(self, role: str) -> InstanceCfg | None:
+        for i in self.instances:
+            if i.role == role:
+                return i
+        return None
+
+    def base_url(self, inst: InstanceCfg) -> str:
+        return f"http://{self.server.host}:{inst.port}/v1"
+
+    def hf_home(self) -> Path:
+        return Path(self.paths.hf_home).expanduser() if self.paths.hf_home else paths.default_hf_home()
+
+
+def default_instances() -> list[InstanceCfg]:
+    return [
+        InstanceCfg(role="dictation", model="qwen3-asr-0.6b", port=8765, warmup=True),
+        InstanceCfg(role="meeting", model="qwen3-asr-1.7b", port=8766, warmup=False),
+    ]
+
+
+# ---- load / save -------------------------------------------------------------
+
+
+def exists() -> bool:
+    return paths.config_path().exists()
+
+
+def load() -> Config:
+    """Load config, filling defaults for anything missing. Raises if file absent."""
+    p = paths.config_path()
+    if not p.exists():
+        raise FileNotFoundError(f"No config at {p}. Run `mynah init` first.")
+    with p.open("rb") as fh:
+        data = tomllib.load(fh)
+
+    server = ServerCfg(**_pick(data.get("server", {}), ServerCfg))
+    cleanup = CleanupCfg(**_pick(data.get("cleanup", {}), CleanupCfg))
+    diar = DiarizationCfg(**_pick(data.get("diarization", {}), DiarizationCfg))
+    pth = PathsCfg(**_pick(data.get("paths", {}), PathsCfg))
+
+    instances: list[InstanceCfg] = []
+    for raw in data.get("instances", []):
+        if "role" not in raw:
+            continue
+        instances.append(InstanceCfg(**_pick(raw, InstanceCfg)))
+    if not instances:
+        instances = default_instances()
+
+    return Config(server=server, instances=instances, cleanup=cleanup, diarization=diar, paths=pth)
+
+
+def _pick(raw: dict, cls) -> dict:
+    """Keep only keys that are real fields of the dataclass (tolerant parsing)."""
+    fields = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+    return {k: v for k, v in raw.items() if k in fields}
+
+
+def init(force: bool = False) -> Config:
+    """Create ~/.mynah, write a default config with a fresh api key. Idempotent."""
+    paths.ensure_dirs()
+    p = paths.config_path()
+    if p.exists() and not force:
+        return load()
+    api_key = new_api_key()
+    p.write_text(render_default(api_key), encoding="utf-8")
+    p.chmod(0o600)
+    return load()
+
+
+def render_default(api_key: str) -> str:
+    """Render the default config.toml text (prompts inline as multi-line strings)."""
+    cu = CleanupCfg()
+    return f'''# Mynah configuration  (chmod 600 — contains your API key)
+# Docs: see README.md. Edit and run `mynah restart`.
+
+[server]
+host = "127.0.0.1"                 # loopback only; do not expose to the network
+api_key = "{api_key}"              # paste THIS into VoiceInk / MacWhisper
+
+# --- ASR engines: one running instance per model, on its own port -------------
+# Dictation = fast 0.6B (low latency). Meeting = accurate 1.7B.
+[[instances]]
+role    = "dictation"
+engine  = "qwen3-mlx"
+model   = "qwen3-asr-0.6b"         # registry id (see `mynah models list`)
+port    = 8765
+dtype   = "float16"
+warmup  = true                     # send a tiny clip on boot so the 1st word is instant
+enabled = true
+
+[[instances]]
+role    = "meeting"
+engine  = "qwen3-mlx"
+model   = "qwen3-asr-1.7b"
+port    = 8766
+dtype   = "float16"
+warmup  = false
+enabled = true
+
+# --- Cleanup LLM (optional, swappable) ----------------------------------------
+# backend: "lmstudio" (default) | "mlxlm" (headless mlx_lm.server) | "none"
+[cleanup]
+backend   = "lmstudio"
+endpoint  = "http://127.0.0.1:1234/v1"
+model     = ""                     # set to the model id you loaded in LM Studio
+timeout_s = 120
+system_prompt = """{cu.system_prompt}"""
+summary_prompt = """{cu.summary_prompt}"""
+
+# --- Speaker diarization (meeting CLI only; needs gated pyannote model) --------
+[diarization]
+enabled = false
+token   = ""                       # PYANNOTE_AUTH_TOKEN; blank -> use your HF login token
+model   = "pyannote-diarization"
+
+[paths]
+hf_home = ""                       # blank -> reuse ~/.cache/huggingface
+'''

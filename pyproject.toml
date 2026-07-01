@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mynah"
+version = "0.1.0"
+description = "Local, privacy-first voice backend for Apple Silicon: dual Qwen3-ASR engines (dictation + meetings), model management, swappable cleanup LLM, and diarized meeting transcription."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"   # exclude 3.14 until MLX/pyannote wheels land
+license = { text = "Apache-2.0" }
+authors = [{ name = "Mynah" }]
+keywords = ["asr", "speech-to-text", "mlx", "apple-silicon", "qwen3-asr", "voice-input", "local"]
+
+dependencies = [
+  "mlx-qwen3-asr[serve]>=0.3.5",
+  "huggingface_hub>=0.24",
+  "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+diarize = ["mlx-qwen3-asr[diarize]>=0.3.5"]
+aligner = ["mlx-qwen3-asr[aligner]>=0.3.5"]
+mic     = ["mlx-qwen3-asr[mic]>=0.3.5"]
+dev     = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+mynah = "mynah.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mynah"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/mynah/data/warmup_1s.wav" = "mynah/data/warmup_1s.wav"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"

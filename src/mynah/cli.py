@@ -1,0 +1,395 @@
+"""Mynah command-line interface.
+
+    mynah init | up | down | restart | status | logs
+    mynah models list | download | status
+    mynah transcribe <file> [--role --context --diarize -f --clean --summary -o]
+    mynah clean <textfile|-> [-o]
+    mynah doctor | install-launchd | uninstall-launchd | rotate-key
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import DISPLAY_NAME, PROJECT, __version__, config as config_mod, doctor, launchd, paths
+from .supervisor import state as sstate
+
+_SYM = {"PASS": "✓", "WARN": "!", "FAIL": "✗"}
+
+
+# ----------------------------------------------------------------------------- utils
+def _err(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+
+
+def _require_config() -> config_mod.Config:
+    if not config_mod.exists():
+        _err("no config found — run `mynah init` first")
+        raise SystemExit(2)
+    return config_mod.load()
+
+
+def _supervisor_running() -> tuple[bool, int | None]:
+    st = sstate.read()
+    if st and sstate.pid_alive(st.pid):
+        return True, st.pid
+    return False, None
+
+
+# ----------------------------------------------------------------------------- commands
+def cmd_init(args) -> int:
+    existed = config_mod.exists()
+    cfg = config_mod.init(force=args.force)
+    where = paths.config_path()
+    print(f"{DISPLAY_NAME} initialised.")
+    print(f"  config: {where}" + ("  (already existed)" if existed and not args.force else ""))
+    print(f"  home:   {paths.home()}")
+    print(f"  api key: {cfg.server.api_key}")
+    print("\nNext: `mynah models download --all` then `mynah doctor` then `mynah up`.")
+    return 0
+
+
+def cmd_up(args) -> int:
+    cfg = _require_config()
+    if launchd.is_installed():
+        r = launchd.plist  # module
+        res = r.kickstart(restart=True)
+        if res.returncode != 0 and res.stderr.strip():
+            _err(f"launchctl: {res.stderr.strip()}")
+        print("Service kickstarted via launchd. `mynah status` to watch it come up.")
+        return 0
+    # detached fallback (no launchd installed)
+    running, pid = _supervisor_running()
+    if running:
+        print(f"Supervisor already running (pid {pid}). Use `mynah restart`.")
+        return 0
+    paths.ensure_dirs()
+    log = (paths.log_dir() / "supervisor.log").open("ab", buffering=0)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", f"{PROJECT}.cli", "_supervise"],
+        stdout=log, stderr=log, start_new_session=True,
+    )
+    print(f"Supervisor started detached (pid {proc.pid}). `mynah status` to watch it.")
+    print("Tip: run `mynah install-launchd` to auto-start at login.")
+    return 0
+
+
+def cmd_down(args) -> int:
+    _require_config()
+    if launchd.is_installed():
+        launchd.plist.bootout()
+        print("Service stopped (launchd).")
+        return 0
+    running, pid = _supervisor_running()
+    if not running:
+        print("Supervisor not running.")
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print(f"Sent SIGTERM to supervisor (pid {pid}).")
+    except ProcessLookupError:
+        print("Supervisor already gone.")
+    return 0
+
+
+def cmd_restart(args) -> int:
+    cmd_down(args)
+    time.sleep(1.5)
+    return cmd_up(args)
+
+
+def cmd_status(args) -> int:
+    cfg = _require_config()
+    st = sstate.read()
+    running, pid = _supervisor_running()
+    print(f"{DISPLAY_NAME} {__version__}")
+    print(f"  supervisor: {'running pid ' + str(pid) if running else 'not running'}"
+          f"   launchd: {'installed' if launchd.is_installed() else 'not installed'}")
+    print(f"  api key:    {cfg.server.api_key}")
+    print()
+    from .backends import get_backend
+    for inst in cfg.enabled_instances():
+        base = cfg.base_url(inst)
+        healthy = get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0)
+        # merge live health with recorded state
+        recorded = ""
+        if st:
+            for i in st.instances:
+                if i.role == inst.role:
+                    recorded = f" state={i.status} restarts={i.restarts}"
+                    if i.last_error:
+                        recorded += f" note='{i.last_error}'"
+        mark = "UP  " if healthy else "DOWN"
+        print(f"  [{mark}] {inst.role:9s} {inst.model:20s} {base}{recorded}")
+    print()
+    _print_client_hints(cfg)
+    return 0
+
+
+def _print_client_hints(cfg: config_mod.Config) -> None:
+    dic = cfg.instance_by_role("dictation")
+    meet = cfg.instance_by_role("meeting")
+    print("Point your apps here (same api key above):")
+    if dic:
+        print(f"  VoiceInk  (full path)  API Endpoint: http://{cfg.server.host}:{dic.port}/v1/audio/transcriptions")
+    if meet:
+        print(f"  MacWhisper (root only) Base URL:     http://{cfg.server.host}:{meet.port}")
+    print("  Model Name (either app): any value works (e.g. 'whisper-1'); the server ignores it.")
+
+
+def cmd_logs(args) -> int:
+    _require_config()
+    role = args.role or "supervisor"
+    name = "supervisor.log" if role == "supervisor" else f"engine-{role}.log"
+    path = paths.log_dir() / name
+    if not path.exists():
+        _err(f"no log at {path}")
+        return 1
+    if args.follow:
+        os.execvp("tail", ["tail", "-n", str(args.lines), "-f", str(path)])
+    else:
+        subprocess.run(["tail", "-n", str(args.lines), str(path)])
+    return 0
+
+
+def cmd_models(args) -> int:
+    from .models import registry, status as model_status, download, GatedModelError, resolve_token
+    cfg = config_mod.load() if config_mod.exists() else None
+    hf = cfg.hf_home() if cfg else paths.default_hf_home()
+
+    if args.models_cmd in (None, "list", "status"):
+        print(f"{'ID':22s} {'ROLE':10s} {'QUANT':6s} {'SIZE':>7s}  STATUS")
+        for spec in registry.all_models():
+            st = model_status(spec, hf)
+            state = f"cached {st.on_disk_bytes/1e9:.1f}GB" if st.present else "missing"
+            gate = " (gated)" if spec.gated else ""
+            print(f"{spec.id:22s} {spec.role:10s} {spec.quant:6s} {spec.approx_gb:6.1f}G  {state}{gate}")
+        return 0
+
+    if args.models_cmd == "download":
+        specs = _select_download_specs(args, cfg)
+        if not specs:
+            _err("nothing to download (check id/--role/--all)")
+            return 1
+        token = resolve_token(cfg.diarization.token if cfg else None)
+        rc = 0
+        for spec in specs:
+            print(f"\n==> downloading {spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB)...")
+            try:
+                path = download(spec, hf, token=token if spec.gated else None)
+                print(f"    done: {path}")
+            except GatedModelError as exc:
+                _err(str(exc))
+                rc = 1
+            except Exception as exc:  # noqa: BLE001
+                _err(f"{spec.id}: {exc}")
+                rc = 1
+        return rc
+    return 0
+
+
+def _select_download_specs(args, cfg):
+    from .models import registry
+    if args.all:
+        # skip gated by default unless explicitly named / diarization enabled
+        want_gated = bool(cfg and cfg.diarization.enabled)
+        return [s for s in registry.all_models() if want_gated or not s.gated]
+    if args.role:
+        return registry.by_role(args.role)
+    if args.id:
+        try:
+            return [registry.get(args.id)]
+        except KeyError as exc:
+            _err(str(exc))
+            return []
+    # default: the models referenced by enabled instances
+    if cfg:
+        seen = []
+        for inst in cfg.enabled_instances():
+            try:
+                seen.append(registry.get(inst.model))
+            except KeyError:
+                pass
+        return seen
+    return []
+
+
+def cmd_transcribe(args) -> int:
+    cfg = _require_config()
+    from .meetings import transcribe_file
+    try:
+        result = transcribe_file(
+            cfg, args.audio,
+            role=args.role,
+            context=args.context,
+            diarize=args.diarize,
+            output_format=args.format,
+            output_dir=args.output_dir,
+            clean=args.clean,
+            summary=args.summary,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _err(str(exc))
+        return 1
+    if args.output_dir and not result.output_files:
+        outp = Path(args.output_dir).expanduser() / (Path(args.audio).stem + f".{args.format}")
+        outp.parent.mkdir(parents=True, exist_ok=True)
+        outp.write_text(result.text, encoding="utf-8")
+        print(f"wrote {outp}")
+    else:
+        sys.stdout.write(result.text if result.text.endswith("\n") else result.text + "\n")
+    if result.output_files:
+        print("files: " + ", ".join(result.output_files), file=sys.stderr)
+    return 0
+
+
+def cmd_clean(args) -> int:
+    cfg = _require_config()
+    from .cleanup import get_cleaner
+    text = sys.stdin.read() if args.input == "-" else Path(args.input).expanduser().read_text(encoding="utf-8")
+    cleaner = get_cleaner(cfg.cleanup)
+    if not cleaner.available():
+        _err(f"cleanup backend '{cfg.cleanup.backend}' not reachable at {cfg.cleanup.endpoint}")
+        return 1
+    out = cleaner.clean(text, mode="summary" if args.summary else "cleanup")
+    if args.output:
+        Path(args.output).expanduser().write_text(out, encoding="utf-8")
+        print(f"wrote {args.output}")
+    else:
+        sys.stdout.write(out + ("\n" if not out.endswith("\n") else ""))
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    checks = doctor.run_checks()
+    for c in checks:
+        print(f"  {_SYM.get(c.level, '?')} {c.level:4s} {c.name:24s} {c.detail}")
+    overall = doctor.summarize(checks)
+    print(f"\noverall: {_SYM.get(overall)} {overall}")
+    return 1 if overall == doctor.FAIL else 0
+
+
+def cmd_install_launchd(args) -> int:
+    _require_config()
+    p = launchd.install()
+    print(f"installed + loaded: {p}")
+    print("The service will start now and at every login. `mynah status` to verify.")
+    return 0
+
+
+def cmd_uninstall_launchd(args) -> int:
+    launchd.uninstall()
+    print("launchd agent unloaded + removed.")
+    return 0
+
+
+def cmd_rotate_key(args) -> int:
+    cfg = _require_config()
+    from .keygen import new_api_key
+    key = new_api_key()
+    # rewrite config preserving everything else: simplest safe path is regenerate default
+    # but we must keep user edits -> do a targeted text replace of the api_key line.
+    p = paths.config_path()
+    text = p.read_text(encoding="utf-8")
+    import re
+    new_text, n = re.subn(r'(?m)^(\s*api_key\s*=\s*)".*"', rf'\1"{key}"', text, count=1)
+    if n == 0:
+        _err("could not find api_key line to rotate; edit config.toml manually")
+        return 1
+    p.write_text(new_text, encoding="utf-8")
+    p.chmod(0o600)
+    print(f"new api key: {key}")
+    print("Update VoiceInk / MacWhisper, then `mynah restart`.")
+    return 0
+
+
+def cmd_supervise(args) -> int:
+    from .supervisor import supervise
+    return supervise()
+
+
+# ----------------------------------------------------------------------------- parser
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog=PROJECT, description=f"{DISPLAY_NAME} — local voice backend")
+    p.add_argument("--version", action="version", version=f"{DISPLAY_NAME} {__version__}")
+    sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("init", help="create config + api key")
+    sp.add_argument("--force", action="store_true", help="overwrite existing config")
+    sp.set_defaults(func=cmd_init)
+
+    for name, fn, help_ in (
+        ("up", cmd_up, "start the service"),
+        ("down", cmd_down, "stop the service"),
+        ("restart", cmd_restart, "restart the service"),
+        ("status", cmd_status, "show service + instance status"),
+    ):
+        s = sub.add_parser(name, help=help_)
+        s.set_defaults(func=fn)
+
+    s = sub.add_parser("logs", help="tail logs")
+    s.add_argument("--role", choices=["dictation", "meeting", "supervisor"], default=None)
+    s.add_argument("-f", "--follow", action="store_true")
+    s.add_argument("-n", "--lines", type=int, default=40)
+    s.set_defaults(func=cmd_logs)
+
+    s = sub.add_parser("models", help="list/download models")
+    msub = s.add_subparsers(dest="models_cmd")
+    msub.add_parser("list", help="list registry + cache status")
+    msub.add_parser("status", help="alias of list")
+    d = msub.add_parser("download", help="download models")
+    d.add_argument("id", nargs="?", help="a registry id")
+    d.add_argument("--role", choices=["dictation", "meeting", "aligner", "diarize"])
+    d.add_argument("--all", action="store_true", help="all non-gated (+gated if diarization enabled)")
+    s.set_defaults(func=cmd_models)
+
+    s = sub.add_parser("transcribe", help="transcribe a file")
+    s.add_argument("audio")
+    s.add_argument("--role", default="meeting", help="which instance/model (default meeting)")
+    s.add_argument("--context", default=None, help="domain vocab/hotwords to bias recognition")
+    s.add_argument("--diarize", action="store_true", help="speaker labels (offline CLI path)")
+    s.add_argument("-f", "--format", default="txt", choices=["txt", "srt", "vtt", "json", "tsv"])
+    s.add_argument("-o", "--output-dir", default=None)
+    s.add_argument("--clean", action="store_true", help="pipe through cleanup LLM")
+    s.add_argument("--summary", action="store_true", help="produce minutes via cleanup LLM")
+    s.set_defaults(func=cmd_transcribe)
+
+    s = sub.add_parser("clean", help="run cleanup LLM on a text file or stdin")
+    s.add_argument("input", help="text file, or - for stdin")
+    s.add_argument("-o", "--output", default=None)
+    s.add_argument("--summary", action="store_true")
+    s.set_defaults(func=cmd_clean)
+
+    s = sub.add_parser("doctor", help="preflight checks")
+    s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("install-launchd", help="auto-start at login")
+    s.set_defaults(func=cmd_install_launchd)
+    s = sub.add_parser("uninstall-launchd", help="remove launchd agent")
+    s.set_defaults(func=cmd_uninstall_launchd)
+
+    s = sub.add_parser("rotate-key", help="generate a new api key")
+    s.set_defaults(func=cmd_rotate_key)
+
+    s = sub.add_parser("_supervise", help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_supervise)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
