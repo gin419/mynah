@@ -67,12 +67,17 @@ def run_checks() -> list[Check]:
 
     cfg = config_mod.load()
 
-    # 5. ports
+    # 5. ports — PASS if free OR healthily served by our own instance
+    from .backends import get_backend
     for inst in cfg.enabled_instances():
-        free = _port_free(inst.port)
-        # a port held by our own running service is fine; report plainly
-        checks.append(Check(PASS if free else WARN, f"port {inst.port} ({inst.role})",
-                            "free" if free else "in use (ok if it's our running service)"))
+        base = cfg.base_url(inst)
+        if get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0):
+            checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "served by mynah (healthy)"))
+        elif _port_free(inst.port):
+            checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "free"))
+        else:
+            checks.append(Check(WARN, f"port {inst.port} ({inst.role})",
+                                "in use by another process (not mynah)"))
 
     # 6. models present
     hf = cfg.hf_home()

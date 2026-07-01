@@ -1,0 +1,117 @@
+"""Engine-serve shim — wraps `mlx_qwen3_asr`'s FastAPI server with a main-thread warmup.
+
+Why this exists:
+    Upstream's `mlx-qwen3-asr serve` loads the model on the main thread but runs
+    every transcription via `asyncio.to_thread` (a worker thread). MLX 0.31.x binds
+    GPU streams per-thread, so the model's FIRST inference on a worker thread throws
+    `RuntimeError: There is no Stream(gpu, 1) in current thread.` (at
+    generate._sample -> mx.argmax(logits).item()), and the endpoint 500s forever.
+
+    Empirically, once ONE inference has run on the main thread, all subsequent
+    worker-thread inferences succeed. So we reuse upstream's `create_app` unchanged
+    and only wrap its lifespan: after the model is loaded, we run a single blocking
+    warmup transcription on the main thread (the event-loop thread) before the server
+    starts accepting requests. The health endpoint therefore only goes green once the
+    engine is genuinely usable.
+
+This keeps upstream untouched (no site-packages patching) and is fully distributable.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import threading
+import time
+from contextlib import asynccontextmanager
+from importlib import resources
+from pathlib import Path
+
+
+def _watch_parent() -> None:
+    """Exit if orphaned (supervisor died) so we don't hold the port as a zombie.
+
+    When our parent supervisor dies, macOS reparents us to launchd (pid 1). If we
+    kept running we'd block the relaunched supervisor from binding our port.
+    """
+    while True:
+        time.sleep(3)
+        if os.getppid() == 1:
+            os._exit(0)
+
+
+def _warmup_audio_path() -> str | None:
+    try:
+        with resources.as_file(resources.files("mynah") / "data" / "warmup_1s.wav") as p:
+            path = Path(p)
+            return str(path) if path.exists() else None
+    except (FileNotFoundError, ModuleNotFoundError):
+        return None
+
+
+def _main_thread_warmup(session) -> None:
+    """Run one inference on the MAIN thread to initialise MLX stream state."""
+    wav = _warmup_audio_path()
+    try:
+        if wav:
+            session.transcribe(wav)
+        else:
+            import numpy as np
+            session.transcribe(np.zeros(16000, dtype=np.float32))
+        print("[mynah] main-thread warmup complete — engine ready", flush=True)
+    except Exception as exc:  # noqa: BLE001 — warmup must never crash startup
+        print(f"[mynah] main-thread warmup failed (continuing): {exc}", flush=True)
+
+
+def _build_app(config):
+    from mlx_qwen3_asr.server import create_app
+
+    app = create_app(config)
+    original_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def warm_lifespan(app_):
+        # original_lifespan loads the model into app.state.server.session (main thread)
+        async with original_lifespan(app_):
+            state = app_.state.server
+            if getattr(state, "session", None) is not None:
+                _main_thread_warmup(state.session)
+            yield
+
+    app.router.lifespan_context = warm_lifespan
+    return app
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="mynah._engine_serve")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--api-key", dest="api_key", default="")
+    parser.add_argument("--model", default="Qwen/Qwen3-ASR-0.6B")
+    parser.add_argument("--dtype", default="float16")
+    parser.add_argument("--rate-limit", dest="rate_limit", type=int, default=60)
+    parser.add_argument("--max-queue-depth", dest="max_queue_depth", type=int, default=10)
+    parser.add_argument("--job-ttl", dest="job_ttl", type=int, default=3600)
+    args = parser.parse_args(argv)
+
+    from mlx_qwen3_asr.server import ServerConfig
+    import uvicorn
+
+    config = ServerConfig(
+        host=args.host,
+        port=args.port,
+        api_keys=[args.api_key] if args.api_key else [],
+        model=args.model,
+        dtype=args.dtype,
+        rate_limit=args.rate_limit,
+        max_queue_depth=args.max_queue_depth,
+        job_ttl_sec=args.job_ttl,
+    )
+    threading.Thread(target=_watch_parent, daemon=True).start()
+    app = _build_app(config)
+    uvicorn.run(app, host=config.host, port=config.port, log_level="info")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

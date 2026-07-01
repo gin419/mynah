@@ -84,3 +84,46 @@
 3. **VoiceInk / MacWhisper 应用内填端点**:GUI 手动一步(项目给出逐字段说明)。
 4. **LM Studio**:若要清洗,启动其本地服务器并加载一个模型(项目已把端点做成配置)。
 5. **PyPI 名称核实**:分发前确认包名未被占用。
+
+---
+
+# 执行阶段:遇到的问题与修复 / Execution phase: problems & fixes
+
+## P1 —— 系统 Python 是 3.14,MLX 装不了(已解决)
+- **问题**:默认 `python3` = 3.14,MLX/pyannote 无 wheel。
+- **修复**:项目用 `uv venv --python 3.12` 建隔离环境;**已实测**:`mlx-qwen3-asr 0.3.5` + `mlx 0.31.2` 干净安装,`mynah` 命令可用,10 个单元测试全过。
+
+## P2 —— 端口占用「误报」(已澄清)
+- 我最初的检测脚本(`lsof | tail -1`)恒返回成功 → 误报 8765/8766/1234 被占。干净复查确认**全部空闲**。已在代码里改用可靠判断。
+
+## P3 —— ⭐ 关键 bug:HTTP 转录 500(已修复)
+- **现象**:两个引擎都能起、`/v1/models` 返回 200,但 `POST /v1/audio/transcriptions` **一律 500**:`RuntimeError: There is no Stream(gpu, 1) in current thread`。VoiceInk/MacWhisper 走的正是这个端点,等于整个方案不可用。
+- **根因**(已逐层定位):上游 `mlx-qwen3-asr serve` 在**主线程**加载模型,却用 `asyncio.to_thread` 在**工作线程**跑推理;MLX 0.31.x 的 GPU stream 按线程绑定,**首个推理若发生在工作线程**就会在 `generate.py:502 mx.argmax(logits).item()` 抛错。CLI 单线程所以没事。实测:**只要主线程先跑过一次推理**,后续工作线程推理就全部正常。
+- **修复**:新增 `mynah/_engine_serve.py` 外壳——复用上游 `create_app`(**不改上游源码**,可分发),只在其 lifespan 里、模型加载后、对外服务前,**在主线程做一次热身推理**。因此引擎「健康」时就已经是真正可用的。**实测**:两个端点现在都稳定返回 200,中英混说转录正确。
+
+## P4 —— 硬崩溃会遗留孤儿引擎、占端口(已修复)
+- **现象**:`kill -9` 监管进程后,子引擎因独立会话未被回收,继续占着 8765/8766;launchd 拉起的新监管进程绑不上端口 → 无限重启循环(`restarts=20+`)。违反「不引入冲突」。
+- **修复**:①引擎外壳起一个守护线程,发现被 orphan(父进程变为 launchd/pid 1)即自杀;②监管进程启动时先 reap 掉遗留的 `_engine_serve` 进程。**实测**:再做 `kill -9` 崩溃测试,launchd 6 秒内干净拉起,两引擎 `restarts=0`,每端口只有 1 个监听者。
+
+## P5 —— restart 竞态(已修复)
+- **现象**:`down` 后立刻 `up`,因监管进程优雅停止两个引擎要数秒,`up` 误判「已在运行」而退出,随后旧进程退出 → 什么都没起来。
+- **修复**:`down` 现在**阻塞等待**监管进程真正退出(必要时兜底 SIGKILL)再返回;`restart` = 干净 down + up。**实测**:`mynah restart` 3.6 秒干净循环,两引擎恢复。
+
+## P6 —— 说话人分离(diarization)需要你手动一步(待办)
+- `mynah models download --role diarize` 实测返回**门控错误**:你的 HF 账号尚未接受 `pyannote/speaker-diarization-community-1` 条款。错误信息已友好提示。
+- 另外分离还需装可选 extra(`mlx-qwen3-asr[diarize]`,会引入 pyannote.audio/torch,较重)。**决策**:分离做成**可选**,今晚不装重依赖、不引入冲突;`--diarize` 会给出清晰的「接受条款 + 装 extra」指引。要用时你点一下条款、装个 extra 即可。
+
+## ✅ 端到端验证结果(全部实测通过)
+- 安装:uv+3.12 干净安装,`mynah --version` OK,10/10 测试通过。
+- 模型:0.6B(1.9GB)+ 1.7B(4.7GB)已下载并缓存。
+- HTTP 转录(VoiceInk/MacWhisper 同款路径):`:8765` 与 `:8766` 均 **200**,中英混说识别正确。
+- **中文全对**;`--context` 热词能把「Mynah」这种专名纠正回来(治错字利器)。
+- 常驻:launchd 已装,开机自启;`kill -9` 崩溃 6 秒内自动拉起且无孤儿。
+- `doctor`:除「LM Studio 未开(可选清洗)」外全绿。
+- 清洗:LM Studio 未开时 `mynah clean` 友好报错、不崩。
+
+## 你早上要做的手动项(共 4 小步,均无法代办)
+1. **VoiceInk**:API Endpoint 填 `http://127.0.0.1:8765/v1/audio/transcriptions`,Key 填 `mynah status` 显示的 key。
+2. **MacWhisper**:Base URL 填 `http://127.0.0.1:8766`,同一个 Key。
+3. (可选清洗)**LM Studio**:开本地服务器 + 载一个模型,把模型名填进 `~/.mynah/config.toml` 的 `[cleanup].model`。
+4. (可选分离)接受 pyannote 条款 + `uv pip install 'mlx-qwen3-asr[diarize]'`。

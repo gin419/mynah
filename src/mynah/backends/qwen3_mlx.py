@@ -7,6 +7,9 @@ is 3.14 (no MLX wheels).
 
 Diarization is NOT available over HTTP (upstream: "offline only"); it is handled
 by the meeting CLI flow, not here.
+
+We serve via `mynah._engine_serve` (not `mlx_qwen3_asr serve`) to inject a main-thread
+warmup that works around MLX's per-thread GPU streams — see that module's docstring.
 """
 from __future__ import annotations
 
@@ -16,7 +19,7 @@ import sys
 from . import openai_asr
 from .base import ServeSpec, Transcript
 
-ENGINE_MODULE = "mlx_qwen3_asr"
+ENGINE_MODULE = "mynah._engine_serve"
 
 _HTTP_FEATURES = {"http", "context", "language"}
 
@@ -29,7 +32,6 @@ class Qwen3MlxBackend:
             sys.executable,
             "-m",
             ENGINE_MODULE,
-            "serve",
             "--host",
             spec.host,
             "--port",

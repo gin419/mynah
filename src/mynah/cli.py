@@ -88,18 +88,36 @@ def cmd_down(args) -> int:
     running, pid = _supervisor_running()
     if not running:
         print("Supervisor not running.")
+        sstate.clear()
         return 0
     try:
         os.kill(pid, signal.SIGTERM)
-        print(f"Sent SIGTERM to supervisor (pid {pid}).")
+        print(f"Sent SIGTERM to supervisor (pid {pid}); waiting for clean exit...")
     except ProcessLookupError:
         print("Supervisor already gone.")
+        sstate.clear()
+        return 0
+    # wait for the supervisor to actually exit (it stops both engines first)
+    for _ in range(60):  # up to ~30s
+        if not sstate.pid_alive(pid):
+            break
+        time.sleep(0.5)
+    else:
+        # still alive — force kill
+        try:
+            os.kill(pid, signal.SIGKILL)
+            print(f"Supervisor did not exit; sent SIGKILL to {pid}.")
+        except ProcessLookupError:
+            pass
+    sstate.clear()
+    print("Service stopped.")
     return 0
 
 
 def cmd_restart(args) -> int:
-    cmd_down(args)
-    time.sleep(1.5)
+    rc = cmd_down(args)  # now blocks until the old supervisor has fully exited
+    if rc != 0:
+        return rc
     return cmd_up(args)
 
 
@@ -276,6 +294,12 @@ def cmd_doctor(args) -> int:
 
 def cmd_install_launchd(args) -> int:
     _require_config()
+    # avoid a port conflict: stop any detached supervisor before launchd starts its own
+    if not launchd.is_installed():
+        running, pid = _supervisor_running()
+        if running:
+            print("Stopping detached supervisor before installing launchd...")
+            cmd_down(args)
     p = launchd.install()
     print(f"installed + loaded: {p}")
     print("The service will start now and at every login. `mynah status` to verify.")

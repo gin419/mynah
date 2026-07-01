@@ -6,7 +6,9 @@ run/supervisor.json for `mynah status`.
 """
 from __future__ import annotations
 
+import os
 import signal
+import subprocess
 import sys
 import time
 from importlib import resources
@@ -19,6 +21,33 @@ from . import state as state_mod
 from .state import SupervisorState
 
 _BACKOFF = [1, 2, 4, 8, 15, 30]  # seconds, capped
+
+
+def _reap_orphan_engines() -> int:
+    """Kill stray engine processes left over from a previously crashed supervisor.
+
+    Only relevant at startup: a clean supervisor exit already stops its engines, so
+    any `mynah._engine_serve` process alive when we boot is an orphan holding a port.
+    """
+    killed = 0
+    try:
+        out = subprocess.run(["pgrep", "-f", "mynah._engine_serve"],
+                             capture_output=True, text=True)
+    except Exception:
+        return 0
+    for tok in out.stdout.split():
+        try:
+            pid = int(tok)
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+        except (ProcessLookupError, PermissionError):
+            pass
+    return killed
 
 
 def _warmup_wav() -> Path | None:
@@ -71,6 +100,11 @@ class Supervisor:
         if not self.instances:
             print("No enabled instances in config. Nothing to supervise.", file=sys.stderr)
             return 1
+
+        reaped = _reap_orphan_engines()
+        if reaped:
+            print(f"Reaped {reaped} orphaned engine process(es) from a prior crash.", flush=True)
+            time.sleep(1.0)  # let the OS release the ports
 
         print(f"Supervisor starting {len(self.instances)} instance(s)...", flush=True)
         for si in self.instances:
@@ -127,7 +161,7 @@ class Supervisor:
     def _shutdown(self) -> None:
         print("Supervisor stopping instances...", flush=True)
         for si in self.instances:
-            si.stop()
+            si.stop(timeout_s=6.0)
         self._persist()
         state_mod.clear()
         print("Supervisor stopped.", flush=True)
