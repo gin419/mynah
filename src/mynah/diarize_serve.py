@@ -210,15 +210,27 @@ async def transcriptions(request: Request):
         return PlainTextResponse(text)
     if response_format in ("srt", "vtt"):
         return PlainTextResponse(_to_subtitles(spk or (result.segments or []), response_format))
+
+    # Build segments with the speaker label embedded IN the text at each turn boundary,
+    # because MacWhisper rebuilds its transcript from segments[].text (ignoring a separate
+    # speaker field and our top-level text). Label only when the speaker changes.
+    seg_out, last = [], None
+    for s in spk:
+        spkname = _pretty_speaker(s.get("speaker", ""))
+        t = _despace_cjk((s.get("text") or "").strip())
+        if not t:
+            continue
+        label = f"〔{spkname}〕" if spkname != last else ""
+        last = spkname
+        seg_out.append({
+            "start": s.get("start"), "end": s.get("end"),
+            "text": f"{label}{t}", "speaker": spkname,
+        })
     return JSONResponse({
         "task": "transcribe",
         "language": result.language,
         "text": text,
-        "segments": [
-            {"start": s.get("start"), "end": s.get("end"),
-             "text": s.get("text", ""), "speaker": _pretty_speaker(s.get("speaker", ""))}
-            for s in spk
-        ],
+        "segments": seg_out,
     })
 
 
