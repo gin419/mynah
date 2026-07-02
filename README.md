@@ -257,6 +257,8 @@ A few deliberate design decisions (see [`DECISIONS.md`](DECISIONS.md) for the fu
 
 ## Roadmap
 
+- [ ] **Standalone dictation app** — global hotkey → mic capture → insert-at-cursor, so no VoiceInk dependency (Qwen3-ASR is Apache-2.0, so this can be a real product)
+- [ ] **Cross-platform** (Windows + Intel Mac) via a pluggable non-MLX backend (whisper.cpp / ONNX / CUDA) — MLX is Apple-Silicon-only; needs a difficulty assessment first
 - [ ] On-demand / idle-unload mode for the heavy meeting engine
 - [ ] Readable speaker-labelled TXT/Markdown output for the CLI diarize path
 - [ ] Optional separate fast (non-diarizing) meeting endpoint
