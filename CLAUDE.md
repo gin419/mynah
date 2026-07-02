@@ -1,0 +1,86 @@
+# CLAUDE.md — orientation for AI coding sessions
+
+> Read this first. It's the fast path to being productive in this repo without re-deriving context.
+> Full narrative history (every problem, decision, and rationale) is in **`DECISIONS.md`**; user-facing
+> docs are in **`README.md`**.
+
+## What this is
+
+**Mynah** (八哥) — a local, privacy-first voice backend for **Apple Silicon**. It runs two Qwen3-ASR
+(MLX) engines behind OpenAI-compatible endpoints so **VoiceInk** (dictation) and **MacWhisper** (meetings)
+share one high-accuracy local ASR service. Built for Chinese ⇄ English **code-switching**. Shipped as
+**v0.1.0**; private repo at **github.com/gin419/mynah** (Apache-2.0).
+
+## Environment (important — don't fight these)
+
+- **Apple Silicon only** — MLX is Metal-only. macOS.
+- **Python 3.12 via `uv`** — the system `python3` is **3.14, which has NO MLX/pyannote wheels**. The
+  project venv is `~/Repo/mynah/.venv`. Never install into system python.
+- Global command: `mynah` is symlinked at `~/.local/bin/mynah` → `.venv/bin/mynah`.
+- Runtime state (NOT in the repo): `~/.mynah/config.toml` (0600, holds the API key), `~/.mynah/logs/`,
+  `~/.mynah/run/`. Auto-start: launchd agent `~/Library/LaunchAgents/ai.mynah.supervisor.plist`.
+- Editable install: code changes are live, but **running engine processes must be restarted**
+  (`mynah up` = `launchctl kickstart -k`) to pick them up.
+
+## Run / test / operate
+
+```bash
+mynah status                 # instances, health, api key, app endpoints
+mynah up | down | restart    # start / stop / cycle the service (launchd-managed)
+mynah logs --role meeting -f # tail logs (dictation | meeting | supervisor)
+mynah doctor                 # preflight checks
+cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights needed)
+```
+
+## Architecture (ports & processes)
+
+- **Dictation**: `Qwen3-ASR-0.6B` on **:8765**, direct (no relay). VoiceInk points here.
+- **Meeting**: `Qwen3-ASR-1.7B` on **:8766** = a **TCP relay** → engine hidden on **:18766**, running the
+  **diarizing** server (`diarize_serve.py`: Qwen3-ASR + pyannote, inline `〔发言人N〕` labels).
+  MacWhisper points here.
+- **Cleanup LLM** (optional): LM Studio at `:1234` (swappable to `mlx_lm.server` or `none`).
+- **Supervisor**: one launchd agent runs a Python supervisor that spawns/health-checks/restarts everything.
+
+## Hard-won knowledge (do NOT regress these)
+
+1. **MLX per-thread GPU streams** — the engine loads on the main thread but uvicorn runs inference on a
+   worker thread, so the first request would 500 (`no Stream(gpu,1)`). Fixed by a **main-thread warmup**
+   in `_engine_serve.py`/`diarize_serve.py` lifespan (warm the model on the main thread before serving).
+2. **MacWhisper (CFNetwork) hangs POSTing directly to uvicorn** on loopback ("request timed out") — NOT
+   a Surge/proxy issue (system proxy already excepts 127.0.0.1). Unreproducible with curl. Fixed by a
+   byte-for-byte **TCP relay** (`relay.py`) in front; engine hides on `port+10000`. Meeting instance has
+   `relay = true`.
+3. **Supervisor robustness**: engines self-exit when orphaned (ppid==1); supervisor reaps stray
+   `_engine_serve/diarize_serve/relay` on startup and force-restarts engines stuck "alive-but-unhealthy".
+4. **Diarization**: gated `pyannote/speaker-diarization-community-1` (CC-BY-4.0, needs HF terms accepted +
+   `mlx-qwen3-asr[diarize]`). Slower (~0.7× realtime → long meetings may exceed MacWhisper's timeout; use
+   `mynah transcribe --diarize` CLI for those). Labels are embedded into `segments[].text` because
+   MacWhisper rebuilds from segments. `--context` leaks into the diarize output (MacWhisper sends none).
+
+## File map (`src/mynah/`)
+
+- `cli.py` — all commands. `config.py` — TOML config + dataclasses. `paths.py` / `keygen.py`.
+- `backends/` — `AsrBackend` abstraction + `Qwen3MlxBackend` (spawns `_engine_serve` or `diarize_serve`).
+- `_engine_serve.py` — plain ASR server (wraps upstream `mlx_qwen3_asr` create_app + main-thread warmup).
+- `diarize_serve.py` — diarizing server (module-level FastAPI; `request.form()`, CJK de-spacing).
+- `relay.py` — TCP passthrough. `supervisor/` — manager + instance + state.
+- `models/` — registry + downloader. `cleanup/` — OpenAI-chat cleaner. `meetings/flow.py` — CLI diarize.
+- `doctor.py`, `launchd/plist.py`, `data/warmup_1s.wav`.
+
+## Current status & next phase
+
+- **License is clear**: Qwen3-ASR (0.6B+1.7B) = **Apache-2.0** (commercial + redistribution OK, no
+  MAU/non-commercial clauses). pyannote (optional) = CC-BY (attribution). → a commercial local app is fine.
+- **Agreed next step (not started)**: a **standalone local dictation APP** (native macOS Swift/SwiftUI)
+  so the user no longer needs VoiceInk — global hotkey → mic capture → **insert text at cursor in any app**
+  (Accessibility API, the hard part) → calls the Mynah backend at :8765. Likely a **new repo**.
+- Deferred: cloud service. Roadmap: cross-platform (Windows/Intel Mac needs a pluggable non-MLX backend).
+
+## Conventions
+
+- Commits: git identity is the GitHub **noreply** email (`28433485+gin419@users.noreply.github.com`);
+  end messages with `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`. Branch `main`.
+- **Never commit `~/.mynah/config.toml`** (holds the API key; it's outside the repo and `config.toml` is
+  gitignored anyway). No secrets in tracked files.
+- The user prefers **natural, complete bilingual** replies (Chinese primary + concise English). Be honest
+  about tradeoffs; verify facts (esp. licenses/tools) rather than asserting from memory.
