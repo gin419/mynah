@@ -64,6 +64,7 @@ class Supervisor:
         self.instances = [ServeInstance(cfg, i) for i in cfg.enabled_instances()]
         self._stop = False
         self._backoff_idx: dict[str, int] = {}
+        self._unhealthy_count: dict[str, int] = {}
 
     # -- state bookkeeping --
     def _snapshot(self) -> SupervisorState:
@@ -120,14 +121,27 @@ class Supervisor:
                 break
             changed = False
             for si in self.instances:
+                role = si.inst.role
                 if not si.is_alive():
                     changed = True
+                    self._unhealthy_count[role] = 0
                     self._restart(si)
                 elif not si.health():
-                    # process alive but endpoint unhealthy -> mark, don't thrash
+                    # process alive but endpoint unhealthy (e.g. uvicorn wedged on a
+                    # stuck request). Give it a few checks, then force a restart so a
+                    # wedged engine self-heals instead of hanging forever.
+                    self._unhealthy_count[role] = self._unhealthy_count.get(role, 0) + 1
                     if si.state.status != "unhealthy":
                         si.state.status = "unhealthy"
                         changed = True
+                    if self._unhealthy_count[role] >= 3:  # ~15s of unhealthiness
+                        print(f"  [{role}] unhealthy for {self._unhealthy_count[role]} checks; "
+                              f"forcing restart", flush=True)
+                        self._unhealthy_count[role] = 0
+                        self._restart(si)  # si.stop() SIGKILLs a wedged process
+                        changed = True
+                else:
+                    self._unhealthy_count[role] = 0
             if changed:
                 self._persist()
 
