@@ -31,7 +31,7 @@ def _reap_orphan_engines() -> int:
     """
     killed = 0
     try:
-        out = subprocess.run(["pgrep", "-f", "mynah._engine_serve"],
+        out = subprocess.run(["pgrep", "-f", r"mynah\.(_engine_serve|relay)"],
                              capture_output=True, text=True)
     except Exception:
         return 0

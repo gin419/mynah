@@ -47,15 +47,16 @@ class InstanceCfg:
     role: str  # "dictation" | "meeting" (free-form; unique per instance)
     engine: str = "qwen3-mlx"
     model: str = "qwen3-asr-0.6b"  # registry id
-    port: int = 8765
+    port: int = 8765  # the PUBLIC port apps connect to
     dtype: str = "float16"
     warmup: bool = False
     enabled: bool = True
+    relay: bool = False  # front the engine with a TCP relay (fixes MacWhisper/CFNetwork)
 
     @property
-    def base_url(self) -> str:
-        # host filled at runtime by Config.instance_base_url; kept simple here
-        return f"http://127.0.0.1:{self.port}/v1"
+    def engine_port(self) -> int:
+        """Port uvicorn actually binds. With a relay, the engine hides on port+10000."""
+        return self.port + 10000 if self.relay else self.port
 
 
 @dataclass
@@ -108,7 +109,7 @@ class Config:
 def default_instances() -> list[InstanceCfg]:
     return [
         InstanceCfg(role="dictation", model="qwen3-asr-0.6b", port=8765, warmup=True),
-        InstanceCfg(role="meeting", model="qwen3-asr-1.7b", port=8766, warmup=False),
+        InstanceCfg(role="meeting", model="qwen3-asr-1.7b", port=8766, warmup=False, relay=True),
     ]
 
 
@@ -190,6 +191,7 @@ port    = 8766
 dtype   = "float16"
 warmup  = false
 enabled = true
+relay   = true                     # front with a TCP relay; fixes MacWhisper (CFNetwork) timeouts
 
 # --- Cleanup LLM (optional, swappable) ----------------------------------------
 # backend: "lmstudio" (default) | "mlxlm" (headless mlx_lm.server) | "none"

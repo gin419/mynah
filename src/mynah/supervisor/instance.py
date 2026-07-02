@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -20,6 +22,8 @@ class ServeInstance:
         self.spec_model = registry.get(inst.model)
         self.proc = None
         self._log_fh = None
+        self.relay_proc = None
+        self._relay_log_fh = None
         self.state = InstanceState(role=inst.role, port=inst.port, model=inst.model)
 
     # -- properties --
@@ -31,25 +35,50 @@ class ServeInstance:
     def log_path(self) -> Path:
         return paths.log_dir() / f"engine-{self.inst.role}.log"
 
+    @property
+    def relay_log_path(self) -> Path:
+        return paths.log_dir() / f"relay-{self.inst.role}.log"
+
     # -- lifecycle --
     def start(self) -> None:
         paths.ensure_dirs()
         self._log_fh = self.log_path.open("ab", buffering=0)
         spec = ServeSpec(
             model_repo=self.spec_model.hf_repo,
-            port=self.inst.port,
+            port=self.inst.engine_port,  # internal port when relayed, else public
             api_key=self.cfg.server.api_key,
             role=self.inst.role,
             dtype=self.inst.dtype,
-            host=self.cfg.server.host,
+            host="127.0.0.1" if self.inst.relay else self.cfg.server.host,
         )
         self.proc = self.backend.serve(spec, stdout=self._log_fh, stderr=self._log_fh)
         self.state.child_pid = self.proc.pid
         self.state.status = "loading"
         self.state.ready = False
+        if self.inst.relay:
+            self._start_relay()
+
+    def _start_relay(self) -> None:
+        self._relay_log_fh = self.relay_log_path.open("ab", buffering=0)
+        self.relay_proc = subprocess.Popen(
+            [
+                sys.executable, "-m", "mynah.relay",
+                "--listen-host", self.cfg.server.host,
+                "--listen", str(self.inst.port),
+                "--upstream-host", "127.0.0.1",
+                "--upstream", str(self.inst.engine_port),
+            ],
+            stdout=self._relay_log_fh, stderr=self._relay_log_fh,
+            start_new_session=True,
+        )
 
     def is_alive(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
+        engine_ok = self.proc is not None and self.proc.poll() is None
+        if not engine_ok:
+            return False
+        if self.inst.relay:
+            return self.relay_proc is not None and self.relay_proc.poll() is None
+        return True
 
     def health(self) -> bool:
         return self.backend.health(self.base_url, self.cfg.server.api_key, timeout=3.0)
@@ -85,20 +114,28 @@ class ServeInstance:
             self.state.last_error = f"warmup skipped: {exc}"
 
     def stop(self, timeout_s: float = 10.0) -> None:
-        if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.send_signal(signal.SIGTERM)
-                self.proc.wait(timeout=timeout_s)
-            except Exception:
-                try:
-                    self.proc.kill()
-                except Exception:
-                    pass
+        for proc in (self.relay_proc, self.proc):
+            self._stop_proc(proc, timeout_s)
+        self.relay_proc = None
         self.state.status = "stopped"
         self.state.ready = False
-        if self._log_fh:
+        for fh_attr in ("_relay_log_fh", "_log_fh"):
+            fh = getattr(self, fh_attr, None)
+            if fh:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                setattr(self, fh_attr, None)
+
+    @staticmethod
+    def _stop_proc(proc, timeout_s: float) -> None:
+        if proc and proc.poll() is None:
             try:
-                self._log_fh.close()
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=timeout_s)
             except Exception:
-                pass
-            self._log_fh = None
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
