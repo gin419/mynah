@@ -113,6 +113,16 @@
 - `mynah models download --role diarize` 实测返回**门控错误**:你的 HF 账号尚未接受 `pyannote/speaker-diarization-community-1` 条款。错误信息已友好提示。
 - 另外分离还需装可选 extra(`mlx-qwen3-asr[diarize]`,会引入 pyannote.audio/torch,较重)。**决策**:分离做成**可选**,今晚不装重依赖、不引入冲突;`--diarize` 会给出清晰的「接受条款 + 装 extra」指引。要用时你点一下条款、装个 extra 即可。
 
+## P7 —— ⭐ MacWhisper 录音超时 = Surge 代理拦截(根因已定位,需你改 Surge)
+- **现象**:MacWhisper 配置正确(Base URL `http://127.0.0.1:8766`、模型名对、/v1/models 返回 200),但录音测试**超时**。
+- **定位**:引擎日志里**只有 MacWhisper 的 `GET /v1/models`,没有任何 `POST /v1/audio/transcriptions`**;`lsof` 显示 MacWhisper 的请求经由 **Surge(代理,pid 88602)**转发到 :8766(有一条 `Surge→127.0.0.1:8766` 连接)。小 GET 能过,**大的音频 POST 被 Surge 卡住**。用 curl **直连绕过代理**发同一段音频到 :8766,**1.1 秒返回 200、识别正确**——证明引擎本身没问题。
+- **根因**:Surge 作系统代理时,MacWhisper(走系统代理的 URLSession)把发往 `127.0.0.1:8766` 的请求也交给了 Surge,而 Surge 未放行本地回环。
+- **修复(需你操作)**:在 Surge 里把 `127.0.0.1` 与 `localhost` 加入 **skip-proxy / 绕过** 列表(或 Rules 顶部加 `IP-CIDR,127.0.0.1/32,DIRECT`、`DOMAIN,localhost,DIRECT`);最快验证=临时关掉 Surge 的"设为系统代理"再录一次。
+
+## P8 —— 引擎被卡成"活着但不健康"不自动重启(已修)
+- **现象**:排查 P7 时 kill 掉卡住的请求,uvicorn 优雅关闭被卡住的连接拖住 → 引擎进程还活着但不再服务;监管进程只重启"已死"的引擎,于是它一直挂着。
+- **修复**:监管进程现在对"连续 ~15 秒探测不健康"的引擎**强制重启**(`si.stop()` 会 SIGKILL 卡死进程再重启)。已提交、已生效。
+
 ## ✅ 端到端验证结果(全部实测通过)
 - 安装:uv+3.12 干净安装,`mynah --version` OK,10/10 测试通过。
 - 模型:0.6B(1.9GB)+ 1.7B(4.7GB)已下载并缓存。
