@@ -123,6 +123,19 @@
 - **现象**:排查 P7 时 kill 掉卡住的请求,uvicorn 优雅关闭被卡住的连接拖住 → 引擎进程还活着但不再服务;监管进程只重启"已死"的引擎,于是它一直挂着。
 - **修复**:监管进程现在对"连续 ~15 秒探测不健康"的引擎**强制重启**(`si.stop()` 会 SIGKILL 卡死进程再重启)。已提交、已生效。
 
+## P7 更正 & P9 —— MacWhisper 超时的真正根因(已修复)
+> ⚠️ 更正:P7 一度归咎于 Surge 代理,**是误判**。`scutil --proxy` 显示系统代理的 ExceptionsList **已包含 127.0.0.1 与 localhost**,MacWhisper(CFNetwork)其实是**直连** 8766,并未经 Surge。
+
+**逐字节抓包结论**(用自建 tap 代理抓到 MacWhisper 原始请求):
+- MacWhisper 发的是**完全正常**的请求:`POST /v1/audio/transcriptions`、`Content-Length`、`multipart` 里是 `audio/m4a`、`Connection: keep-alive`、**没有 `Expect: 100-continue`**。
+- **直连 uvicorn(:8766)→ 超时**;**经一个透明 TCP 中转 → 立刻 200**。
+- 反复用 curl(直连、经 Surge、复用 keep-alive 连接、并发、Expect 开关)**都无法复现**——curl 永远成功。说明这是 **CFNetwork ↔ uvicorn(h11) 的某个底层交互**,curl 太健壮复现不出,但**加一个字节级 TCP 中转必定修好**(中转会向引擎重开一条干净连接)。
+
+**修复(已实现并验证)**:给 Mynah 内置一个轻量 TCP 中转 `mynah/relay.py`。会议实例改为 `relay = true`:引擎躲到内部端口 **18766**,中转在公开端口 **8766** 转发。MacWhisper 仍然连 `http://127.0.0.1:8766`(无需改端口),延迟 +<1ms。已实测:`:8766(relay)→ :18766(engine)`,POST 200、中英混说正确;崩溃自愈、孤儿回收都覆盖 relay 进程。
+
+## P10 —— 现有配置不会自动获得新默认(已处理)
+- 你的 `~/.mynah/config.toml` 是加 relay 选项**之前**生成的,所以 relay 默认为关。我已直接在你的配置里给 meeting 实例补上 `relay = true`(**保留了原 API key**),重启生效。新用户 `mynah init` 则自带该默认。
+
 ## ✅ 端到端验证结果(全部实测通过)
 - 安装:uv+3.12 干净安装,`mynah --version` OK,10/10 测试通过。
 - 模型:0.6B(1.9GB)+ 1.7B(4.7GB)已下载并缓存。
