@@ -20,6 +20,7 @@ from . import openai_asr
 from .base import ServeSpec, Transcript
 
 ENGINE_MODULE = "mynah._engine_serve"
+DIARIZE_MODULE = "mynah.diarize_serve"
 
 _HTTP_FEATURES = {"http", "context", "language"}
 
@@ -28,10 +29,11 @@ class Qwen3MlxBackend:
     id = "qwen3-mlx"
 
     def serve(self, spec: ServeSpec, *, stdout, stderr) -> subprocess.Popen:
+        module = DIARIZE_MODULE if spec.diarize else ENGINE_MODULE
         cmd = [
             sys.executable,
             "-m",
-            ENGINE_MODULE,
+            module,
             "--host",
             spec.host,
             "--port",

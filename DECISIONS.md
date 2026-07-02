@@ -136,6 +136,13 @@
 ## P10 —— 现有配置不会自动获得新默认(已处理)
 - 你的 `~/.mynah/config.toml` 是加 relay 选项**之前**生成的,所以 relay 默认为关。我已直接在你的配置里给 meeting 实例补上 `relay = true`(**保留了原 API key**),重启生效。新用户 `mynah init` 则自带该默认。
 
+## P11 —— 方案2:会议「分离端点」(已实现并验证)
+- **目标**:MacWhisper 用自定义 Provider 时拿不到说话人(OpenAI 格式无说话人字段;MacWhisper 只对本地模型做分离)。做一个服务端分离端点,返回**内嵌〔发言人N〕标签的文字**,让 MacWhisper 直接显示"Qwen3 准确率 + 说话人"。
+- **实现**:`src/mynah/diarize_serve.py`——自建 FastAPI,`Session.transcribe(diarize=True)`(Qwen3-ASR 转写 + pyannote 分离,进程内合并),把 `speaker_segments` 合成带标签文字返回。会议实例配置 `diarize=true`(+`relay=true`):引擎在内部 18766、relay 在 8766,MacWhisper 端口不变。
+- **踩坑并修复**:①FastAPI 路由若定义在闭包内 + `from __future__ import annotations`,类型注解解析失败(`UploadFile`/`Request` 被当查询参数,报 422)→ 改为**模块级** app/路由 + 顶层 import,并用 `request.form()` 读多部分表单。②diarize 对齐器输出是**逐字带空格**("始 开 始")→ 加 CJK 去空格(只去 CJK 间的空格/制表符,**保留换行**,否则说话人分行会被吃掉)。
+- **实测**:真实会议前 120s → HTTP 200,**正确分出 发言人1/2/3**,输出每位一行、中文连读通顺。
+- **两点权衡(已告知用户)**:①分离路径较慢(RTF≈0.7,120s→~85–95s;23 分钟会议单请求≈~15 分钟,超长文件 MacWhisper 可能超时——超长会议改用 `mynah transcribe --diarize` CLI,本地进程无客户端超时)。②标签是**文字前缀**,非 MacWhisper 原生彩色头像(那需 MacWhisper 官方支持自定义端点分离)。③`--context` 在 diarize 路径会被回显进结果,故 MacWhisper(不传 context)无此问题;CLI 传 context 时注意。
+
 ## ✅ 端到端验证结果(全部实测通过)
 - 安装:uv+3.12 干净安装,`mynah --version` OK,10/10 测试通过。
 - 模型:0.6B(1.9GB)+ 1.7B(4.7GB)已下载并缓存。

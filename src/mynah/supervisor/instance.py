@@ -50,6 +50,7 @@ class ServeInstance:
             role=self.inst.role,
             dtype=self.inst.dtype,
             host="127.0.0.1" if self.inst.relay else self.cfg.server.host,
+            diarize=self.inst.diarize,
         )
         self.proc = self.backend.serve(spec, stdout=self._log_fh, stderr=self._log_fh)
         self.state.child_pid = self.proc.pid

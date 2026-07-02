@@ -20,6 +20,7 @@ class ServeSpec:
     role: str
     dtype: str = "float16"
     host: str = "127.0.0.1"
+    diarize: bool = False  # serve the diarizing endpoint instead of plain ASR
     extra_args: Sequence[str] = field(default_factory=tuple)
 
 

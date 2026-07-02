@@ -52,6 +52,7 @@ class InstanceCfg:
     warmup: bool = False
     enabled: bool = True
     relay: bool = False  # front the engine with a TCP relay (fixes MacWhisper/CFNetwork)
+    diarize: bool = False  # serve the diarizing meeting endpoint (Qwen3-ASR + pyannote)
 
     @property
     def engine_port(self) -> int:
@@ -109,7 +110,8 @@ class Config:
 def default_instances() -> list[InstanceCfg]:
     return [
         InstanceCfg(role="dictation", model="qwen3-asr-0.6b", port=8765, warmup=True),
-        InstanceCfg(role="meeting", model="qwen3-asr-1.7b", port=8766, warmup=False, relay=True),
+        InstanceCfg(role="meeting", model="qwen3-asr-1.7b", port=8766, warmup=False,
+                    relay=True, diarize=True),
     ]
 
 
@@ -192,6 +194,7 @@ dtype   = "float16"
 warmup  = false
 enabled = true
 relay   = true                     # front with a TCP relay; fixes MacWhisper (CFNetwork) timeouts
+diarize = true                     # diarizing endpoint: Qwen3-ASR + pyannote, inline 〔发言人N〕 labels
 
 # --- Cleanup LLM (optional, swappable) ----------------------------------------
 # backend: "lmstudio" (default) | "mlxlm" (headless mlx_lm.server) | "none"
