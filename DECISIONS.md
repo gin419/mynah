@@ -157,3 +157,15 @@
 2. **MacWhisper**:Base URL 填 `http://127.0.0.1:8766`,同一个 Key。
 3. (可选清洗)**LM Studio**:开本地服务器 + 载一个模型,把模型名填进 `~/.mynah/config.toml` 的 `[cleanup].model`。
 4. (可选分离)接受 pyannote 条款 + `uv pip install 'mlx-qwen3-asr[diarize]'`。
+
+---
+
+## 12. VoiceInk Enhancement 清洗模型选型(2026-07-09)—— 调研完成,集成暂缓
+
+- **问题**:VoiceInk 的 Enhancement 目前用 LM Studio(:1234)+ `qwen2.5-coder-14b-instruct-mlx`。能否改用 Mynah 自己的模型/服务?
+- **结论 1 —— Qwen3-ASR 做不了**:纯 ASR(音频→文字),架构不支持 text-in/text-out 改写;模型卡确认仅支持转写/语种识别/时间戳。
+- **结论 2 —— 选型 = Qwen3.5-4B**:现用 coder-14B 双重错配(代码特化模型做自然语言润色 + 尺寸过大)。Qwen3.5 系列 2026-02 发布(Apache-2.0,中英能力小模型第一梯队);首选 `mlx-community/Qwen3.5-4B-MLX-4bit`(权重 **3.03GB**,HF API 实查),备选 2B(1.72GB);基线 coder-14B-4bit = 8.31GB。Qwen3.5 小模型原生多模态,纯文本用法正常。
+- **结论 3 —— 可由 Mynah 托管**:`cleanup/openai_chat.py` 已与端点解耦,config 预留 `backend="mlxlm"`。实现 = `uv pip install mlx-lm`(**≥0.31.3**;qwen3_5 架构支持 2026-04-12 合并,mlx-lm issue #1136)+ supervisor spawn `mlx_lm.server --model mlx-community/Qwen3.5-4B-MLX-4bit --port 8767`,健康检查 `/v1/models`。注意:`mlx_lm.server` 无鉴权(仅回环,可接受)、模型**常驻**(没有 LM Studio 的 JIT/TTL 空闲自动卸载)、对 Qwen3.5 的 tool-call 解析有已知 bug(清洗不用 tool call,无影响)。
+- **实测(M4 Max/128GB,2026-07-08)**:LM Studio 全家桶常驻 ≈**10.4GB** RSS(模型进程 8.86GB + Electron 五进程 ≈1.55GB);Mynah 两个 ASR 引擎合计 ≈2.1GB。换 4B 后常驻可降至 ≈3.5GB(**省 ≈7GB**);解码约 2–3×(带宽推算:14B ≈45–60 tok/s → 4B ≈120–160 tok/s,非实测)。
+- **决策 —— 暂缓集成,留在 LM Studio**:GUI 在 **mynah-app**(独立仓库)侧,尚无「模型运行状态/安装」的呈现界面;先做界面、再集成,调测可见性更好。两条路径对 VoiceInk **等价**(同为 OpenAI 兼容端点,切换 = 改 URL + 模型名,零锁定),纯属优先级取舍。
+- **过渡期零代码优化(随时可做)**:LM Studio 里把模型换成 Qwen3.5-4B-MLX-4bit → 立省 ~5.8GB、提速 2–3×,且保留 LM Studio 的 JIT/TTL 空闲自动卸载。

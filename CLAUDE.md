@@ -71,15 +71,20 @@ cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights 
 
 - **License is clear**: Qwen3-ASR (0.6B+1.7B) = **Apache-2.0** (commercial + redistribution OK, no
   MAU/non-commercial clauses). pyannote (optional) = CC-BY (attribution). → a commercial local app is fine.
-- **Agreed next step (not started)**: a **standalone local dictation APP** (native macOS Swift/SwiftUI)
-  so the user no longer needs VoiceInk — global hotkey → mic capture → **insert text at cursor in any app**
-  (Accessibility API, the hard part) → calls the Mynah backend at :8765. Likely a **new repo**.
+- **In progress**: the standalone dictation app lives in **`mynah-app`** (separate repo; the GUI work
+  happens there). Its GUI does not yet surface backend model status / installation / health.
+- **Cleanup LLM (decided 2026-07-09, integration deferred — see DECISIONS.md §12)**: Qwen3-ASR cannot do
+  text enhancement (ASR-only). Chosen model: `mlx-community/Qwen3.5-4B-MLX-4bit` (3.03 GB; ~7 GB RAM saved
+  vs qwen2.5-coder-14b in LM Studio). Plan: supervisor-managed `mlx_lm.server` (mlx-lm ≥ 0.31.3) on :8767 —
+  but only **after** mynah-app can display model status. Until then VoiceInk enhancement stays on LM Studio;
+  interim zero-code win = swap the LM Studio model to Qwen3.5-4B.
 - Deferred: cloud service. Roadmap: cross-platform (Windows/Intel Mac needs a pluggable non-MLX backend).
 
 ## Conventions
 
 - Commits: git identity is the GitHub **noreply** email (`28433485+gin419@users.noreply.github.com`);
-  end messages with `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`. Branch `main`.
+  end messages with `Co-Authored-By: Claude <model actually used> <noreply@anthropic.com>`
+  (e.g. `Claude Fable 5`). Branch `main`.
 - **Never commit `~/.mynah/config.toml`** (holds the API key; it's outside the repo and `config.toml` is
   gitignored anyway). No secrets in tracked files.
 - The user prefers **natural, complete bilingual** replies (Chinese primary + concise English). Be honest
