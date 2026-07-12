@@ -59,8 +59,16 @@ def cmd_up(args) -> int:
     if launchd.is_installed():
         r = launchd.plist  # module
         res = r.kickstart(restart=True)
-        if res.returncode != 0 and res.stderr.strip():
-            _err(f"launchctl: {res.stderr.strip()}")
+        if res.returncode != 0:
+            # `mynah down` boots the job OUT of the domain; kickstart can't
+            # reach it there. Re-bootstrap the plist (RunAtLoad starts it).
+            boot = r.bootstrap()
+            if boot.returncode != 0:
+                if boot.stderr.strip():
+                    _err(f"launchctl: {boot.stderr.strip()}")
+                return 1
+            print("Service bootstrapped via launchd. `mynah status` to watch it come up.")
+            return 0
         print("Service kickstarted via launchd. `mynah status` to watch it come up.")
         return 0
     # detached fallback (no launchd installed)

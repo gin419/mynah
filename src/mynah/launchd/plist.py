@@ -88,6 +88,32 @@ def kickstart(restart: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(args, capture_output=True, text=True)
 
 
+def bootstrap() -> subprocess.CompletedProcess:
+    """(Re-)load the installed plist into the gui domain and enable it.
+
+    This is the recovery path after `bootout` (mynah down): `kickstart` can
+    only poke a job that is still IN the domain, so `mynah up` must bootstrap
+    first when the job was booted out. RunAtLoad then starts the supervisor.
+
+    Retries for up to ~30s: right after a bootout the old job lingers in the
+    domain while the supervisor gracefully stops its engines, and bootstrap
+    fails transiently ("Bootstrap failed: 5: Input/output error") until the
+    drain completes — `mynah restart` hits this window every time.
+    """
+    import time
+    deadline = time.monotonic() + 30
+    while True:
+        res = subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path())],
+            capture_output=True, text=True,
+        )
+        if res.returncode == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+    subprocess.run(["launchctl", "enable", _domain_target()], capture_output=True, text=True)
+    return res
+
+
 def bootout() -> subprocess.CompletedProcess:
     return subprocess.run(["launchctl", "bootout", _domain_target()],
                           capture_output=True, text=True)
