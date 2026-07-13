@@ -38,7 +38,10 @@ class MlxLmBackend:
 
     def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> bool:
         try:
-            req = urllib.request.Request(base_url.rstrip("/") + "/v1/models")
+            # base_url already ends in /v1 (Config.base_url), so append only
+            # "/models" — appending "/v1/models" hit /v1/v1/models → 404, which
+            # made the supervisor kill this instance every ~15s in a restart loop.
+            req = urllib.request.Request(base_url.rstrip("/") + "/models")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.status == 200
         except Exception:

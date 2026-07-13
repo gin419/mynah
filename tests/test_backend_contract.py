@@ -82,3 +82,46 @@ def test_supports():
     assert be.supports("http") is True
     assert be.supports("context") is True
     assert be.supports("diarize") is False  # not over HTTP
+
+
+class _LLMHandler(BaseHTTPRequestHandler):
+    """Mimics mlx_lm.server: GET /v1/models → 200 (loopback, no auth), 404 else —
+    so a doubled-/v1 URL (/v1/v1/models) 404s exactly like the real server does."""
+
+    def log_message(self, *a):  # silence
+        pass
+
+    def do_GET(self):
+        if self.path.rstrip("/") == "/v1/models":
+            body = json.dumps({"object": "list", "data": [{"id": "qwen3.5-4b"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404); self.end_headers()
+
+
+@pytest.fixture
+def mock_llm_server():
+    srv = HTTPServer(("127.0.0.1", 0), _LLMHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{port}/v1"   # base already carries /v1, like Config.base_url()
+    srv.shutdown()
+
+
+def test_mlxlm_health_appends_single_v1(mock_llm_server):
+    """Regression: Config.base_url() already ends in /v1, so the mlxlm health check
+    must request /v1/models — NOT /v1/v1/models. The doubled prefix 404s, which made
+    the supervisor mark the enhance instance unhealthy and restart-loop it (~59×/
+    afternoon), cold-reloading the 4B and freezing app-side dictation."""
+    from mynah.backends.mlxlm import MlxLmBackend
+
+    be = MlxLmBackend()
+    # Correct: base(/v1) + /models = /v1/models → 200.
+    assert be.health(mock_llm_server, "") is True
+    # Proof of the bug's shape: an extra /v1 in the base yields /v1/v1/models → 404.
+    assert be.health(mock_llm_server.rstrip("/") + "/v1", "") is False
