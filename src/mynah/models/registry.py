@@ -66,6 +66,16 @@ REGISTRY: list[ModelSpec] = [
         notes="Forced aligner — only needed for word timestamps / SRT/VTT.",
     ),
     ModelSpec(
+        id="qwen3.5-4b",
+        engine="mlxlm",
+        hf_repo="lmstudio-community/Qwen3.5-4B-MLX-4bit",
+        role="enhance",
+        approx_bytes=int(2.4 * GB),
+        quant="4bit",
+        notes="Enhance LLM — polishes transcripts (de-filler / bullets / tone) "
+              "via a supervised mlx_lm.server, replacing the LM Studio dependency.",
+    ),
+    ModelSpec(
         id="pyannote-diarization",
         engine="pyannote",
         hf_repo="pyannote/speaker-diarization-community-1",

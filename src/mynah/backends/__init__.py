@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from .base import AsrBackend, ServeSpec, Transcript  # noqa: F401
 from .qwen3_mlx import Qwen3MlxBackend
+from .mlxlm import MlxLmBackend
 
 BACKENDS: dict[str, AsrBackend] = {
     Qwen3MlxBackend.id: Qwen3MlxBackend(),
+    MlxLmBackend.id: MlxLmBackend(),
 }
 
 

@@ -1,0 +1,51 @@
+"""Headless mlx_lm.server backend — serves the Enhance LLM (e.g. Qwen3.5-4B)
+on Apple Silicon with no external app (LM Studio), so the whole stack ships as
+one supervised service.
+
+Unlike the ASR backends this serves an OpenAI-compatible /v1/chat/completions
+LLM, not transcription — so `transcribe`/`supports` are inert; the supervisor
+only calls `serve`/`health`, and the app's EnhanceService talks to it over HTTP.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import urllib.request
+
+from .base import ServeSpec, Transcript
+
+
+class MlxLmBackend:
+    id = "mlxlm"
+
+    def serve(self, spec: ServeSpec, *, stdout, stderr) -> subprocess.Popen:
+        # `python -m mlx_lm.server` loads the model from the HF cache and exposes
+        # /v1/chat/completions + /v1/models. Model download is an explicit step
+        # (`mynah models download` / the app), so pin the SERVING subprocess
+        # offline: it must use the already-cached weights and never stall on a
+        # runtime download (important behind slow proxies/VPNs).
+        env = {**os.environ, "HF_HUB_OFFLINE": "1"}
+        cmd = [
+            sys.executable, "-m", "mlx_lm.server",
+            "--model", spec.model_repo,
+            "--host", spec.host,
+            "--port", str(spec.port),
+            *spec.extra_args,
+        ]
+        return subprocess.Popen(cmd, stdout=stdout, stderr=stderr,
+                                env=env, start_new_session=True)
+
+    def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> bool:
+        try:
+            req = urllib.request.Request(base_url.rstrip("/") + "/v1/models")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def transcribe(self, *args, **kwargs) -> Transcript:  # not an ASR engine
+        raise NotImplementedError("mlxlm is an LLM backend, not ASR")
+
+    def supports(self, feature: str) -> bool:
+        return False

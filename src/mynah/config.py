@@ -112,6 +112,8 @@ def default_instances() -> list[InstanceCfg]:
         InstanceCfg(role="dictation", model="qwen3-asr-0.6b", port=8765, warmup=True),
         InstanceCfg(role="meeting", model="qwen3-asr-1.7b", port=8766, warmup=False,
                     relay=True, diarize=True),
+        InstanceCfg(role="enhance", engine="mlxlm", model="qwen3.5-4b", port=8767,
+                    warmup=False),
     ]
 
 
@@ -196,12 +198,20 @@ enabled = true
 relay   = true                     # front with a TCP relay; fixes MacWhisper (CFNetwork) timeouts
 diarize = true                     # diarizing endpoint: Qwen3-ASR + pyannote, inline 〔发言人N〕 labels
 
-# --- Cleanup LLM (optional, swappable) ----------------------------------------
-# backend: "lmstudio" (default) | "mlxlm" (headless mlx_lm.server) | "none"
+[[instances]]
+role    = "enhance"
+engine  = "mlxlm"                  # headless mlx_lm.server — Enhance LLM, no LM Studio needed
+model   = "qwen3.5-4b"             # registry id; download via `mynah models download qwen3.5-4b`
+port    = 8767
+warmup  = false
+enabled = true
+
+# --- Cleanup / Enhance LLM ----------------------------------------------------
+# backend: "mlxlm" (supervised, default) | "lmstudio" | "none"
 [cleanup]
-backend   = "lmstudio"
-endpoint  = "http://127.0.0.1:1234/v1"
-model     = ""                     # set to the model id you loaded in LM Studio
+backend   = "mlxlm"
+endpoint  = "http://127.0.0.1:8767/v1"   # the supervised enhance instance above
+model     = ""                     # blank -> auto-resolve from /v1/models
 timeout_s = 120
 system_prompt = """{cu.system_prompt}"""
 summary_prompt = """{cu.summary_prompt}"""
