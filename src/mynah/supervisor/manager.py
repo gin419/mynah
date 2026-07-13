@@ -17,6 +17,7 @@ from pathlib import Path
 from ..config import Config
 from .. import paths
 from .instance import ServeInstance
+from . import control
 from . import state as state_mod
 from .state import SupervisorState
 
@@ -108,8 +109,14 @@ class Supervisor:
             time.sleep(1.0)  # let the OS release the ports
 
         print(f"Supervisor starting {len(self.instances)} instance(s)...", flush=True)
+        disabled = control.read_disabled()
         for si in self.instances:
             self._backoff_idx[si.inst.role] = 0
+            if si.inst.role in disabled:
+                si.state.status = "stopped"
+                self._persist()
+                print(f"  [{si.inst.role}] unloaded (disabled) — skipping boot", flush=True)
+                continue
             self._boot(si)
             status = si.state.status
             print(f"  [{si.inst.role}] {si.inst.model} :{si.inst.port} -> {status}", flush=True)
@@ -119,13 +126,30 @@ class Supervisor:
             time.sleep(5.0)
             if self._stop:
                 break
+            disabled = control.read_disabled()
             changed = False
             for si in self.instances:
                 role = si.inst.role
+                if role in disabled:
+                    # User unloaded this model (to reclaim RAM). Stop it if running
+                    # and DON'T auto-restart — it stays down until re-loaded.
+                    if si.is_alive():
+                        print(f"  [{role}] unloaded by request; stopping to free memory", flush=True)
+                        si.stop(timeout_s=6.0)
+                        self._unhealthy_count[role] = 0
+                        self._backoff_idx[role] = 0
+                        changed = True
+                    continue
                 if not si.is_alive():
                     changed = True
                     self._unhealthy_count[role] = 0
-                    self._restart(si)
+                    if si.state.status == "stopped":
+                        # was unloaded, now re-loaded → clean boot (no backoff/restart count)
+                        print(f"  [{role}] loaded by request; starting", flush=True)
+                        self._backoff_idx[role] = 0
+                        self._boot(si)
+                    else:
+                        self._restart(si)
                 elif not si.health():
                     # process alive but endpoint unhealthy (e.g. uvicorn wedged on a
                     # stuck request). Give it a few checks, then force a restart so a
