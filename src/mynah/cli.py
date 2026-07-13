@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import subprocess
@@ -16,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import DISPLAY_NAME, PROJECT, __version__, config as config_mod, doctor, launchd, paths
+from . import DISPLAY_NAME, PROJECT, __version__, appapi, config as config_mod, doctor, launchd, paths
 from .supervisor import state as sstate
 
 _SYM = {"PASS": "✓", "WARN": "!", "FAIL": "✗"}
@@ -189,6 +190,9 @@ def cmd_models(args) -> int:
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
     if args.models_cmd in (None, "list", "status"):
+        if getattr(args, "json", False):
+            print(json.dumps(appapi.models_report()))
+            return 0
         print(f"{'ID':22s} {'ROLE':10s} {'QUANT':6s} {'SIZE':>7s}  STATUS")
         for spec in registry.all_models():
             st = model_status(spec, hf)
@@ -292,12 +296,93 @@ def cmd_clean(args) -> int:
 
 
 def cmd_doctor(args) -> int:
+    if getattr(args, "json", False):
+        report = appapi.doctor_report()
+        print(json.dumps(report))
+        return 1 if report["overall"] == doctor.FAIL else 0
     checks = doctor.run_checks()
     for c in checks:
         print(f"  {_SYM.get(c.level, '?')} {c.level:4s} {c.name:24s} {c.detail}")
     overall = doctor.summarize(checks)
     print(f"\noverall: {_SYM.get(overall)} {overall}")
     return 1 if overall == doctor.FAIL else 0
+
+
+def cmd_version(args) -> int:
+    """Version + backend-contract handshake payload (see D2)."""
+    info = appapi.version_info()
+    if getattr(args, "json", False):
+        print(json.dumps(info))
+    else:
+        print(f"{info['name']} {info['version']}  (backend_api {info['backend_api']})")
+    return 0
+
+
+def cmd_uninstall(args) -> int:
+    """Remove the backend's runtime + (optionally) downloaded models.
+
+    Stops the service, removes the launchd agent, and deletes the runtime home
+    (~/.mynah: config, logs, run-state). With --models it also deletes the
+    registry models from the HF cache. It does NOT delete the app's Library
+    (voice + transcripts live in the app's Application Support, handled app-side)
+    nor the Python package/venv it is running from (a process can't reliably
+    delete its own interpreter — printed as a manual follow-up instead).
+    """
+    removed: list[str] = []
+    errors: list[str] = []
+
+    # 1. stop the service (best-effort) and remove the launchd agent
+    try:
+        cmd_down(args)
+    except SystemExit:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"stop: {exc}")
+    if launchd.is_installed():
+        try:
+            launchd.uninstall()
+            removed.append(str(launchd.plist_path()))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"launchd: {exc}")
+
+    # 2. optionally delete downloaded models from the HF cache
+    if args.models:
+        from .models import registry, status as model_status
+        cfg = config_mod.load() if config_mod.exists() else None
+        hf = cfg.hf_home() if cfg else paths.default_hf_home()
+        for spec in registry.all_models():
+            st = model_status(spec, hf)
+            cdir = Path(st.local_path) if st.local_path else \
+                hf / "hub" / ("models--" + spec.hf_repo.replace("/", "--"))
+            if cdir.exists():
+                try:
+                    import shutil
+                    shutil.rmtree(cdir)
+                    removed.append(str(cdir))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"model {spec.id}: {exc}")
+
+    # 3. delete the runtime home (~/.mynah): config, logs, run-state
+    home = paths.home()
+    if home.exists():
+        try:
+            import shutil
+            shutil.rmtree(home)
+            removed.append(str(home))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"home: {exc}")
+
+    venv_hint = str(Path(sys.executable).parent.parent)
+    if getattr(args, "json", False):
+        print(json.dumps({"removed": removed, "errors": errors, "venv_hint": venv_hint}))
+    else:
+        for r in removed:
+            print(f"  removed {r}")
+        for e in errors:
+            _err(e)
+        print(f"\nDone. The Python package/venv remains at:\n  {venv_hint}")
+        print("Remove it manually (e.g. `uv tool uninstall mynah` or delete the venv) to fully uninstall.")
+    return 1 if errors else 0
 
 
 def cmd_install_launchd(args) -> int:
@@ -371,9 +456,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_logs)
 
     s = sub.add_parser("models", help="list/download models")
+    s.add_argument("--json", action="store_true", help="machine-readable output (list/status)")
     msub = s.add_subparsers(dest="models_cmd")
-    msub.add_parser("list", help="list registry + cache status")
-    msub.add_parser("status", help="alias of list")
+    ls = msub.add_parser("list", help="list registry + cache status")
+    ls.add_argument("--json", action="store_true", help="machine-readable output")
+    st = msub.add_parser("status", help="alias of list")
+    st.add_argument("--json", action="store_true", help="machine-readable output")
     d = msub.add_parser("download", help="download models")
     d.add_argument("id", nargs="?", help="a registry id")
     d.add_argument("--role", choices=["dictation", "meeting", "aligner", "diarize"])
@@ -398,7 +486,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_clean)
 
     s = sub.add_parser("doctor", help="preflight checks")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
     s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("version", help="version + backend-contract handshake")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
+    s.set_defaults(func=cmd_version)
+
+    s = sub.add_parser("uninstall", help="remove backend runtime (config/logs/launchd); --models also deletes weights")
+    s.add_argument("--models", action="store_true", help="also delete downloaded models from the HF cache")
+    s.add_argument("--yes", action="store_true", help="do not prompt (reserved; uninstall is non-interactive)")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
+    s.set_defaults(func=cmd_uninstall)
 
     s = sub.add_parser("install-launchd", help="auto-start at login")
     s.set_defaults(func=cmd_install_launchd)

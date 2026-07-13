@@ -27,7 +27,8 @@ def test_default_instances(tmp_home):
 
     cfg = config.init()
     roles = {i.role for i in cfg.enabled_instances()}
-    assert roles == {"dictation", "meeting"}
+    # The default config now ships the supervised Enhance instance too (mlxlm :8767).
+    assert roles == {"dictation", "meeting", "enhance"}
     dic = cfg.instance_by_role("dictation")
     meet = cfg.instance_by_role("meeting")
     assert dic.port == 8765 and dic.model == "qwen3-asr-0.6b" and dic.warmup is True
@@ -39,8 +40,9 @@ def test_load_roundtrip_defaults(tmp_home):
 
     config.init()
     cfg = config.load()
-    assert cfg.cleanup.backend == "lmstudio"
-    assert cfg.cleanup.endpoint.endswith(":1234/v1")
+    # Default cleanup migrated from LM Studio to the supervised mlx_lm.server (:8767).
+    assert cfg.cleanup.backend == "mlxlm"
+    assert cfg.cleanup.endpoint.endswith(":8767/v1")
     assert cfg.diarization.enabled is False
     assert cfg.base_url(cfg.instance_by_role("dictation")).endswith(":8765/v1")
 
