@@ -330,14 +330,26 @@ def cmd_uninstall(args) -> int:
     """
     removed: list[str] = []
     errors: list[str] = []
+    json_mode = getattr(args, "json", False)
 
-    # 1. stop the service (best-effort) and remove the launchd agent
-    try:
-        cmd_down(args)
-    except SystemExit:
-        pass
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"stop: {exc}")
+    # 1. stop the service (best-effort) and remove the launchd agent.
+    #    In --json mode, swallow cmd_down's human stdout so the ONLY thing on
+    #    stdout is the JSON payload the app parses.
+    def _stop() -> None:
+        try:
+            cmd_down(args)
+        except SystemExit:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"stop: {exc}")
+
+    if json_mode:
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            _stop()
+    else:
+        _stop()
     if launchd.is_installed():
         try:
             launchd.uninstall()
