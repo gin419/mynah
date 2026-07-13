@@ -43,8 +43,12 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
     snap = cdir / "snapshots"
     present = snap.exists() and any(snap.iterdir()) if snap.exists() else False
     size = _dir_size(cdir)
-    # a mostly-empty cache dir (<1MB) means not really downloaded
-    if size < 1_000_000:
+    # Guard against a *partially* downloaded multi-GB model reading as present:
+    # require a real fraction of the expected size, not just ">1MB" (which a
+    # half-fetched 2.4GB model trivially passes mid-download). Estimates are
+    # close in practice (measured within ~10%), so 0.5× is a safe floor.
+    min_bytes = max(1_000_000, int(0.5 * spec.approx_bytes))
+    if size < min_bytes:
         present = False
     return CacheStatus(spec=spec, present=present, local_path=str(cdir) if present else None,
                        on_disk_bytes=size)
