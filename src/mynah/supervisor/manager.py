@@ -167,70 +167,90 @@ class Supervisor:
             disabled = control.read_disabled()
             changed = False
             for si in self.instances:
-                role = si.inst.role
-                if role in disabled:
-                    # User unloaded this model (to reclaim RAM). Stop it if running
-                    # and DON'T auto-restart — it stays down until re-loaded. Also
-                    # clears a tripped breaker, so a re-load is a genuine fresh start.
-                    self._broken.discard(role)
-                    if si.is_alive():
-                        print(f"  [{role}] unloaded by request; stopping to free memory", flush=True)
-                        si.stop(timeout_s=6.0)
-                        changed = True
-                    elif si.state.status != "stopped":
-                        # a failed/dead role → mark stopped so a later re-load boots cleanly
-                        si.state.status = "stopped"
-                        changed = True
-                    self._reset_health(role)
-                    continue
-
-                if role in self._broken:
-                    # breaker tripped: stay "failed", no auto-restart, until the user
-                    # re-loads (unload→load) or the supervisor is restarted.
-                    continue
-
-                if not si.is_alive():
+                if self._tick(si, disabled):
                     changed = True
-                    self._unhealthy_count[role] = 0
-                    self._healthy_ticks[role] = 0
-                    if si.state.status == "stopped":
-                        # was unloaded, now re-loaded → clean boot (no backoff/restart count)
-                        print(f"  [{role}] loaded by request; starting", flush=True)
-                        self._reset_health(role)
-                        self._boot(si)
-                    else:
-                        self._restart(si)
-                elif not si.health():
-                    # process alive but endpoint unhealthy (e.g. uvicorn wedged on a
-                    # stuck request). Give it a few checks, then force a restart so a
-                    # wedged engine self-heals instead of hanging forever.
-                    self._unhealthy_count[role] = self._unhealthy_count.get(role, 0) + 1
-                    self._healthy_ticks[role] = 0
-                    if si.state.status != "unhealthy":
-                        si.state.status = "unhealthy"
-                        changed = True
-                    if self._unhealthy_count[role] >= 3:  # ~15s of unhealthiness
-                        print(f"  [{role}] unhealthy for {self._unhealthy_count[role]} checks; "
-                              f"forcing restart", flush=True)
-                        self._unhealthy_count[role] = 0
-                        si.state.last_error = "endpoint unhealthy (wedged); forced restart"
-                        self._restart(si)  # si.stop() SIGKILLs a wedged process
-                        changed = True
-                else:
-                    # alive AND healthy — only SUSTAINED health resets the breaker, so a
-                    # start-then-crash loop can't masquerade as recovery every 1s.
-                    self._unhealthy_count[role] = 0
-                    self._healthy_ticks[role] = self._healthy_ticks.get(role, 0) + 1
-                    if self._healthy_ticks[role] >= _RECOVER_TICKS and (
-                        self._backoff_idx.get(role) or self._consec_fail.get(role)
-                    ):
-                        self._backoff_idx[role] = 0
-                        self._consec_fail[role] = 0
             if changed:
                 self._persist()
 
         self._shutdown()
         return 0
+
+    def _tick(self, si: ServeInstance, disabled) -> bool:
+        """One monitor step for one instance; returns True if state changed.
+
+        Extracted from the monitor loop so the crash-loop / recovery logic is
+        unit-testable without spinning up the whole supervisor.
+        """
+        role = si.inst.role
+        if role in disabled:
+            # User unloaded this model (to reclaim RAM). Stop it if running and
+            # DON'T auto-restart — it stays down until re-loaded. Also clears a
+            # tripped breaker, so a re-load is a genuine fresh start.
+            self._broken.discard(role)
+            changed = False
+            if si.is_alive():
+                print(f"  [{role}] unloaded by request; stopping to free memory", flush=True)
+                si.stop(timeout_s=6.0)
+                changed = True
+            elif si.state.status != "stopped":
+                # a failed/dead role → mark stopped so a later re-load boots cleanly
+                si.state.status = "stopped"
+                changed = True
+            self._reset_health(role)
+            return changed
+
+        if role in self._broken:
+            # breaker tripped: stay "failed", no auto-restart, until the user
+            # re-loads (unload→load) or the supervisor is restarted.
+            return False
+
+        if not si.is_alive():
+            self._unhealthy_count[role] = 0
+            self._healthy_ticks[role] = 0
+            if si.state.status == "stopped":
+                # was unloaded, now re-loaded → clean boot. A deliberate re-load is
+                # a fresh slate, so drop the (possibly scary) cumulative restart count.
+                print(f"  [{role}] loaded by request; starting", flush=True)
+                self._reset_health(role)
+                si.state.restarts = 0
+                self._boot(si)
+            else:
+                self._restart(si)
+            return True
+
+        if not si.health():
+            # process alive but endpoint unhealthy (e.g. uvicorn wedged on a stuck
+            # request). Give it a few checks, then force a restart so a wedged engine
+            # self-heals instead of hanging forever.
+            self._unhealthy_count[role] = self._unhealthy_count.get(role, 0) + 1
+            self._healthy_ticks[role] = 0
+            changed = False
+            if si.state.status != "unhealthy":
+                si.state.status = "unhealthy"
+                changed = True
+            if self._unhealthy_count[role] >= 3:  # ~15s of unhealthiness
+                print(f"  [{role}] unhealthy for {self._unhealthy_count[role]} checks; "
+                      f"forcing restart", flush=True)
+                self._unhealthy_count[role] = 0
+                si.state.last_error = "endpoint unhealthy (wedged); forced restart"
+                self._restart(si)  # si.stop() SIGKILLs a wedged process
+                changed = True
+            return changed
+
+        # alive AND healthy — only SUSTAINED health (>= _RECOVER_TICKS) counts as a
+        # real recovery: a start-then-crash loop briefly reports ready every cycle.
+        # On real recovery, clear the crash-loop bookkeeping AND the restart counter
+        # so a since-fixed engine stops showing a scary cumulative count.
+        self._unhealthy_count[role] = 0
+        self._healthy_ticks[role] = self._healthy_ticks.get(role, 0) + 1
+        if self._healthy_ticks[role] >= _RECOVER_TICKS and (
+            self._backoff_idx.get(role) or self._consec_fail.get(role) or si.state.restarts
+        ):
+            self._backoff_idx[role] = 0
+            self._consec_fail[role] = 0
+            si.state.restarts = 0
+            return True
+        return False
 
     def _restart(self, si: ServeInstance) -> None:
         role = si.inst.role
