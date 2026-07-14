@@ -80,7 +80,12 @@ REGISTRY: list[ModelSpec] = [
         engine="pyannote",
         hf_repo="pyannote/speaker-diarization-community-1",
         role="diarize",
-        approx_bytes=int(0.5 * GB),
+        # The community-1 repo is tiny (~34 MB on disk — segmentation +
+        # embedding weights, not a full LLM). This MUST be accurate: `status()`
+        # treats a model present only above 0.5×approx_bytes, so an inflated
+        # estimate (the old 0.5 GB) marked a fully-downloaded model as "missing"
+        # forever and the UI would re-download in a loop.
+        approx_bytes=int(0.035 * GB),
         quant="fp16",
         gated=True,
         env_token="PYANNOTE_AUTH_TOKEN",
