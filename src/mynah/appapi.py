@@ -68,8 +68,10 @@ def models_report() -> dict[str, Any]:
             "hf_repo": spec.hf_repo,
             "quant": spec.quant,
             "approx_gb": round(spec.approx_gb, 2),
+            "approx_bytes": spec.approx_bytes,
             "present": st.present,
             "on_disk_gb": round(st.on_disk_bytes / 1e9, 2),
+            "on_disk_bytes": st.on_disk_bytes,   # byte-accurate → live download speed (app side)
             "gated": spec.gated,
             "required": spec.id in required,
         })

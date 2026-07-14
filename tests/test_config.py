@@ -43,6 +43,9 @@ def test_load_roundtrip_defaults(tmp_home):
     # Default cleanup migrated from LM Studio to the supervised mlx_lm.server (:8767).
     assert cfg.cleanup.backend == "mlxlm"
     assert cfg.cleanup.endpoint.endswith(":8767/v1")
+    # The cleanup model is PINNED to the enhance repo (blank auto-resolve mis-picks
+    # an ASR model once the cache holds several models).
+    assert cfg.cleanup.model == "lmstudio-community/Qwen3.5-4B-MLX-4bit"
     assert cfg.diarization.enabled is False
     assert cfg.base_url(cfg.instance_by_role("dictation")).endswith(":8765/v1")
 

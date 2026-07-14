@@ -169,6 +169,16 @@ def init(force: bool = False) -> Config:
 def render_default(api_key: str) -> str:
     """Render the default config.toml text (prompts inline as multi-line strings)."""
     cu = CleanupCfg()
+    # Pin the cleanup model to the Enhance instance's HF repo. Leaving it blank
+    # makes clients auto-resolve from mlx_lm's /v1/models — but that lists the
+    # WHOLE HF cache, so once other (ASR) models are cached the first entry is an
+    # ASR model and Enhance silently sends the wrong model → falls back to raw
+    # (fillers survive). Pinning avoids that.
+    from .models import registry
+    try:
+        enhance_repo = registry.get("qwen3.5-4b").hf_repo
+    except Exception:  # noqa: BLE001
+        enhance_repo = ""
     return f'''# Mynah configuration  (chmod 600 — contains your API key)
 # Docs: see README.md. Edit and run `mynah restart`.
 
@@ -211,7 +221,7 @@ enabled = true
 [cleanup]
 backend   = "mlxlm"
 endpoint  = "http://127.0.0.1:8767/v1"   # the supervised enhance instance above
-model     = ""                     # blank -> auto-resolve from /v1/models
+model     = "{enhance_repo}"       # pin the Enhance model (blank auto-resolve mis-picks an ASR model)
 timeout_s = 120
 system_prompt = """{cu.system_prompt}"""
 summary_prompt = """{cu.summary_prompt}"""

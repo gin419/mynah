@@ -29,8 +29,11 @@ def test_models_report_shape(tmp_home):
     assert isinstance(rep["models"], list) and rep["models"], "registry should not be empty"
     m = rep["models"][0]
     for key in ("id", "role", "engine", "hf_repo", "quant", "approx_gb",
-                "present", "on_disk_gb", "gated", "required"):
+                "approx_bytes", "present", "on_disk_gb", "on_disk_bytes",
+                "gated", "required"):
         assert key in m, f"missing key {key}"
+    assert isinstance(m["on_disk_bytes"], int)
+    assert isinstance(m["approx_bytes"], int)
     # the dictation model is referenced by a default enabled instance
     dictation = next(x for x in rep["models"] if x["id"] == "qwen3-asr-0.6b")
     assert dictation["required"] is True
