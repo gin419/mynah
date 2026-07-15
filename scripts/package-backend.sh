@@ -67,7 +67,20 @@ stage() {
 
   log "installing mynah + deps into the bundled interpreter"
   "$PY" -m pip install --upgrade pip >/dev/null
-  "$PY" -m pip install "$ROOT"          # the mynah package + its dependencies
+  # [diarize] is required: the default config enables diarize=true on the
+  # meeting engine, and pyannote/torch live only in that extra — a pkg built
+  # without it ships the silent meeting-500 trap. Constraints come from
+  # uv.lock so pip can't re-resolve to versions we never tested.
+  command -v uv >/dev/null || { echo "uv is required to export constraints from uv.lock" >&2; exit 1; }
+  # --locked (not --frozen): assert uv.lock matches pyproject.toml, so a dep
+  # added without re-locking fails the BUILD instead of sailing through
+  # unconstrained into the pkg.
+  (cd "$ROOT" && uv export --locked --extra diarize --no-dev --no-emit-project --no-hashes \
+      -o "$BUILD/constraints.txt")
+  "$PY" -m pip install "$ROOT[diarize]" -c "$BUILD/constraints.txt"
+  log "smoke-testing the staged interpreter (mynah + torch + pyannote import)"
+  "$PY" -c "import mynah, torch, pyannote.audio" \
+    || { echo "staged interpreter failed the import smoke test" >&2; exit 1; }
 
   write_launcher "$STAGE$INSTALL_ROOT/bin/mynah"
   log "staged root ready ($(du -sh "$STAGE$INSTALL_ROOT" | cut -f1))"

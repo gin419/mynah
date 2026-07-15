@@ -47,6 +47,15 @@ def render() -> bytes:
             "PATH": path_env,
             "HF_HOME": str(paths.default_hf_home()),
             f"{PROJECT.upper()}_HOME": str(paths.home()),
+            # Engines must boot from the local cache, never the network: without
+            # this, an upstream `main` moving past a side-loaded/cached revision
+            # makes snapshot_download silently start a multi-GB re-download at
+            # boot (mlxlm self-pins; the ASR/diarize engines don't). Downloads
+            # still work — `mynah models download` and the app spawn their own
+            # subprocesses, which don't inherit this plist env. Trade-off: a
+            # genuinely missing model now fails boot with an offline error
+            # instead of auto-downloading.
+            "HF_HUB_OFFLINE": "1",
         },
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
@@ -65,11 +74,11 @@ def install() -> Path:
     # (re)load into launchd
     subprocess.run(["launchctl", "bootout", _domain_target()],
                    capture_output=True, text=True)  # ignore if not loaded
-    subprocess.run(
-        ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(p)],
-        capture_output=True, text=True,
-    )
-    subprocess.run(["launchctl", "enable", _domain_target()], capture_output=True, text=True)
+    # Must be the RETRIED bootstrap: right after that bootout a previously
+    # RUNNING supervisor lingers in the domain while it drains its engines, and
+    # a single bootstrap fails transiently (error 5) — leaving the plist on
+    # disk but nothing loaded, so RunAtLoad never fires. See bootstrap().
+    bootstrap()
     return p
 
 
