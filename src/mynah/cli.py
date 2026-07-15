@@ -185,7 +185,8 @@ def cmd_logs(args) -> int:
 
 
 def cmd_models(args) -> int:
-    from .models import registry, status as model_status, download, GatedModelError, resolve_token
+    from .models import (registry, status as model_status, download, GatedModelError,
+                         resolve_token, download_from_mirror, resolve_source, MirrorError)
     cfg = config_mod.load() if config_mod.exists() else None
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
@@ -207,11 +208,21 @@ def cmd_models(args) -> int:
             _err("nothing to download (check id/--role/--all)")
             return 1
         token = resolve_token(cfg.diarization.token if cfg else None)
+        source, mirror_base = resolve_source(cfg)
         rc = 0
         for spec in specs:
-            print(f"\n==> downloading {spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB)...")
+            via = f" via mirror" if source == "mirror" and mirror_base else ""
+            print(f"\n==> downloading {spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB){via}...")
             try:
-                path = download(spec, hf, token=token if spec.gated else None)
+                if source == "mirror" and mirror_base:
+                    try:
+                        path = download_from_mirror(spec, mirror_base, hf)
+                    except MirrorError as mexc:
+                        print(f"    mirror unavailable ({mexc}); falling back to HuggingFace",
+                              file=sys.stderr)
+                        path = download(spec, hf, token=token if spec.gated else None)
+                else:
+                    path = download(spec, hf, token=token if spec.gated else None)
                 print(f"    done: {path}")
             except GatedModelError as exc:
                 _err(str(exc))

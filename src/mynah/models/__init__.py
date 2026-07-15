@@ -2,7 +2,10 @@ from .registry import ModelSpec, REGISTRY, get, all_models, by_role  # noqa: F40
 from .download import (  # noqa: F401
     CacheStatus,
     GatedModelError,
+    MirrorError,
     download,
+    download_from_mirror,
+    resolve_source,
     status,
     resolve_token,
     free_disk_bytes,

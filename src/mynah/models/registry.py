@@ -20,6 +20,12 @@ class ModelSpec:
     gated: bool = False
     env_token: str | None = None  # env var the engine expects for a gated repo
     notes: str = ""
+    # License metadata — surfaced to the app's first-run "Models & Licenses"
+    # consent screen and the redistribution/mirror decision. All current models
+    # are permissive (Apache-2.0 / CC-BY-4.0); see the license audit.
+    license: str = ""       # e.g. "Apache-2.0", "CC-BY-4.0"
+    license_url: str = ""   # canonical license text
+    attribution: str = ""   # who to credit when redistributing
 
     @property
     def approx_gb(self) -> float:
@@ -27,6 +33,12 @@ class ModelSpec:
 
 
 GB = 1_000_000_000
+
+APACHE2 = "Apache-2.0"
+APACHE2_URL = "https://www.apache.org/licenses/LICENSE-2.0"
+CCBY4 = "CC-BY-4.0"
+CCBY4_URL = "https://creativecommons.org/licenses/by/4.0/"
+QWEN_CREDIT = "Qwen · Alibaba"
 
 REGISTRY: list[ModelSpec] = [
     ModelSpec(
@@ -37,6 +49,7 @@ REGISTRY: list[ModelSpec] = [
         approx_bytes=int(1.9 * GB),
         quant="fp16",
         notes="Fast, low-latency dictation (RTF ~0.08).",
+        license=APACHE2, license_url=APACHE2_URL, attribution=QWEN_CREDIT,
     ),
     ModelSpec(
         id="qwen3-asr-1.7b",
@@ -46,6 +59,7 @@ REGISTRY: list[ModelSpec] = [
         approx_bytes=int(4.7 * GB),
         quant="fp16",
         notes="Accurate meetings / mixed CN-EN (RTF ~0.27).",
+        license=APACHE2, license_url=APACHE2_URL, attribution=QWEN_CREDIT,
     ),
     ModelSpec(
         id="qwen3-asr-1.7b-4bit",
@@ -55,6 +69,8 @@ REGISTRY: list[ModelSpec] = [
         approx_bytes=int(1.5 * GB),
         quant="4bit",
         notes="Optional 4-bit 1.7B for smaller machines / lower RAM.",
+        license=APACHE2, license_url=APACHE2_URL,
+        attribution=f"{QWEN_CREDIT} · 4-bit quant by mlx-community",
     ),
     ModelSpec(
         id="qwen3-aligner",
@@ -64,6 +80,7 @@ REGISTRY: list[ModelSpec] = [
         approx_bytes=int(1.2 * GB),
         quant="fp16",
         notes="Forced aligner — only needed for word timestamps / SRT/VTT.",
+        license=APACHE2, license_url=APACHE2_URL, attribution=QWEN_CREDIT,
     ),
     ModelSpec(
         id="qwen3.5-4b",
@@ -74,6 +91,8 @@ REGISTRY: list[ModelSpec] = [
         quant="4bit",
         notes="Enhance LLM — polishes transcripts (de-filler / bullets / tone) "
               "via a supervised mlx_lm.server, replacing the LM Studio dependency.",
+        license=APACHE2, license_url=APACHE2_URL,
+        attribution=f"{QWEN_CREDIT} · 4-bit quant by lmstudio-community",
     ),
     ModelSpec(
         id="pyannote-diarization",
@@ -89,7 +108,10 @@ REGISTRY: list[ModelSpec] = [
         quant="fp16",
         gated=True,
         env_token="PYANNOTE_AUTH_TOKEN",
-        notes="GATED: accept terms at hf.co/pyannote/speaker-diarization-community-1.",
+        notes="GATED: accept terms at hf.co/pyannote/speaker-diarization-community-1. "
+              "License is CC-BY-4.0 — the HF gate is a soft lead-gen form, not a "
+              "license wall; redistribution is permitted with attribution.",
+        license=CCBY4, license_url=CCBY4_URL, attribution="pyannote · pyannoteAI",
     ),
 ]
 

@@ -106,6 +106,101 @@ def resolve_token(explicit: str | None) -> str | None:
     return None
 
 
+class MirrorError(RuntimeError):
+    """A self-hosted mirror download failed — the caller should fall back to HF."""
+
+
+def resolve_source(cfg) -> tuple[str, str]:
+    """Resolve the model download source: (source, mirror_base_url).
+
+    Env overrides config (the app subprocess passes MYNAH_MODEL_SOURCE /
+    MYNAH_MODEL_MIRROR). Defaults to ("official", "").
+    """
+    import os
+    src = (os.environ.get("MYNAH_MODEL_SOURCE")
+           or (cfg.models.source if cfg else "") or "official").strip()
+    base = (os.environ.get("MYNAH_MODEL_MIRROR")
+            or (cfg.models.mirror_base_url if cfg else "") or "").strip().rstrip("/")
+    return src, base
+
+
+def _req(url: str):
+    import urllib.request
+    return urllib.request.Request(url, headers={"User-Agent": "mynah-models"})
+
+
+def download_from_mirror(spec: ModelSpec, base_url: str, hf_home: Path) -> str:
+    """Fetch `spec` from a self-hosted mirror and extract into the HF cache.
+
+    The mirror is a plain directory (e.g. a Cloudflare R2 bucket) exposing:
+      * `<base_url>/manifest.json` —
+          {"models": {"<id>": {"file": "<name>.tar.gz",
+                                "sha256": "<hex>", "bytes": 123}}}
+      * the referenced tarballs, each packing the top-level HF cache dir
+        `models--<org>--<name>/...` (i.e.
+        `tar czf x.tar.gz -C <hf_home>/hub models--<org>--<name>`).
+
+    The stream is piped straight through tar extraction, so on-disk bytes grow
+    live and the app's progress polling works unchanged. sha256 is verified
+    afterward; on any failure the partial dir is removed and MirrorError is
+    raised so the caller can fall back to the official source.
+    """
+    import hashlib
+    import json
+    import tarfile
+    import urllib.error
+    import urllib.request
+
+    manifest_url = f"{base_url}/manifest.json"
+    try:
+        with urllib.request.urlopen(_req(manifest_url), timeout=30) as r:
+            manifest = json.loads(r.read().decode("utf-8"))
+    except (urllib.error.URLError, ValueError, OSError) as exc:
+        raise MirrorError(f"cannot read mirror manifest ({manifest_url}): {exc}") from exc
+
+    entry = (manifest.get("models") or {}).get(spec.id) or manifest.get(spec.id)
+    if not entry or not entry.get("file"):
+        raise MirrorError(f"'{spec.id}' not found in mirror manifest")
+    fn = entry["file"]
+    file_url = fn if fn.startswith(("http://", "https://")) else f"{base_url}/{fn}"
+    expected = (entry.get("sha256") or "").lower()
+
+    hub = hf_home / "hub"
+    hub.mkdir(parents=True, exist_ok=True)
+    cache_dir = _repo_cache_dir(hf_home, spec.hf_repo)
+
+    h = hashlib.sha256()
+
+    class _HashingReader:
+        def __init__(self, fp):
+            self._fp = fp
+
+        def read(self, n=-1):
+            b = self._fp.read(n)
+            if b:
+                h.update(b)
+            return b
+
+    try:
+        with urllib.request.urlopen(_req(file_url), timeout=60) as resp:
+            with tarfile.open(fileobj=_HashingReader(resp), mode="r|gz") as tf:
+                # filter="data" (Python 3.12+) blocks path-traversal / device
+                # members from a malformed or hostile tarball.
+                tf.extractall(hub, filter="data")
+    except (urllib.error.URLError, tarfile.TarError, OSError) as exc:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        raise MirrorError(f"mirror download failed for '{spec.id}': {exc}") from exc
+
+    if expected and h.hexdigest() != expected:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        raise MirrorError(f"checksum mismatch for '{spec.id}' — mirror tarball corrupt?")
+    if not cache_dir.exists():
+        raise MirrorError(
+            f"mirror tarball for '{spec.id}' did not contain '{cache_dir.name}/' "
+            f"— check how it was packed (tar -C <hf_home>/hub {cache_dir.name})")
+    return str(cache_dir)
+
+
 def free_disk_bytes(path: Path) -> int:
     usage = shutil.disk_usage(path)
     return usage.free

@@ -74,6 +74,9 @@ def models_report() -> dict[str, Any]:
             "on_disk_bytes": st.on_disk_bytes,   # byte-accurate → live download speed (app side)
             "gated": spec.gated,
             "required": spec.id in required,
+            "license": spec.license,
+            "license_url": spec.license_url,
+            "attribution": spec.attribution,
         })
     return {
         "hf_home": str(hf),

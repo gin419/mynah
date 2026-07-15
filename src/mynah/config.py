@@ -78,6 +78,16 @@ class DiarizationCfg:
 
 
 @dataclass
+class ModelsCfg:
+    # Where `mynah models download` fetches weights from.
+    #   "official" -> HuggingFace (default).
+    #   "mirror"   -> a self-hosted base URL with manifest.json + per-model
+    #                 tarballs (e.g. a Cloudflare R2 bucket) — China-friendly.
+    source: str = "official"
+    mirror_base_url: str = ""
+
+
+@dataclass
 class PathsCfg:
     hf_home: str = ""  # blank -> paths.default_hf_home()
 
@@ -88,6 +98,7 @@ class Config:
     instances: list[InstanceCfg] = field(default_factory=list)
     cleanup: CleanupCfg = field(default_factory=CleanupCfg)
     diarization: DiarizationCfg = field(default_factory=DiarizationCfg)
+    models: ModelsCfg = field(default_factory=ModelsCfg)
     paths: PathsCfg = field(default_factory=PathsCfg)
 
     # -- helpers --
@@ -135,6 +146,7 @@ def load() -> Config:
     server = ServerCfg(**_pick(data.get("server", {}), ServerCfg))
     cleanup = CleanupCfg(**_pick(data.get("cleanup", {}), CleanupCfg))
     diar = DiarizationCfg(**_pick(data.get("diarization", {}), DiarizationCfg))
+    mdl = ModelsCfg(**_pick(data.get("models", {}), ModelsCfg))
     pth = PathsCfg(**_pick(data.get("paths", {}), PathsCfg))
 
     instances: list[InstanceCfg] = []
@@ -145,7 +157,8 @@ def load() -> Config:
     if not instances:
         instances = default_instances()
 
-    return Config(server=server, instances=instances, cleanup=cleanup, diarization=diar, paths=pth)
+    return Config(server=server, instances=instances, cleanup=cleanup, diarization=diar,
+                  models=mdl, paths=pth)
 
 
 def _pick(raw: dict, cls) -> dict:
@@ -231,6 +244,11 @@ summary_prompt = """{cu.summary_prompt}"""
 enabled = false
 token   = ""                       # PYANNOTE_AUTH_TOKEN; blank -> use your HF login token
 model   = "pyannote-diarization"
+
+# --- Model download source ----------------------------------------------------
+[models]
+source          = "official"       # "official" (HuggingFace) | "mirror"
+mirror_base_url = ""               # dir with manifest.json + tarballs (e.g. https://models.example.com)
 
 [paths]
 hf_home = ""                       # blank -> reuse ~/.cache/huggingface
