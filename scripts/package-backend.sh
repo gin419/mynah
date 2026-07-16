@@ -35,9 +35,12 @@ PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/
 
 INSTALL_ROOT="/usr/local/mynah"        # fixed on-disk location
 PKG_ID="ai.mynah.backend"
-VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/mynah/__init__.py 2>/dev/null || echo 0.1.0)"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Resolve VERSION from the repo, not the CWD — `manifest` is documented to run
+# post-signing and may be invoked from anywhere; a CWD-relative read would
+# silently stamp the 0.1.0 fallback into backend-pkg.json.
+VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$ROOT/src/mynah/__init__.py" 2>/dev/null || echo 0.1.0)"
 BUILD="$ROOT/build"
 CACHE="$BUILD/cache"
 STAGE="$BUILD/stage"                    # mirrors the target filesystem
@@ -124,7 +127,37 @@ pkg() {
     --install-location "/" \
     "$OUT"
   log "built: $OUT"
+  manifest "$OUT"
   echo "Next: scripts/sign-notarize.sh \"$OUT\"   (D8, needs a Developer ID)"
+  echo "⚠️  productsign rewrites the pkg — after signing, regenerate the manifest:"
+  echo "    scripts/package-backend.sh manifest <signed.pkg>"
+}
+
+# backend-pkg.json — the distribution manifest the app's one-click backend
+# install reads from the download site (must sit next to the .pkg it names).
+# Regenerate AFTER signing: productsign rewrites the file, so a manifest made
+# from the unsigned pkg has the wrong sha256.
+manifest() {
+  local target="${1:-$OUT}"
+  [ -f "$target" ] || { echo "no pkg at $target" >&2; exit 1; }
+  # Warn (don't block — pkg() legitimately calls this on the unsigned build) if
+  # the target isn't productsign'd: an unsigned pkg published to the site is
+  # both a Gatekeeper failure and a sha256 that won't survive signing.
+  if ! pkgutil --check-signature "$target" >/dev/null 2>&1; then
+    echo "⚠️  $(basename "$target") is NOT signed — don't publish this one; sign then re-run manifest." >&2
+  fi
+  local sha size
+  sha="$(shasum -a 256 "$target" | cut -d' ' -f1)"
+  size="$(stat -f%z "$target")"
+  cat > "$BUILD/backend-pkg.json" <<EOF
+{
+  "version": "$VERSION",
+  "file": "$(basename "$target")",
+  "sha256": "$sha",
+  "size_bytes": $size
+}
+EOF
+  log "manifest: $BUILD/backend-pkg.json ($(basename "$target"), $(du -h "$target" | cut -f1))"
 }
 
 # Validate the packaging pipeline (launcher + pkgbuild + symlink + payload)
@@ -160,7 +193,8 @@ case "${1:-all}" in
   download)       download ;;
   stage)          stage ;;
   pkg)            pkg ;;
+  manifest)       manifest "${2:-}" ;;
   all)            stage; pkg ;;
   test-mechanics) test_mechanics ;;
-  *) echo "usage: $0 {all|download|stage|pkg|test-mechanics}" >&2; exit 64 ;;
+  *) echo "usage: $0 {all|download|stage|pkg|manifest [pkg-path]|test-mechanics}" >&2; exit 64 ;;
 esac
