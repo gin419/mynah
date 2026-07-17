@@ -122,7 +122,7 @@ def default_instances() -> list[InstanceCfg]:
     return [
         InstanceCfg(role="dictation", model="qwen3-asr-0.6b", port=8765, warmup=True),
         InstanceCfg(role="meeting", model="qwen3-asr-1.7b", port=8766, warmup=False,
-                    relay=True, diarize=True),
+                    relay=True, diarize=True, enabled=False),  # meetings ship in v2
         InstanceCfg(role="enhance", engine="mlxlm", model="qwen3.5-4b", port=8767,
                     warmup=False),
     ]
@@ -217,7 +217,7 @@ model   = "qwen3-asr-1.7b"
 port    = 8766
 dtype   = "float16"
 warmup  = false
-enabled = true
+enabled = false                    # meetings ship in v2 - set true and download qwen3-asr-1.7b to enable
 relay   = true                     # front with a TCP relay; fixes MacWhisper (CFNetwork) timeouts
 diarize = true                     # diarizing endpoint: Qwen3-ASR + pyannote, inline 〔发言人N〕 labels
 

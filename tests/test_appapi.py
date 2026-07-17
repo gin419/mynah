@@ -39,6 +39,18 @@ def test_models_report_shape(tmp_home):
     assert dictation["required"] is True
 
 
+def test_models_report_meeting_not_required_by_default(tmp_home):
+    """Meetings ship in v2 — the default config disables the meeting instance,
+    so its 1.7B model must not be marked required (the app skips it on first run)."""
+    from mynah import appapi, config
+
+    config.init()
+    by_id = {m["id"]: m for m in appapi.models_report()["models"]}
+    assert by_id["qwen3-asr-1.7b"]["required"] is False
+    assert by_id["qwen3-asr-0.6b"]["required"] is True
+    assert by_id["qwen3.5-4b"]["required"] is True  # enhance still ships enabled
+
+
 def test_doctor_report_shape(tmp_home):
     from mynah import appapi
 

@@ -27,12 +27,28 @@ def test_default_instances(tmp_home):
 
     cfg = config.init()
     roles = {i.role for i in cfg.enabled_instances()}
-    # The default config now ships the supervised Enhance instance too (mlxlm :8767).
-    assert roles == {"dictation", "meeting", "enhance"}
+    # Meetings ship in v2 — a fresh install runs only dictation + enhance.
+    assert roles == {"dictation", "enhance"}
     dic = cfg.instance_by_role("dictation")
     meet = cfg.instance_by_role("meeting")
     assert dic.port == 8765 and dic.model == "qwen3-asr-0.6b" and dic.warmup is True
-    assert meet.port == 8766 and meet.model == "qwen3-asr-1.7b"
+    assert meet.port == 8766 and meet.model == "qwen3-asr-1.7b" and meet.enabled is False
+
+
+def test_template_matches_default_instances(tmp_home):
+    """The TOML template and the code fallback must agree on (role, enabled)."""
+    import tomllib
+
+    from mynah import config
+
+    data = tomllib.loads(config.render_default("sk-mynah-test"))
+    by_role = {raw["role"]: raw for raw in data["instances"]}
+    assert by_role["dictation"]["enabled"] is True
+    assert by_role["meeting"]["enabled"] is False  # meetings ship in v2
+    assert by_role["enhance"]["enabled"] is True
+    template = [(raw["role"], raw.get("enabled", True)) for raw in data["instances"]]
+    fallback = [(i.role, i.enabled) for i in config.default_instances()]
+    assert template == fallback
 
 
 def test_load_roundtrip_defaults(tmp_home):

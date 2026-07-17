@@ -2,6 +2,7 @@
 
     mynah init | up | down | restart | status | logs
     mynah models list | download | status
+    mynah instance enable|disable <role>
     mynah transcribe <file> [--role --context --diarize -f --clean --summary -o]
     mynah clean <textfile|-> [-o]
     mynah doctor | install-launchd | uninstall-launchd | rotate-key
@@ -260,6 +261,85 @@ def _select_download_specs(args, cfg):
     return []
 
 
+def cmd_instance(args) -> int:
+    """Toggle an [[instances]] block's `enabled` flag (mynah instance enable|disable).
+
+    The config file carries comments, the api key and multi-line prompts, so a
+    TOML re-render would destroy user content — instead do a line-oriented edit
+    that touches ONLY the `enabled` line inside the matching block, inserting
+    one if absent (the dataclass default is enabled=True, so absence means
+    enabled). The edited text is validated with tomllib BEFORE it replaces the
+    file, so a failed edit can never leave a broken config behind.
+    """
+    import re
+    import tomllib
+
+    want = bool(args.enable)
+    value = "true" if want else "false"
+    p = paths.config_path()
+    if not p.exists():
+        _err(f"no config at {p} — run `mynah init` first")
+        return 3
+    original = p.read_text(encoding="utf-8")
+    try:
+        data = tomllib.loads(original)
+    except tomllib.TOMLDecodeError as exc:
+        _err(f"config does not parse: {exc}")
+        return 1
+
+    roles = [raw.get("role", "?") for raw in data.get("instances", [])]
+    if args.role not in roles:
+        _err(f"no instance with role '{args.role}' (available: {', '.join(roles) or 'none'})")
+        return 2
+    idx = roles.index(args.role)
+
+    # Locate the idx-th [[instances]] block: its header line up to the next
+    # table header (or EOF). tomllib preserves array-of-tables source order,
+    # so block N in the text is instances[N] in the parsed data.
+    lines = original.splitlines(keepends=True)
+    header_re = re.compile(r"^\s*\[\[instances\]\]\s*(#.*)?$")
+    starts = [i for i, ln in enumerate(lines) if header_re.match(ln)]
+    if idx >= len(starts):
+        _err("could not locate the [[instances]] block — edit config.toml manually")
+        return 1
+    start = starts[idx]
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^\s*\[", lines[i]):
+            end = i
+            break
+
+    enabled_re = re.compile(r"^(\s*enabled\s*=\s*)(true|false)")
+    for i in range(start + 1, end):
+        if enabled_re.match(lines[i]):
+            lines[i] = enabled_re.sub(rf"\g<1>{value}", lines[i], count=1)
+            break
+    else:
+        # No `enabled` line in the block — append one after its last non-blank
+        # line so the blank line separating blocks survives.
+        j = end
+        while j > start + 1 and lines[j - 1].strip() == "":
+            j -= 1
+        lines.insert(j, f"enabled = {value}\n")
+    new_text = "".join(lines)
+
+    # verify BEFORE writing: must still parse, and the target must reflect the
+    # new state — otherwise keep the original file untouched.
+    try:
+        check = tomllib.loads(new_text)
+        ok = check["instances"][idx].get("enabled", True) is want
+    except Exception:  # noqa: BLE001
+        ok = False
+    if not ok:
+        p.write_text(original, encoding="utf-8")
+        _err("edit produced an invalid config; original restored")
+        return 1
+    p.write_text(new_text, encoding="utf-8")
+    p.chmod(0o600)
+    print(f"instance '{args.role}': enabled = {value}")
+    return 0
+
+
 def cmd_transcribe(args) -> int:
     cfg = _require_config()
     from .meetings import transcribe_file
@@ -490,6 +570,13 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--role", choices=["dictation", "meeting", "aligner", "diarize"])
     d.add_argument("--all", action="store_true", help="all non-gated (+gated if diarization enabled)")
     s.set_defaults(func=cmd_models)
+
+    s = sub.add_parser("instance", help="enable/disable a configured instance")
+    isub = s.add_subparsers(dest="instance_cmd", required=True)
+    for name, want in (("enable", True), ("disable", False)):
+        i = isub.add_parser(name, help=f"{name} an instance (takes effect on `mynah restart`)")
+        i.add_argument("role", help="instance role, e.g. dictation | meeting | enhance")
+        i.set_defaults(func=cmd_instance, enable=want)
 
     s = sub.add_parser("transcribe", help="transcribe a file")
     s.add_argument("audio")
