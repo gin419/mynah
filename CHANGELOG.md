@@ -3,7 +3,7 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.1.1] - 2026-07-19
 
 Fresh-account fixes — a first external tester (China network, brand-new macOS
 account) failed every first-run wizard step; these close the backend root causes.
