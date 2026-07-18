@@ -11,6 +11,7 @@ JSON shapes below, and the app compares it against the version it was built for
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from . import DISPLAY_NAME, PROJECT, __version__, paths
@@ -78,8 +79,18 @@ def models_report() -> dict[str, Any]:
             "license_url": spec.license_url,
             "attribution": spec.attribution,
         })
+    # free_gb must never take down the whole report (the app's first-run wizard
+    # dies with the greyed-out Download button if this JSON fails to parse).
+    # The Swift contract expects a number, so degrade to home, then 0.0.
+    try:
+        free_gb = round(free_disk_bytes(hf) / 1e9, 1)
+    except OSError:
+        try:
+            free_gb = round(free_disk_bytes(Path.home()) / 1e9, 1)
+        except OSError:
+            free_gb = 0.0
     return {
         "hf_home": str(hf),
-        "free_gb": round(free_disk_bytes(hf) / 1e9, 1),
+        "free_gb": free_gb,
         "models": models,
     }

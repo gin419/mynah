@@ -51,6 +51,11 @@ class ServeInstance:
             dtype=self.inst.dtype,
             host="127.0.0.1" if self.inst.relay else self.cfg.server.host,
             diarize=self.inst.diarize,
+            # Pin the child's HF cache to the config-resolved path: the
+            # supervisor's model-presence gate checks cfg.hf_home(), so the
+            # engine must resolve the SAME cache no matter how the supervisor
+            # was launched (launchd plist, foreground `mynah up`, stale env).
+            env={"HF_HOME": str(self.cfg.hf_home())},
         )
         self.proc = self.backend.serve(spec, stdout=self._log_fh, stderr=self._log_fh)
         self.state.child_pid = self.proc.pid

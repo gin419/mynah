@@ -71,6 +71,7 @@ class Supervisor:
         self._consec_fail: dict[str, int] = {}    # restarts since last SUSTAINED health
         self._healthy_ticks: dict[str, int] = {}  # consecutive healthy monitor ticks
         self._broken: set[str] = set()            # roles whose breaker has tripped
+        self._awaiting_model: set[str] = set()    # roles parked until their model is downloaded
 
     # -- state bookkeeping --
     def _snapshot(self) -> SupervisorState:
@@ -89,6 +90,12 @@ class Supervisor:
         self._healthy_ticks[role] = 0
         self._unhealthy_count[role] = 0
 
+    # Log lines that never explain a crash: routine access logs plus known
+    # startup banners printed on EVERY launch (the mlx_lm deprecation banner
+    # used to mask the real terminal exception in last_error).
+    _LOG_NOISE = ("/v1/models", '] "GET ', '] "POST ',
+                  "directly is deprecated")
+
     def _crash_reason(self, si: ServeInstance) -> str:
         """Exit code + the last meaningful line of the engine log, so a crashed
         engine says WHY in supervisor.json instead of an empty last_error."""
@@ -99,10 +106,10 @@ class Supervisor:
                 fh.seek(0, os.SEEK_END)
                 fh.seek(max(0, fh.tell() - 4000))
                 lines = fh.read().decode("utf-8", "replace").splitlines()
-            # last line that isn't a routine access-log entry is the useful one
+            # last line that isn't known noise is the useful one
             for ln in reversed(lines):
                 s = ln.strip()
-                if s and "/v1/models" not in s and "] \"GET " not in s and "] \"POST " not in s:
+                if s and not any(noise in s for noise in self._LOG_NOISE):
                     tail = s[:300]
                     break
         except OSError:
@@ -122,8 +129,43 @@ class Supervisor:
         signal.signal(signal.SIGTERM, handler)
         signal.signal(signal.SIGINT, handler)
 
+    def _model_missing(self, si: ServeInstance) -> str | None:
+        """Human-readable reason when the instance's model is absent from the
+        HF cache, else None.
+
+        Uses cfg.hf_home() — the same path the engine child will see (the
+        launchd plist renders HF_HOME from config too), otherwise a customized
+        hf_home yields false presence results.
+        """
+        from ..models import status as model_status
+        try:
+            st = model_status(si.spec_model, self.cfg.hf_home())
+        except Exception:  # noqa: BLE001 — a broken presence check must not block boot
+            return None
+        if st.present:
+            return None
+        return (f"model {si.inst.model} not downloaded — "
+                f"open Mynah > Models or run `mynah models download`")
+
     # -- boot one instance (start + wait + warmup) --
     def _boot(self, si: ServeInstance) -> None:
+        role = si.inst.role
+        # Pre-boot gate: a missing model is knowable BEFORE spawning. Without
+        # this, HF_HUB_OFFLINE engines crash-loop into the breaker on a fresh
+        # account, burning the restart budget on a condition a restart can
+        # never fix. Park the role instead; _tick re-checks every cycle and
+        # boots it the moment the download lands (free auto-recovery after the
+        # wizard finishes).
+        missing = self._model_missing(si)
+        if missing:
+            self._awaiting_model.add(role)
+            si.state.status = "failed"
+            si.state.ready = False
+            si.state.last_error = missing
+            self._persist()
+            print(f"  [{role}] {missing}", flush=True)
+            return
+        self._awaiting_model.discard(role)
         si.start()
         self._persist()
         ready = si.wait_until_ready(timeout_s=240.0)
@@ -165,9 +207,10 @@ class Supervisor:
             if self._stop:
                 break
             disabled = control.read_disabled()
+            retry = control.consume_retry()
             changed = False
             for si in self.instances:
-                if self._tick(si, disabled):
+                if self._tick(si, disabled, retry):
                     changed = True
             if changed:
                 self._persist()
@@ -175,7 +218,7 @@ class Supervisor:
         self._shutdown()
         return 0
 
-    def _tick(self, si: ServeInstance, disabled) -> bool:
+    def _tick(self, si: ServeInstance, disabled, retry: frozenset[str] = frozenset()) -> bool:
         """One monitor step for one instance; returns True if state changed.
 
         Extracted from the monitor loop so the crash-loop / recovery logic is
@@ -187,6 +230,7 @@ class Supervisor:
             # DON'T auto-restart — it stays down until re-loaded. Also clears a
             # tripped breaker, so a re-load is a genuine fresh start.
             self._broken.discard(role)
+            self._awaiting_model.discard(role)
             changed = False
             if si.is_alive():
                 print(f"  [{role}] unloaded by request; stopping to free memory", flush=True)
@@ -199,9 +243,49 @@ class Supervisor:
             self._reset_health(role)
             return changed
 
+        if role in retry:
+            # App-requested recovery (control.json {"retry": [role]}, already
+            # consumed from the file by the monitor loop): treat it like a
+            # deliberate re-load — clear the breaker and every crash-loop
+            # counter, then boot NOW. Still behind the model-presence gate in
+            # _boot: a missing model parks the role with the clear "not
+            # downloaded" error instead of burning restart budget.
+            print(f"  [{role}] retry requested; starting fresh", flush=True)
+            self._broken.discard(role)
+            self._awaiting_model.discard(role)
+            self._reset_health(role)
+            si.state.restarts = 0
+            if si.is_alive():
+                si.stop(timeout_s=6.0)
+            self._boot(si)
+            return True
+
+        if role in self._awaiting_model:
+            # Parked on a missing model: no restarts, no budget burn. The
+            # moment the model shows up on disk, boot with fresh counters —
+            # this is the auto-recovery path after the wizard download.
+            if self._model_missing(si) is not None:
+                return False
+            print(f"  [{role}] model now present; starting", flush=True)
+            self._awaiting_model.discard(role)
+            self._reset_health(role)
+            si.state.restarts = 0
+            self._boot(si)
+            return True
+
         if role in self._broken:
             # breaker tripped: stay "failed", no auto-restart, until the user
-            # re-loads (unload→load) or the supervisor is restarted.
+            # re-loads (unload→load) or the supervisor is restarted — EXCEPT
+            # when the crash-loop's cause is a missing model (e.g. it tripped
+            # before this gate existed, or the cache was deleted mid-run):
+            # hand the role to the model gate above so downloading the model
+            # auto-recovers it without a manual re-load.
+            missing = self._model_missing(si)
+            if missing:
+                self._broken.discard(role)
+                self._awaiting_model.add(role)
+                si.state.last_error = missing
+                return True
             return False
 
         if not si.is_alive():

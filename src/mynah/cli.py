@@ -193,7 +193,16 @@ def cmd_models(args) -> int:
 
     if args.models_cmd in (None, "list", "status"):
         if getattr(args, "json", False):
-            print(json.dumps(appapi.models_report()))
+            # The app parses this stdout — it must be valid JSON even when the
+            # report blows up (a traceback here greyed out the first-run wizard).
+            # An {"error": …} object fails the app's ModelsReport decode the same
+            # way empty output did, but is machine-readable and surfaceable.
+            try:
+                payload = json.dumps(appapi.models_report())
+            except Exception as exc:  # noqa: BLE001
+                print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+                return 1
+            print(payload)
             return 0
         print(f"{'ID':22s} {'ROLE':10s} {'QUANT':6s} {'SIZE':>7s}  STATUS")
         for spec in registry.all_models():
@@ -221,7 +230,21 @@ def cmd_models(args) -> int:
                     except MirrorError as mexc:
                         print(f"    mirror unavailable ({mexc}); falling back to HuggingFace",
                               file=sys.stderr)
-                        path = download(spec, hf, token=token if spec.gated else None)
+                        try:
+                            path = download(spec, hf, token=token if spec.gated else None)
+                        except GatedModelError:
+                            raise
+                        except Exception as hexc:  # noqa: BLE001
+                            # Both sources failed. Name both — a China user who
+                            # only sees the bare HF timeout has no idea the
+                            # mirror was even tried (or how to report it).
+                            raise RuntimeError(
+                                f"both download sources failed:\n"
+                                f"      mirror {mirror_base}: {mexc}\n"
+                                f"      HuggingFace ({spec.hf_repo}): {hexc}\n"
+                                f"      Check your network connection, then retry; "
+                                f"if the mirror URL is unreachable, report it."
+                            ) from hexc
                 else:
                     path = download(spec, hf, token=token if spec.gated else None)
                 print(f"    done: {path}")
@@ -388,7 +411,16 @@ def cmd_clean(args) -> int:
 
 def cmd_doctor(args) -> int:
     if getattr(args, "json", False):
-        report = appapi.doctor_report()
+        # Must always print valid JSON (the app decodes it); degrade an
+        # unexpected crash to a FAIL report in the same {checks, overall} shape.
+        try:
+            report = appapi.doctor_report()
+        except Exception as exc:  # noqa: BLE001
+            report = {
+                "checks": [{"level": doctor.FAIL, "name": "doctor",
+                            "detail": f"doctor crashed: {type(exc).__name__}: {exc}"}],
+                "overall": doctor.FAIL,
+            }
         print(json.dumps(report))
         return 1 if report["overall"] == doctor.FAIL else 0
     checks = doctor.run_checks()

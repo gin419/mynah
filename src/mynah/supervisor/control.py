@@ -31,15 +31,57 @@ def read_disabled() -> set[str]:
         return set()
 
 
+def consume_retry() -> set[str]:
+    """Pop the app's one-shot "retry" request: roles to recover NOW.
+
+    The app writes {"retry": ["enhance"]} (merged into the existing file) to ask
+    the supervisor to clear a role's crash-loop breaker and boot it again. The
+    supervisor consumes it on its monitor tick: the key is removed here —
+    preserving every other key (e.g. "disabled") — so a request fires exactly
+    once. Missing/garbled file = nothing to retry (fail safe).
+    """
+    p = _file()
+    if not p.exists():
+        return set()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        roles = {str(r) for r in data.pop("retry", [])}
+    except (json.JSONDecodeError, OSError, TypeError, AttributeError):
+        return set()
+    if not roles:
+        return set()
+    try:
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass  # worst case the request fires again next tick (recovery is idempotent)
+    return roles
+
+
 def set_disabled(role: str, disabled: bool) -> set[str]:
-    roles = read_disabled()
+    # Merge into the existing file: a pending one-shot "retry" written by the
+    # app must survive a concurrent load/unload landing before the next tick.
+    p = _file()
+    data: dict = {}
+    if p.exists():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (json.JSONDecodeError, OSError):
+            pass
+    try:
+        roles = {str(r) for r in data.get("disabled", [])}
+    except TypeError:
+        roles = set()
     if disabled:
         roles.add(role)
     else:
         roles.discard(role)
+    data["disabled"] = sorted(roles)
     paths.ensure_dirs()
-    p = _file()
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"disabled": sorted(roles)}, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     tmp.replace(p)
     return roles

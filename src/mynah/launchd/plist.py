@@ -36,8 +36,19 @@ def _domain_target() -> str:
 def render() -> bytes:
     py = sys.executable  # the venv python Mynah runs under (pinned 3.12)
     venv_bin = str(Path(py).parent)
-    lmstudio_bin = str(Path.home() / ".lmstudio" / "bin")
-    path_env = os.pathsep.join([venv_bin, _HOMEBREW_BIN, "/usr/bin", "/bin", lmstudio_bin])
+    path_env = os.pathsep.join([venv_bin, _HOMEBREW_BIN, "/usr/bin", "/bin"])
+    # HF_HOME must come from config first (cfg.hf_home()), matching what every
+    # other flow (app downloads, `mynah models download`, doctor) resolves —
+    # freezing the installing process's ambient env here made engines look for
+    # weights in a different cache than the one downloads landed in.
+    from .. import config as config_mod
+    try:
+        cfg = config_mod.load() if config_mod.exists() else None
+    except Exception:  # noqa: BLE001 — a corrupt config.toml must not traceback
+        # `mynah install-launchd` (the wizard's Start button). Degrade to the
+        # default cache path, mirroring doctor's corrupt-config handling.
+        cfg = None
+    hf_home = cfg.hf_home() if cfg else paths.default_hf_home()
 
     d = {
         "Label": label(),
@@ -45,7 +56,7 @@ def render() -> bytes:
         "WorkingDirectory": str(paths.home()),
         "EnvironmentVariables": {
             "PATH": path_env,
-            "HF_HOME": str(paths.default_hf_home()),
+            "HF_HOME": str(hf_home),
             f"{PROJECT.upper()}_HOME": str(paths.home()),
             # Engines must boot from the local cache, never the network: without
             # this, an upstream `main` moving past a side-loaded/cached revision

@@ -31,6 +31,19 @@ def _port_free(port: int, host: str = "127.0.0.1") -> bool:
             return False
 
 
+def _guarded(checks: list[Check], name: str, body) -> None:
+    """Run one check body; a crash becomes a FAIL entry instead of a traceback.
+
+    `mynah doctor --json` feeds the app — a single check blowing up on an
+    unexpected machine state (fresh account, odd permissions) must degrade to
+    one failed row, never kill the whole report.
+    """
+    try:
+        body()
+    except Exception as exc:  # noqa: BLE001
+        checks.append(Check(FAIL, name, f"check crashed: {type(exc).__name__}: {exc}"))
+
+
 def run_checks() -> list[Check]:
     checks: list[Check] = []
 
@@ -65,54 +78,76 @@ def run_checks() -> list[Check]:
         checks.append(Check(WARN, "config", "no config yet — run `mynah init`"))
         return checks
 
-    cfg = config_mod.load()
+    try:
+        cfg = config_mod.load()
+    except Exception as exc:  # noqa: BLE001 — a corrupt config must not traceback
+        checks.append(Check(FAIL, "config", f"config does not load: {exc}"))
+        return checks
+
+    hf = cfg.hf_home()
+    missing_bytes = [0]          # list so the closures below can accumulate into it
+    models_check_ok = [False]    # set True only when check_models ran to completion
 
     # 5. ports — PASS if free OR healthily served by our own instance
-    from .backends import get_backend
-    for inst in cfg.enabled_instances():
-        base = cfg.base_url(inst)
-        if get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0):
-            checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "served by mynah (healthy)"))
-        elif _port_free(inst.port):
-            checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "free"))
-        else:
-            checks.append(Check(WARN, f"port {inst.port} ({inst.role})",
-                                "in use by another process (not mynah)"))
+    def check_ports() -> None:
+        from .backends import get_backend
+        for inst in cfg.enabled_instances():
+            base = cfg.base_url(inst)
+            if get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0):
+                checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "served by mynah (healthy)"))
+            elif _port_free(inst.port):
+                checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "free"))
+            else:
+                checks.append(Check(WARN, f"port {inst.port} ({inst.role})",
+                                    "in use by another process (not mynah)"))
+    _guarded(checks, "ports", check_ports)
 
     # 6. models present
-    hf = cfg.hf_home()
-    missing_bytes = 0
-    for inst in cfg.enabled_instances():
-        spec = registry.get(inst.model)
-        st = model_status(spec, hf)
-        if st.present:
-            checks.append(Check(PASS, f"model {spec.id}", f"{st.on_disk_bytes/1e9:.1f} GB cached"))
-        else:
-            missing_bytes += spec.approx_bytes
-            checks.append(Check(WARN, f"model {spec.id}",
-                                f"missing (~{spec.approx_gb:.1f} GB) — `mynah models download`"))
+    def check_models() -> None:
+        for inst in cfg.enabled_instances():
+            spec = registry.get(inst.model)
+            st = model_status(spec, hf)
+            if st.present:
+                checks.append(Check(PASS, f"model {spec.id}", f"{st.on_disk_bytes/1e9:.1f} GB cached"))
+            else:
+                missing_bytes[0] += spec.approx_bytes
+                checks.append(Check(WARN, f"model {spec.id}",
+                                    f"missing (~{spec.approx_gb:.1f} GB) — `mynah models download`"))
+        models_check_ok[0] = True
+    _guarded(checks, "models", check_models)
 
     # 7. cleanup endpoint
-    if cfg.cleanup.backend != "none":
+    def check_cleanup() -> None:
         from .cleanup import get_cleaner
         ok = get_cleaner(cfg.cleanup).available()
         checks.append(Check(PASS if ok else WARN, f"cleanup ({cfg.cleanup.backend})",
                             cfg.cleanup.endpoint + (" reachable" if ok else " NOT reachable (optional)")))
+    if cfg.cleanup.backend != "none":
+        _guarded(checks, "cleanup", check_cleanup)
 
     # 8. diarization gate
-    if cfg.diarization.enabled:
+    def check_diarization() -> None:
         from .models import resolve_token
         tok = resolve_token(cfg.diarization.token or None)
         checks.append(Check(PASS if tok else WARN, "diarization token",
                             "token found" if tok else "no HF/pyannote token — accept gated model + set token"))
+    if cfg.diarization.enabled:
+        _guarded(checks, "diarization", check_diarization)
 
     # 9. disk
-    free = free_disk_bytes(hf)
-    if free >= missing_bytes:
-        checks.append(Check(PASS, "disk", f"{free/1e9:.0f} GB free"))
-    else:
-        checks.append(Check(FAIL, "disk",
-                            f"{free/1e9:.0f} GB free < ~{missing_bytes/1e9:.0f} GB needed for missing models"))
+    def check_disk() -> None:
+        free = free_disk_bytes(hf)
+        if not models_check_ok[0]:
+            # check_models crashed partway: missing_bytes is a PARTIAL total,
+            # and PASSing free space against it would be a lie.
+            checks.append(Check(WARN, "disk",
+                                f"{free/1e9:.0f} GB free; cannot size missing models — models check failed"))
+        elif free >= missing_bytes[0]:
+            checks.append(Check(PASS, "disk", f"{free/1e9:.0f} GB free"))
+        else:
+            checks.append(Check(FAIL, "disk",
+                                f"{free/1e9:.0f} GB free < ~{missing_bytes[0]/1e9:.0f} GB needed for missing models"))
+    _guarded(checks, "disk", check_disk)
 
     return checks
 

@@ -246,9 +246,13 @@ token   = ""                       # PYANNOTE_AUTH_TOKEN; blank -> use your HF l
 model   = "pyannote-diarization"
 
 # --- Model download source ----------------------------------------------------
+# Fresh configs default to the self-hosted mirror so terminal-driven downloads
+# work on China networks too (the CLI auto-falls back to HuggingFace on any
+# mirror error). Deliberately NOT migrated into existing configs — a user who
+# edited [models] keeps their choice; re-render with `mynah init --force`.
 [models]
-source          = "official"       # "official" (HuggingFace) | "mirror"
-mirror_base_url = ""               # dir with manifest.json + tarballs (e.g. https://models.example.com)
+source          = "mirror"         # "official" (HuggingFace) | "mirror"
+mirror_base_url = "https://dl.mynah.ginslife.uk"  # dir with manifest.json + tarballs
 
 [paths]
 hf_home = ""                       # blank -> reuse ~/.cache/huggingface

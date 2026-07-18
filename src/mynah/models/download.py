@@ -202,5 +202,13 @@ def download_from_mirror(spec: ModelSpec, base_url: str, hf_home: Path) -> str:
 
 
 def free_disk_bytes(path: Path) -> int:
-    usage = shutil.disk_usage(path)
+    # On a fresh account ~/.cache/huggingface may not exist yet and statvfs on a
+    # missing path raises FileNotFoundError (this crashed `models list --json` /
+    # `doctor --json` and greyed out the app's first-run download). Walk up to
+    # the nearest existing ancestor instead — side-effect-free (no mkdir here;
+    # status/report paths must not create dirs).
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    usage = shutil.disk_usage(p)
     return usage.free

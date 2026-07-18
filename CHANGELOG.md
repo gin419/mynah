@@ -3,6 +3,49 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+Fresh-account fixes — a first external tester (China network, brand-new macOS
+account) failed every first-run wizard step; these close the backend root causes.
+
+### Fixed
+- **`models list --json` / `doctor --json` crashed on a fresh account** —
+  `free_disk_bytes` called `shutil.disk_usage` on `~/.cache/huggingface`, which
+  does not exist until something creates it; the traceback replaced the JSON and
+  greyed out the app's first-run Download button. Now walks up to the nearest
+  existing ancestor (side-effect-free), `models_report` degrades `free_gb`
+  safely, each doctor check degrades to a FAIL entry instead of killing the
+  report, and both `--json` commands always print valid JSON.
+- **Supervisor crash-looped engines whose model was never downloaded** — added a
+  pre-boot model-presence gate: a missing model parks the role as `failed` with
+  `model <id> not downloaded — open Mynah > Models or run 'mynah models
+  download'`, consumes no restart budget and never trips the breaker; every
+  monitor tick re-checks and boots the role automatically once the download
+  lands (roles that already tripped the breaker for a missing model recover the
+  same way).
+- **`last_error` carried the mlx_lm deprecation banner instead of the real
+  exception** — `_crash_reason` now skips known-noise log lines (access logs +
+  the banner).
+- **Combined error when both download sources fail** — a mirror failure that
+  then also fails the HuggingFace fallback now names both (mirror URL + HF
+  error), instead of only a bare HF timeout China users can't act on.
+
+### Changed
+- **`mynah init` now renders `[models] source = "mirror"`** with
+  `mirror_base_url = "https://dl.mynah.ginslife.uk"`, so terminal-driven
+  downloads work on China networks out of the box (the CLI still auto-falls
+  back to HuggingFace on any mirror error). Deliberately **not migrated** into
+  existing configs — a user-edited `[models]` section keeps its choice, and the
+  `ModelsCfg` dataclass defaults stay `official` so configs without the section
+  behave as before; re-render with `mynah init --force` to adopt.
+- **Enhance engine launches via the supported `python -m mlx_lm server`**
+  subcommand (the `-m mlx_lm.server` form is deprecated in mlx-lm ≥0.31 and
+  will break on a future upgrade).
+- **launchd plist no longer bakes dev-machine assumptions** — dropped the
+  `~/.lmstudio/bin` PATH entry and `HF_HOME` is now rendered from
+  `cfg.hf_home()` (config-first) instead of freezing the installing process's
+  ambient env, so engines look for weights in the same cache downloads land in.
+
 ## [0.1.0] — 2026-07-02
 
 First working release. A complete local voice backend for Apple Silicon.

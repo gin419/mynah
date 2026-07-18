@@ -169,3 +169,12 @@
 - **实测(M4 Max/128GB,2026-07-08)**:LM Studio 全家桶常驻 ≈**10.4GB** RSS(模型进程 8.86GB + Electron 五进程 ≈1.55GB);Mynah 两个 ASR 引擎合计 ≈2.1GB。换 4B 后常驻可降至 ≈3.5GB(**省 ≈7GB**);解码约 2–3×(带宽推算:14B ≈45–60 tok/s → 4B ≈120–160 tok/s,非实测)。
 - **决策 —— 暂缓集成,留在 LM Studio**:GUI 在 **mynah-app**(独立仓库)侧,尚无「模型运行状态/安装」的呈现界面;先做界面、再集成,调测可见性更好。两条路径对 VoiceInk **等价**(同为 OpenAI 兼容端点,切换 = 改 URL + 模型名,零锁定),纯属优先级取舍。
 - **过渡期零代码优化(随时可做)**:LM Studio 里把模型换成 Qwen3.5-4B-MLX-4bit → 立省 ~5.8GB、提速 2–3×,且保留 LM Studio 的 JIT/TTL 空闲自动卸载。
+
+---
+
+## 13. 全新账户(中国网络)首跑全灭 —— 后端根因修复(2026-07-19)
+
+- **背景**:首位外部测试者(全新 macOS 账户、中国网络、无 VPN)首跑向导 5 步全失败。29-agent 分诊确认后端侧根因链:`~/.cache/huggingface` 不存在 → `free_disk_bytes` 里 `shutil.disk_usage` 抛 FileNotFoundError → `models list --json`/`doctor --json` 输出 traceback 而非 JSON → App 解析失败 → 向导 Download 按钮变灰、Re-Check 永远过不去;用户接着点 Start → 引擎在 HF_HUB_OFFLINE=1 下因无模型 crash-loop 5 次跳闸。
+- **修复(全部落在本仓库)**:①`free_disk_bytes` 向上走到最近存在的祖先目录(无副作用,不 mkdir);②App 面向的 `--json` 命令**永不输出 traceback**——doctor 每项检查独立降级为 FAIL 行,models_report 的 free_gb 安全回退,CLI 兜底输出 `{"error": …}`/FAIL 报告;③supervisor 增加**启动前模型存在门**:模型缺失时角色停在 `failed` + 人话 last_error,不烧重启预算、不跳闸,每 tick 复查,模型下载完成后自动带全新计数器开机(已跳闸的缺模型角色同样经此路径自愈);④`_crash_reason` 跳过 mlx_lm 弃用横幅等噪声行;⑤mlxlm 改用受支持的 `python -m mlx_lm server` 子命令(venv 内 mlx-lm 0.31.3 实测支持);⑥镜像+HF 双双失败时输出**同时点名两者**的合并错误;⑦plist 去掉 `~/.lmstudio/bin` PATH 项,HF_HOME 改从 `cfg.hf_home()`(config 优先)渲染。
+- **决策 —— `mynah init` 默认 `[models] source="mirror"`(dl.mynah.ginslife.uk)**:与 App 侧 default-ON 对齐,纯终端下载在中国网络也能走通(CLI 遇 MirrorError 自动回退 HF)。**存量配置不迁移**:用户改过的 `[models]` 保留原值;`ModelsCfg` dataclass 默认值也保持 `official`(缺 [models] 段的旧配置行为不变);要采用新默认用 `mynah init --force` 重渲。
+- **回归测试**:`tests/test_fresh_account.py`(不存在的 HF_HOME 下 free_disk_bytes / models_report / run_checks / 两条 `--json` 子进程 + mirror 默认渲染)+ `test_supervisor_breaker.py` 新增模型门 5 例。46/46 通过。

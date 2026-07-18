@@ -13,6 +13,7 @@ warmup that works around MLX's per-thread GPU streams — see that module's docs
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -46,10 +47,13 @@ class Qwen3MlxBackend:
             spec.dtype,
             *spec.extra_args,
         ]
+        # spec.env carries the supervisor's pins (HF_HOME) so the engine child
+        # resolves the same cache the model-presence gate checked.
         return subprocess.Popen(
             cmd,
             stdout=stdout,
             stderr=stderr,
+            env={**os.environ, **spec.env},
             start_new_session=True,  # own process group so we can signal cleanly
         )
 

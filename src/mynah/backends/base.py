@@ -22,6 +22,7 @@ class ServeSpec:
     host: str = "127.0.0.1"
     diarize: bool = False  # serve the diarizing endpoint instead of plain ASR
     extra_args: Sequence[str] = field(default_factory=tuple)
+    env: dict[str, str] = field(default_factory=dict)  # child-env overrides (e.g. the HF_HOME pin)
 
 
 @dataclass
