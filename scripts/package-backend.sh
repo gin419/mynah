@@ -102,6 +102,52 @@ EOF
   chmod 0755 "$path"
 }
 
+sign_stage() {
+  # Apple's notary rejects any pkg whose payload contains unsigned Mach-O
+  # binaries — python-build-standalone + the wheels ship hundreds of them
+  # (python3, libpython, every *.so/*.dylib incl. torch/mlx). Deep-sign the
+  # stage in place: Developer ID + secure timestamp + hardened runtime.
+  # Library validation stays happy because every dylib carries the same team
+  # ID; the interpreter gets allow-unsigned-executable-memory (ctypes/ffi
+  # allocate executable pages that carry no signature).
+  [ -d "$STAGE$INSTALL_ROOT" ] || { echo "no stage — run 'stage' first" >&2; exit 1; }
+  local id="${MYNAH_SIGN_ID:-}"
+  if [ -z "$id" ]; then
+    id="$(security find-identity -v -p codesigning 2>/dev/null \
+      | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')"
+  fi
+  [ -n "$id" ] || { echo "no 'Developer ID Application' identity (or set MYNAH_SIGN_ID)" >&2; exit 3; }
+
+  local ent="$BUILD/interp-entitlements.plist"
+  cat > "$ent" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+</dict></plist>
+PLIST
+
+  log "deep-signing payload Mach-O files with: $id"
+  # 1) every shared object / dylib (torch alone ships hundreds)
+  find "$STAGE" -type f \( -name '*.so' -o -name '*.dylib' \) -print0 \
+    | xargs -0 -n 32 -P 4 codesign --force --timestamp --options runtime --sign "$id"
+  # 2) remaining Mach-O executables (python3 & friends) with the entitlements
+  find "$STAGE" -type f -perm -111 ! -name '*.so' ! -name '*.dylib' -print0 \
+    | while IFS= read -r -d '' f; do
+        if file -b "$f" | grep -q 'Mach-O'; then
+          codesign --force --timestamp --options runtime \
+            --entitlements "$ent" --sign "$id" "$f"
+        fi
+      done
+  # Verify by DOING: the hardened-runtime interpreter must still import the
+  # full stack — a signature that breaks torch/mlx should fail the build here,
+  # not on a user's machine.
+  log "post-sign smoke test (hardened runtime live)"
+  "$STAGE$INSTALL_ROOT/python/bin/python3" -c "import mynah, torch, pyannote.audio" \
+    || { echo "signed interpreter failed the import smoke test" >&2; exit 1; }
+  log "stage deep-signed"
+}
+
 write_pkg_scripts() {
   rm -rf "$SCRIPTS"; mkdir -p "$SCRIPTS"
   cat > "$SCRIPTS/postinstall" <<EOF
@@ -192,9 +238,10 @@ EOF
 case "${1:-all}" in
   download)       download ;;
   stage)          stage ;;
+  sign-stage)     sign_stage ;;
   pkg)            pkg ;;
   manifest)       manifest "${2:-}" ;;
-  all)            stage; pkg ;;
+  all)            stage; sign_stage; pkg ;;
   test-mechanics) test_mechanics ;;
-  *) echo "usage: $0 {all|download|stage|pkg|manifest [pkg-path]|test-mechanics}" >&2; exit 64 ;;
+  *) echo "usage: $0 {all|download|stage|sign-stage|pkg|manifest [pkg-path]|test-mechanics}" >&2; exit 64 ;;
 esac
