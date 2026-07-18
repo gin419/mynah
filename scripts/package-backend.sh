@@ -128,15 +128,29 @@ sign_stage() {
 PLIST
 
   log "deep-signing payload Mach-O files with: $id"
+  # Apple's timestamp server flakes under hundreds of round trips ("A timestamp
+  # was expected but was not found") and one miss used to abort the whole run —
+  # retry each codesign batch up to 3× with backoff before giving up.
   # 1) every shared object / dylib (torch alone ships hundreds)
   find "$STAGE" -type f \( -name '*.so' -o -name '*.dylib' \) -print0 \
-    | xargs -0 -n 32 -P 4 codesign --force --timestamp --options runtime --sign "$id"
+    | xargs -0 -n 32 -P 4 bash -c '
+        for attempt in 1 2 3; do
+          codesign --force --timestamp --options runtime --sign "$0" "$@" && exit 0
+          echo "codesign batch failed (attempt $attempt/3), retrying…" >&2
+          sleep $((attempt * 5))
+        done
+        exit 1' "$id"
   # 2) remaining Mach-O executables (python3 & friends) with the entitlements
   find "$STAGE" -type f -perm -111 ! -name '*.so' ! -name '*.dylib' -print0 \
     | while IFS= read -r -d '' f; do
         if file -b "$f" | grep -q 'Mach-O'; then
-          codesign --force --timestamp --options runtime \
-            --entitlements "$ent" --sign "$id" "$f"
+          for attempt in 1 2 3; do
+            codesign --force --timestamp --options runtime \
+              --entitlements "$ent" --sign "$id" "$f" && break
+            [ "$attempt" = 3 ] && { echo "codesign failed 3× on $f" >&2; exit 1; }
+            echo "codesign failed on $f (attempt $attempt/3), retrying…" >&2
+            sleep $((attempt * 5))
+          done
         fi
       done
   # Verify by DOING: the hardened-runtime interpreter must still import the
