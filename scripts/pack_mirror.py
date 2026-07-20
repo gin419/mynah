@@ -19,9 +19,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # Allow running straight from the repo without installing.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -37,6 +38,27 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _drop_unsafe_links(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    """Exclude symlinks that point OUTSIDE the archived model dir.
+
+    A model imported via LM Studio can leave an extra HF-cache snapshot whose
+    files symlink to an absolute path (e.g. ~/.lmstudio/models/…). Those links
+    (a) dangle on any other machine and (b) make Python 3.12's tar `data` filter
+    refuse to extract the whole tarball ("is a link to an absolute path"), which
+    is exactly what broke the qwen3.5-4b mirror download. The real HF snapshot
+    (the one refs/main points at) uses relative `../../blobs/…` links that stay
+    inside the dir — those are kept; only escaping/absolute links are dropped.
+    """
+    if tarinfo.issym() or tarinfo.islnk():
+        target = tarinfo.linkname
+        escapes = os.path.isabs(target) or os.path.normpath(
+            str(PurePosixPath(tarinfo.name).parent / target)).startswith("..")
+        if escapes:
+            print(f"    drop unsafe link {tarinfo.name} -> {target}", file=sys.stderr)
+            return None
+    return tarinfo
 
 
 def main() -> int:
@@ -69,7 +91,7 @@ def main() -> int:
         tar = out / f"{spec.id}.tar.gz"
         print(f"  packing {spec.id} -> {tar.name} …")
         with tarfile.open(tar, "w:gz") as tf:
-            tf.add(cache_dir, arcname=cache_name)
+            tf.add(cache_dir, arcname=cache_name, filter=_drop_unsafe_links)
         digest, size = _sha256(tar), tar.stat().st_size
         manifest["models"][spec.id] = {
             "file": tar.name,
