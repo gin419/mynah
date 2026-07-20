@@ -185,6 +185,43 @@ def cmd_logs(args) -> int:
     return 0
 
 
+def _probe_hf(repo: str, *, timeout: float = 8.0) -> dict:
+    """Probe HuggingFace reachability FROM THIS PROCESS — same env (launchd bare
+    PATH, no proxy vars, any HF_ENDPOINT) as a real `models download`, so the
+    verdict predicts whether an HF download would actually connect. The app must
+    NOT probe from its own (system-proxy-aware) network stack: that can report
+    reachable while the no-proxy download subprocess still fails.
+
+    "reachable" = the host answered with any HTTP status (even 401/403/404 —
+    those mean we connected). Only a connection/DNS/TLS/timeout failure counts as
+    unreachable. Honors HF_ENDPOINT so a configured hf-mirror is probed instead.
+    """
+    import os
+    import time
+    import urllib.error
+    import urllib.request
+
+    endpoint = (os.environ.get("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
+    url = f"{endpoint}/api/models/{repo}"
+    result = {"reachable": False, "endpoint": endpoint, "url": url, "detail": ""}
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "mynah-probe"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", None) or resp.getcode()
+            result["reachable"] = True
+            result["status"] = code
+            result["detail"] = f"HTTP {code} in {time.monotonic() - t0:.1f}s"
+    except urllib.error.HTTPError as exc:
+        # An HTTP error status still means the host answered — reachable.
+        result["reachable"] = True
+        result["status"] = exc.code
+        result["detail"] = f"HTTP {exc.code} in {time.monotonic() - t0:.1f}s"
+    except Exception as exc:  # noqa: BLE001  (URLError/timeout/DNS/TLS → unreachable)
+        result["detail"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
 def _models_download_logger():
     """Append-only logger for `mynah models download` attempts.
 
@@ -240,6 +277,21 @@ def cmd_models(args) -> int:
             print(f"{spec.id:22s} {spec.role:10s} {spec.quant:6s} {spec.approx_gb:6.1f}G  {state}{gate}")
         return 0
 
+    if args.models_cmd == "probe-hf":
+        repo = getattr(args, "repo", None)
+        if not repo:
+            try:
+                repo = registry.get("qwen3.5-4b").hf_repo
+            except KeyError:
+                repo = "lmstudio-community/Qwen3.5-4B-MLX-4bit"
+        result = _probe_hf(repo)
+        if getattr(args, "json", False):
+            print(json.dumps(result))
+        else:
+            state = "reachable" if result["reachable"] else "UNREACHABLE"
+            print(f"HuggingFace ({result['endpoint']}): {state} — {result['detail']}")
+        return 0
+
     if args.models_cmd == "download":
         specs = _select_download_specs(args, cfg)
         if not specs:
@@ -254,11 +306,19 @@ def cmd_models(args) -> int:
             print(f"\n==> downloading {spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB){via}...")
             log(f"==> download {spec.id} ({spec.hf_repo}) source={source or 'official'}"
                 f"{' mirror=' + mirror_base if via else ''}")
+            no_fallback = getattr(args, "no_fallback", False)
             try:
                 if source == "mirror" and mirror_base:
                     try:
                         path = download_from_mirror(spec, mirror_base, hf, log=log)
                     except MirrorError as mexc:
+                        if no_fallback:
+                            # The app drives the HF fallback itself (probe HF
+                            # reachability, then ask the user) — don't silently
+                            # try HF here, which on a blocked network just fails
+                            # again with a confusing "both sources failed".
+                            log(f"mirror failed ({mexc}); --no-fallback set, not trying HuggingFace")
+                            raise MirrorError(str(mexc)) from mexc
                         print(f"    mirror unavailable ({mexc}); falling back to HuggingFace",
                               file=sys.stderr)
                         log(f"mirror failed ({mexc}); falling back to HuggingFace")
@@ -640,6 +700,12 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("id", nargs="?", help="a registry id")
     d.add_argument("--role", choices=["dictation", "meeting", "aligner", "diarize"])
     d.add_argument("--all", action="store_true", help="all non-gated (+gated if diarization enabled)")
+    d.add_argument("--no-fallback", action="store_true",
+                   help="mirror only — do NOT auto-fall back to HuggingFace on failure "
+                        "(the app orchestrates the HF fallback itself, gated on a reachability probe)")
+    pr = msub.add_parser("probe-hf", help="probe HuggingFace reachability from THIS process's env")
+    pr.add_argument("--repo", default=None, help="repo to probe (default: the enhance model)")
+    pr.add_argument("--json", action="store_true", help="machine-readable output")
     s.set_defaults(func=cmd_models)
 
     s = sub.add_parser("instance", help="enable/disable a configured instance")

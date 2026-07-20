@@ -87,6 +87,33 @@ def test_combined_mirror_and_hf_failure_names_both(isolated_home, monkeypatch, c
     assert "Qwen/Qwen3-ASR-0.6B" in err            # …and which repo it was
 
 
+def test_no_fallback_does_not_try_huggingface(isolated_home, monkeypatch, capsys):
+    from mynah import cli, models
+
+    monkeypatch.setenv("MYNAH_MODEL_SOURCE", "mirror")
+    monkeypatch.setenv("MYNAH_MODEL_MIRROR", "https://mirror.test")
+
+    def mirror_fail(*_a, **_k):
+        raise models.MirrorError("mirror is down")
+
+    hf_calls = {"n": 0}
+
+    def hf(*_a, **_k):
+        hf_calls["n"] += 1
+        return "/should/not/be/reached"
+    monkeypatch.setattr(models, "download_from_mirror", mirror_fail)
+    monkeypatch.setattr(models, "download", hf)
+
+    args = types.SimpleNamespace(models_cmd="download", id="qwen3-asr-0.6b",
+                                 role=None, all=False, no_fallback=True)
+    rc = cli.cmd_models(args)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert hf_calls["n"] == 0                       # HF never auto-attempted
+    assert "both download sources failed" not in err  # no confusing double-fail msg
+    assert "mirror is down" in err                  # the real mirror error survives
+
+
 def test_gated_error_propagates_as_itself(isolated_home, monkeypatch, capsys):
     from mynah import cli, models
 
