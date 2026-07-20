@@ -5,6 +5,7 @@ from .download import (  # noqa: F401
     MirrorError,
     download,
     download_from_mirror,
+    cleanup_staging,
     resolve_source,
     status,
     resolve_token,

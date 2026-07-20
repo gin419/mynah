@@ -185,9 +185,37 @@ def cmd_logs(args) -> int:
     return 0
 
 
+def _models_download_logger():
+    """Append-only logger for `mynah models download` attempts.
+
+    Writes to ~/.mynah/logs/models-download.log so a failed download leaves a
+    backend-side record (source, per-attempt byte offsets, retries, the final
+    both-sources error) — independent of the app's own capture, and picked up by
+    the diagnostics bundle alongside supervisor/engine logs. The 07-19 wizard
+    failure had zero persisted evidence; this closes the backend half of that.
+    """
+    import datetime
+    logp = paths.log_dir() / "models-download.log"
+
+    def _log(msg: str) -> None:
+        # Must NEVER crash a download — catch everything (not just OSError): an
+        # exception message carrying lone surrogates would raise UnicodeEncodeError
+        # (a ValueError) on write, which is exactly the path this logs.
+        try:
+            logp.parent.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+            with logp.open("a", encoding="utf-8", errors="replace") as f:
+                f.write(f"{stamp} {msg}\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _log
+
+
 def cmd_models(args) -> int:
     from .models import (registry, status as model_status, download, GatedModelError,
-                         resolve_token, download_from_mirror, resolve_source, MirrorError)
+                         resolve_token, download_from_mirror, cleanup_staging,
+                         resolve_source, MirrorError)
     cfg = config_mod.load() if config_mod.exists() else None
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
@@ -219,25 +247,33 @@ def cmd_models(args) -> int:
             return 1
         token = resolve_token(cfg.diarization.token if cfg else None)
         source, mirror_base = resolve_source(cfg)
+        log = _models_download_logger()
         rc = 0
         for spec in specs:
             via = f" via mirror" if source == "mirror" and mirror_base else ""
             print(f"\n==> downloading {spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB){via}...")
+            log(f"==> download {spec.id} ({spec.hf_repo}) source={source or 'official'}"
+                f"{' mirror=' + mirror_base if via else ''}")
             try:
                 if source == "mirror" and mirror_base:
                     try:
-                        path = download_from_mirror(spec, mirror_base, hf)
+                        path = download_from_mirror(spec, mirror_base, hf, log=log)
                     except MirrorError as mexc:
                         print(f"    mirror unavailable ({mexc}); falling back to HuggingFace",
                               file=sys.stderr)
+                        log(f"mirror failed ({mexc}); falling back to HuggingFace")
                         try:
                             path = download(spec, hf, token=token if spec.gated else None)
+                            # The mirror left a partial staging tarball; HF wrote
+                            # the real cache dir, so drop the now-useless partial.
+                            cleanup_staging(spec, hf)
                         except GatedModelError:
                             raise
                         except Exception as hexc:  # noqa: BLE001
                             # Both sources failed. Name both — a China user who
                             # only sees the bare HF timeout has no idea the
                             # mirror was even tried (or how to report it).
+                            log(f"HuggingFace fallback also failed: {hexc}")
                             raise RuntimeError(
                                 f"both download sources failed:\n"
                                 f"      mirror {mirror_base}: {mexc}\n"
@@ -248,11 +284,14 @@ def cmd_models(args) -> int:
                 else:
                     path = download(spec, hf, token=token if spec.gated else None)
                 print(f"    done: {path}")
+                log(f"done: {spec.id} → {path}")
             except GatedModelError as exc:
                 _err(str(exc))
+                log(f"gated: {spec.id}: {exc}")
                 rc = 1
             except Exception as exc:  # noqa: BLE001
                 _err(f"{spec.id}: {exc}")
+                log(f"FAILED: {spec.id}: {exc}")
                 rc = 1
         return rc
     return 0

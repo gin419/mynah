@@ -77,7 +77,10 @@ REGISTRY: list[ModelSpec] = [
         engine="qwen3-mlx",
         hf_repo="Qwen/Qwen3-ForcedAligner-0.6B",
         role="aligner",
-        approx_bytes=int(1.2 * GB),
+        # Mirror tarball is ~1.57 GB; approx_bytes MUST be ≥ the real download so
+        # the app's on-disk progress poll can't read 100% before the stream ends
+        # (the 07-19 wizard false-100% bug). Estimated slightly high for margin.
+        approx_bytes=int(1.7 * GB),
         quant="fp16",
         notes="Forced aligner — only needed for word timestamps / SRT/VTT.",
         license=APACHE2, license_url=APACHE2_URL, attribution=QWEN_CREDIT,
@@ -87,7 +90,11 @@ REGISTRY: list[ModelSpec] = [
         engine="mlxlm",
         hf_repo="lmstudio-community/Qwen3.5-4B-MLX-4bit",
         role="enhance",
-        approx_bytes=int(2.4 * GB),
+        # Mirror tarball is ~2.68 GB (4-bit weights barely compress). The old
+        # 2.4 GB estimate was BELOW the real download, so the app's byte-poll hit
+        # 100% ~280 MB early, then backslid when a mid-stream failure wiped the
+        # cache — the exact 07-19 first-run wizard symptom. Keep approx ≥ reality.
+        approx_bytes=int(2.8 * GB),
         quant="4bit",
         notes="Enhance LLM — polishes transcripts (de-filler / bullets / tone) "
               "via a supervised mlx_lm.server, replacing the LM Studio dependency.",
