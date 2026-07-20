@@ -139,10 +139,17 @@ def _check_auth(authorization: str | None) -> None:
         raise HTTPException(status_code=401, detail="invalid api key")
 
 
-def _run(path: str, context: str):
-    return STATE["session"].transcribe(
-        path, diarize=True, return_timestamps=True, context=context or ""
-    )
+def _run(path: str, context: str, diarize: bool = True):
+    if diarize:
+        return STATE["session"].transcribe(
+            path, diarize=True, return_timestamps=True, context=context or ""
+        )
+    # Plain accurate ASR on the same warm model — no pyannote dependency, no
+    # per-request diarization cost. Mynah.app sends `diarize=false` for
+    # dictation clips routed to the 1.7B (and Sharpen), where speaker labels
+    # would pollute text landing at the cursor; third-party clients that omit
+    # the field keep the labeled meeting behavior unchanged.
+    return STATE["session"].transcribe(path, context=context or "")
 
 
 # --------------------------------------------------------------------------- app
@@ -190,6 +197,9 @@ async def transcriptions(request: Request):
         raise HTTPException(status_code=400, detail="missing 'file' field")
     prompt = str(form.get("prompt") or "")
     response_format = str(form.get("response_format") or "json")
+    # Optional opt-out (default stays diarizing for MacWhisper et al.):
+    # `diarize=false` serves plain accurate ASR — see _run.
+    want_diarize = str(form.get("diarize") or "true").strip().lower() not in ("false", "0", "no")
     suffix = Path(getattr(upload, "filename", None) or "audio").suffix or ".wav"
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     try:
@@ -197,7 +207,7 @@ async def transcriptions(request: Request):
         tmp.flush()
         tmp.close()
         async with STATE["lock"]:
-            result = await asyncio.to_thread(_run, tmp.name, prompt)
+            result = await asyncio.to_thread(_run, tmp.name, prompt, want_diarize)
     finally:
         try:
             os.unlink(tmp.name)
