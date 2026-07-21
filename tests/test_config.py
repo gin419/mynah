@@ -51,6 +51,29 @@ def test_template_matches_default_instances(tmp_home):
     assert template == fallback
 
 
+def test_render_default_emits_empty_hf_token(tmp_home):
+    """The rendered config must ship a blank diarization token, never a real HF token."""
+    import tomllib
+
+    from mynah import config
+
+    rendered = config.render_default("sk-mynah-test")
+    data = tomllib.loads(rendered)
+    assert data["diarization"]["token"] == ""
+
+
+def test_render_default_has_no_hf_token_literal(tmp_home):
+    """No HuggingFace token literal may leak into the rendered config."""
+    import re
+
+    from mynah import config
+
+    rendered = config.render_default("sk-mynah-test")
+    # Length-bounded match on real HF token shape (hf_ + >=20 chars), NOT a plain
+    # "hf_" substring check — the template legitimately contains `hf_home = ""`.
+    assert re.search(r"hf_[A-Za-z0-9]{20,}", rendered) is None
+
+
 def test_load_roundtrip_defaults(tmp_home):
     from mynah import config
 
