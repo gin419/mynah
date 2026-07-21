@@ -62,17 +62,6 @@ REGISTRY: list[ModelSpec] = [
         license=APACHE2, license_url=APACHE2_URL, attribution=QWEN_CREDIT,
     ),
     ModelSpec(
-        id="qwen3-asr-1.7b-4bit",
-        engine="qwen3-mlx",
-        hf_repo="mlx-community/Qwen3-ASR-1.7B-4bit",
-        role="meeting",
-        approx_bytes=int(1.5 * GB),
-        quant="4bit",
-        notes="Optional 4-bit 1.7B for smaller machines / lower RAM.",
-        license=APACHE2, license_url=APACHE2_URL,
-        attribution=f"{QWEN_CREDIT} · 4-bit quant by mlx-community",
-    ),
-    ModelSpec(
         id="qwen3-aligner",
         engine="qwen3-mlx",
         hf_repo="Qwen/Qwen3-ForcedAligner-0.6B",
