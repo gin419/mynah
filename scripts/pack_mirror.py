@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from mynah import config as config_mod  # noqa: E402
 from mynah import paths  # noqa: E402
-from mynah.models import registry, status  # noqa: E402
+from mynah.models import notices, registry, status  # noqa: E402
 
 
 def _sha256(path: Path) -> str:
@@ -99,12 +99,17 @@ def main() -> int:
             "bytes": size,
             "hf_repo": spec.hf_repo,
             "license": spec.license,
+            "license_url": spec.license_url,
             "attribution": spec.attribution,
         }
         print(f"    {size / 1e6:.1f} MB  sha256={digest[:12]}…")
         packed += 1
 
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    # Redistribution NOTICES + verbatim license texts, next to manifest.json so a
+    # recipient of the mirror gets the required Apache-2.0/CC-BY-4.0 notices.
+    for p in notices.write_bundle(out):
+        print(f"  wrote {p.name}")
     print(f"\nwrote {out / 'manifest.json'} — {packed} packed, {skipped} skipped")
     if packed:
         total = sum(m["bytes"] for m in manifest["models"].values())

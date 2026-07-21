@@ -292,6 +292,16 @@ def cmd_models(args) -> int:
             print(f"HuggingFace ({result['endpoint']}): {state} — {result['detail']}")
         return 0
 
+    if args.models_cmd == "notices":
+        from .models import notices as notices_mod
+        dest = getattr(args, "dir", None)
+        if dest:
+            for p in notices_mod.write_bundle(dest):
+                print(p)
+        else:
+            sys.stdout.write(notices_mod.render_notices())
+        return 0
+
     if args.models_cmd == "download":
         specs = _select_download_specs(args, cfg)
         if not specs:
@@ -706,6 +716,11 @@ def build_parser() -> argparse.ArgumentParser:
     pr = msub.add_parser("probe-hf", help="probe HuggingFace reachability from THIS process's env")
     pr.add_argument("--repo", default=None, help="repo to probe (default: the enhance model)")
     pr.add_argument("--json", action="store_true", help="machine-readable output")
+    nt = msub.add_parser("notices",
+                         help="emit third-party model redistribution NOTICES.txt (+ license texts)")
+    nt.add_argument("--dir", default=None,
+                    help="write NOTICES.txt + the vendored license texts into this dir "
+                         "(default: print NOTICES.txt to stdout)")
     s.set_defaults(func=cmd_models)
 
     s = sub.add_parser("instance", help="enable/disable a configured instance")

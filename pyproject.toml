@@ -33,6 +33,11 @@ packages = ["src/mynah"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/mynah/data/warmup_1s.wav" = "mynah/data/warmup_1s.wav"
+# Verbatim third-party license texts, redistributed with the model weights
+# (Apache-2.0 §4 requires shipping the License text to recipients). Kept in the
+# wheel so `mynah models notices --dir …` can vendor them into every dist surface.
+"src/mynah/assets/licenses/Apache-2.0.txt" = "mynah/assets/licenses/Apache-2.0.txt"
+"src/mynah/assets/licenses/CC-BY-4.0.txt" = "mynah/assets/licenses/CC-BY-4.0.txt"
 
 [tool.ruff]
 line-length = 110

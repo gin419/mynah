@@ -85,6 +85,18 @@ stage() {
   "$PY" -c "import mynah, torch, pyannote.audio" \
     || { echo "staged interpreter failed the import smoke test" >&2; exit 1; }
 
+  # Redistribution NOTICES + verbatim license texts for the bundled model weights
+  # (Apache-2.0 §4 / CC-BY-4.0). Generated from the registry via the staged
+  # interpreter so it can never drift from the models actually shipped, and
+  # placed under $INSTALL_ROOT/licenses so it lands in the pkg payload.
+  log "emitting third-party model NOTICES + license texts"
+  "$PY" -m mynah.cli models notices --dir "$STAGE$INSTALL_ROOT/licenses" \
+    || { echo "failed to emit model NOTICES/license texts" >&2; exit 1; }
+  for f in NOTICES.txt Apache-2.0.txt CC-BY-4.0.txt; do
+    [ -f "$STAGE$INSTALL_ROOT/licenses/$f" ] \
+      || { echo "expected $INSTALL_ROOT/licenses/$f in the payload but it is missing" >&2; exit 1; }
+  done
+
   write_launcher "$STAGE$INSTALL_ROOT/bin/mynah"
   log "staged root ready ($(du -sh "$STAGE$INSTALL_ROOT" | cut -f1))"
 }
