@@ -393,6 +393,33 @@ def _select_download_specs(args, cfg):
     return []
 
 
+def cmd_licenses(args) -> int:
+    """Third-party Python-dependency license inventory (legal compliance).
+
+    Enumerates the INSTALLED distributions of THIS interpreter — so run it with
+    the interpreter whose deps you want inventoried (the pkg build runs it with
+    the staged interpreter, capturing exactly the bundled set).
+    """
+    if args.licenses_cmd == "thirdparty":
+        from . import licenses as lic_mod
+        records = lic_mod.build_inventory()
+        out = getattr(args, "out", None)
+        if out:
+            dest = Path(out)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(lic_mod.render(records), encoding="utf-8")
+            print(dest)
+        else:
+            sys.stdout.write(lic_mod.render(records))
+        # The audit summary goes to stderr so it surfaces in build logs without
+        # polluting stdout (which carries the file path / the rendered file).
+        if getattr(args, "audit", False):
+            sys.stderr.write("\n" + lic_mod.render_summary(records))
+        return 0
+    _err("usage: mynah licenses thirdparty [--out FILE] [--audit]")
+    return 64
+
+
 def cmd_instance(args) -> int:
     """Toggle an [[instances]] block's `enabled` flag (mynah instance enable|disable).
 
@@ -722,6 +749,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="write NOTICES.txt + the vendored license texts into this dir "
                          "(default: print NOTICES.txt to stdout)")
     s.set_defaults(func=cmd_models)
+
+    s = sub.add_parser("licenses", help="third-party dependency license inventory")
+    lsub = s.add_subparsers(dest="licenses_cmd", required=True)
+    tp = lsub.add_parser("thirdparty",
+                         help="emit THIRD-PARTY-LICENSES.txt for the bundled Python deps "
+                              "(inventories THIS interpreter's installed distributions)")
+    tp.add_argument("--out", default=None,
+                    help="write THIRD-PARTY-LICENSES.txt here (default: print to stdout)")
+    tp.add_argument("--audit", action="store_true",
+                    help="also print a family summary + copyleft/unknown flags to stderr")
+    s.set_defaults(func=cmd_licenses)
 
     s = sub.add_parser("instance", help="enable/disable a configured instance")
     isub = s.add_subparsers(dest="instance_cmd", required=True)

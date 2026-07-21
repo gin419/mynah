@@ -97,6 +97,31 @@ stage() {
       || { echo "expected $INSTALL_ROOT/licenses/$f in the payload but it is missing" >&2; exit 1; }
   done
 
+  # THIRD-PARTY-LICENSES for the bundled Python DEPS (distinct from the model
+  # NOTICES above). The pkg ships a relocatable interpreter with torch/pyannote/
+  # numpy/… installed into it, so each wheel's own notice obligation attaches
+  # (MIT/BSD/Apache reproduce license text; MPL/GPL/… reciprocal). Run the
+  # generator WITH THE STAGED INTERPRETER so it inventories exactly the deps in
+  # the payload (not the dev env) — captures the real versions, and excludes
+  # dev-only tools that aren't installed here. --audit prints the family summary
+  # + copyleft/unknown flags to the build log.
+  log "emitting THIRD-PARTY-LICENSES for the bundled Python deps (from the staged interp)"
+  "$PY" -m mynah.cli licenses thirdparty --audit \
+      --out "$STAGE$INSTALL_ROOT/licenses/THIRD-PARTY-LICENSES.txt" \
+    || { echo "failed to emit THIRD-PARTY-LICENSES.txt" >&2; exit 1; }
+  # Hard-assert the generator actually produced a substantive inventory covering
+  # the heavy redistributed wheels — a broken generator must FAIL THE BUILD, not
+  # silently ship a pkg whose bundled deps carry no license notices.
+  tpl="$STAGE$INSTALL_ROOT/licenses/THIRD-PARTY-LICENSES.txt"
+  [ -f "$tpl" ] || { echo "expected $tpl in the payload but it is missing" >&2; exit 1; }
+  tpl_bytes="$(wc -c < "$tpl" | tr -d ' ')"
+  [ "$tpl_bytes" -ge 50000 ] \
+    || { echo "THIRD-PARTY-LICENSES.txt looks trivial ($tpl_bytes bytes) — generator broken?" >&2; exit 1; }
+  for dep in torch pyannote numpy; do
+    grep -qi "$dep" "$tpl" \
+      || { echo "THIRD-PARTY-LICENSES.txt does not mention '$dep' — generator broken?" >&2; exit 1; }
+  done
+
   write_launcher "$STAGE$INSTALL_ROOT/bin/mynah"
   log "staged root ready ($(du -sh "$STAGE$INSTALL_ROOT" | cut -f1))"
 }

@@ -38,6 +38,11 @@ packages = ["src/mynah"]
 # wheel so `mynah models notices --dir …` can vendor them into every dist surface.
 "src/mynah/assets/licenses/Apache-2.0.txt" = "mynah/assets/licenses/Apache-2.0.txt"
 "src/mynah/assets/licenses/CC-BY-4.0.txt" = "mynah/assets/licenses/CC-BY-4.0.txt"
+# Canonical SPDX license texts for the bundled Python deps (THIRD-PARTY-LICENSES).
+# Reproduced for wheels that DECLARE a license but ship no license file of their
+# own (`mynah licenses thirdparty`). Must be in the wheel so the pkg's staged
+# interpreter can read them when it generates THIRD-PARTY-LICENSES.txt.
+"src/mynah/assets/licenses/spdx/MIT.txt" = "mynah/assets/licenses/spdx/MIT.txt"
 
 [tool.ruff]
 line-length = 110
