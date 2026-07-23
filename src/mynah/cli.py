@@ -89,24 +89,15 @@ def cmd_up(args) -> int:
     return 0
 
 
-def cmd_down(args) -> int:
-    _require_config()
-    if launchd.is_installed():
-        launchd.plist.bootout()
-        print("Service stopped (launchd).")
-        return 0
-    running, pid = _supervisor_running()
-    if not running:
-        print("Supervisor not running.")
-        sstate.clear()
-        return 0
+def _stop_supervisor_pid(pid: int) -> None:
+    """SIGTERM a supervisor and BLOCK until it (and its engines) are gone."""
     try:
         os.kill(pid, signal.SIGTERM)
         print(f"Sent SIGTERM to supervisor (pid {pid}); waiting for clean exit...")
     except ProcessLookupError:
         print("Supervisor already gone.")
         sstate.clear()
-        return 0
+        return
     # wait for the supervisor to actually exit (it stops both engines first)
     for _ in range(60):  # up to ~30s
         if not sstate.pid_alive(pid):
@@ -120,6 +111,20 @@ def cmd_down(args) -> int:
         except ProcessLookupError:
             pass
     sstate.clear()
+
+
+def cmd_down(args) -> int:
+    _require_config()
+    if launchd.is_installed():
+        launchd.plist.bootout()
+        print("Service stopped (launchd).")
+        return 0
+    running, pid = _supervisor_running()
+    if not running:
+        print("Supervisor not running.")
+        sstate.clear()
+        return 0
+    _stop_supervisor_pid(pid)
     print("Service stopped.")
     return 0
 
@@ -658,12 +663,17 @@ def cmd_uninstall(args) -> int:
 
 def cmd_install_launchd(args) -> int:
     _require_config()
-    # avoid a port conflict: stop any detached supervisor before launchd starts its own
-    if not launchd.is_installed():
-        running, pid = _supervisor_running()
-        if running:
-            print("Stopping detached supervisor before installing launchd...")
-            cmd_down(args)
+    # A supervisor of ANY provenance (detached `mynah up`, an older launchd
+    # job) must be fully gone before the new job bootstraps, or the two
+    # generations fight over the engine ports (the first-run EADDRINUSE
+    # storm). The old guard only ran when NO plist existed — exactly backwards
+    # for reinstalls.
+    if launchd.is_installed():
+        launchd.plist.bootout()  # stops a launchd-managed one; harmless otherwise
+    running, pid = _supervisor_running()
+    if running:
+        print("Stopping running supervisor before installing launchd...")
+        _stop_supervisor_pid(pid)
     p = launchd.install()
     print(f"installed + loaded: {p}")
     print("The service will start now and at every login. `mynah status` to verify.")

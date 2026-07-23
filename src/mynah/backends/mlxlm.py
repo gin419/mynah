@@ -20,10 +20,13 @@ class MlxLmBackend:
     id = "mlxlm"
 
     def serve(self, spec: ServeSpec, *, stdout, stderr) -> subprocess.Popen:
-        # `python -m mlx_lm server` (subcommand form — `-m mlx_lm.server` is
-        # deprecated in mlx-lm ≥0.31 and its banner polluted last_error) loads
-        # the model from the HF cache and exposes /v1/chat/completions +
-        # /v1/models. Model download is an explicit step (`mynah models
+        # `mynah._llm_serve` wraps `python -m mlx_lm server` (subcommand form —
+        # `-m mlx_lm.server` is deprecated in mlx-lm ≥0.31 and its banner
+        # polluted last_error) with a parent-watch thread and a reaper-visible
+        # command line — a bare mlx_lm child had neither, and its orphans held
+        # the port through supervisor restarts (147-crash EADDRINUSE loop).
+        # It loads the model from the HF cache and exposes /v1/chat/completions
+        # + /v1/models. Model download is an explicit step (`mynah models
         # download` / the app), so pin the SERVING subprocess offline: it must
         # use the already-cached weights and never stall on a runtime download
         # (important behind slow proxies/VPNs).
@@ -31,7 +34,7 @@ class MlxLmBackend:
         # resolves the same cache the model-presence gate checked.
         env = {**os.environ, "HF_HUB_OFFLINE": "1", **spec.env}
         cmd = [
-            sys.executable, "-m", "mlx_lm", "server",
+            sys.executable, "-m", "mynah._llm_serve",
             "--model", spec.model_repo,
             "--host", spec.host,
             "--port", str(spec.port),

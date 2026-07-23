@@ -6,8 +6,10 @@ run/supervisor.json for `mynah status`.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -15,7 +17,8 @@ from importlib import resources
 from pathlib import Path
 
 from ..config import Config
-from .instance import ServeInstance
+from .. import paths
+from .instance import ServeInstance, listener_pids
 from . import control
 from . import state as state_mod
 from .state import SupervisorState
@@ -24,32 +27,112 @@ _BACKOFF = [1, 2, 4, 8, 15, 30]  # seconds, capped
 _MAX_RESTARTS = 5   # consecutive failed restarts before the breaker trips (then give up)
 _RECOVER_TICKS = 2  # monitor ticks (~10s) of sustained health needed to declare recovery
 
+# Command-line shapes of every process we may legitimately spawn. Used to tell
+# "stale mynah engine we may kill to reclaim a port" from "someone else's app
+# we must never touch". `mlx_lm server` covers orphans from versions that
+# spawned the Enhance LLM without the `mynah._llm_serve` wrapper.
+_OWN_CMD_MARKERS = ("mynah._engine_serve", "mynah.diarize_serve",
+                    "mynah.relay", "mynah._llm_serve", "mlx_lm server")
 
-def _reap_orphan_engines() -> int:
+
+def _is_engine_command(cmd: str) -> bool:
+    return any(marker in cmd for marker in _OWN_CMD_MARKERS)
+
+
+def _pid_command(pid: int) -> str:
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True, timeout=5)
+        return out.stdout.strip()
+    except Exception:  # noqa: BLE001 — identification is best-effort
+        return ""
+
+
+def _port_bound(port: int, host: str = "127.0.0.1") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((host, port))
+            return False
+        except OSError:
+            return True
+
+
+def _kill_pid(pid: int) -> bool:
+    try:
+        os.kill(pid, signal.SIGKILL)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def acquire_singleton_lock():
+    """One supervisor per user, enforced with an exclusive flock.
+
+    Every dual-supervisor vector (detached `mynah up` + launchd install, an
+    install-launchd race, a double `up`) is closed here in one place: whoever
+    holds run/supervisor.lock is THE supervisor; a second one must exit instead
+    of spawning children that lose the bind race after a full model warmup.
+    Returns the open file handle (hold it for the process lifetime) or None
+    when another live supervisor already holds the lock — the flock dies with
+    its process, so a crashed supervisor never wedges the next one.
+    """
+    paths.ensure_dirs()
+    fh = (paths.run_dir() / "supervisor.lock").open("a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
+def _reap_orphan_engines(cfg: Config | None = None) -> int:
     """Kill stray engine processes left over from a previously crashed supervisor.
 
-    Only relevant at startup: a clean supervisor exit already stops its engines, so
-    any `mynah._engine_serve` process alive when we boot is an orphan holding a port.
+    Only relevant at startup: a clean supervisor exit already stops its engines,
+    so any engine child alive when we boot is an orphan holding a port. Three
+    passes, most precise first:
+      1. the recorded child_pids from the previous supervisor.json (catches
+         children whose command line no pattern matches), identity-checked via
+         `ps` so a recycled pid never kills an innocent process;
+      2. a pgrep sweep for our own serve modules;
+      3. legacy raw `mlx_lm server` orphans on OUR configured ports (spawned by
+         versions before the `mynah._llm_serve` wrapper — invisible to pass 2).
     """
-    killed = 0
+    victims: set[int] = set()
+
+    prior = state_mod.read()
+    if prior is not None:
+        for inst in prior.instances:
+            pid = inst.child_pid
+            if pid and pid != os.getpid() and state_mod.pid_alive(pid) \
+                    and _is_engine_command(_pid_command(pid)):
+                victims.add(pid)
+
     try:
-        out = subprocess.run(["pgrep", "-f", r"mynah\.(_engine_serve|diarize_serve|relay)"],
-                             capture_output=True, text=True)
-    except Exception:
-        return 0
-    for tok in out.stdout.split():
+        out = subprocess.run(
+            ["pgrep", "-f", r"mynah\.(_engine_serve|diarize_serve|relay|_llm_serve)"],
+            capture_output=True, text=True)
+        victims.update(int(t) for t in out.stdout.split() if t.isdigit())
+    except Exception:  # noqa: BLE001 — pgrep being unavailable must not block boot
+        pass
+
+    for inst in (cfg.enabled_instances() if cfg else []):
         try:
-            pid = int(tok)
-        except ValueError:
-            continue
-        if pid == os.getpid():
-            continue
-        try:
-            os.kill(pid, signal.SIGKILL)
-            killed += 1
-        except (ProcessLookupError, PermissionError):
+            out = subprocess.run(
+                ["pgrep", "-f", rf"mlx_lm server.*--port {inst.engine_port}\b"],
+                capture_output=True, text=True)
+            victims.update(int(t) for t in out.stdout.split() if t.isdigit())
+        except Exception:  # noqa: BLE001
             pass
-    return killed
+
+    victims.discard(os.getpid())
+    return sum(1 for pid in victims if _kill_pid(pid))
 
 
 def _warmup_wav() -> Path | None:
@@ -72,6 +155,8 @@ class Supervisor:
         self._healthy_ticks: dict[str, int] = {}  # consecutive healthy monitor ticks
         self._broken: set[str] = set()            # roles whose breaker has tripped
         self._awaiting_model: set[str] = set()    # roles parked until their model is downloaded
+        self._port_conflict: set[str] = set()     # roles whose last boot failed the port gate
+        self._lock_fh = None                      # singleton flock, held for our lifetime
 
     # -- state bookkeeping --
     def _snapshot(self) -> SupervisorState:
@@ -147,6 +232,42 @@ class Supervisor:
         return (f"model {si.inst.model} not downloaded — "
                 f"open Mynah > Models or run `mynah models download`")
 
+    # -- port gate: never spawn a full model warmup into a bound port --
+    def _port_conflict_error(self, si: ServeInstance) -> str | None:
+        """Check every port this instance must bind BEFORE spawning.
+
+        A stale mynah engine (orphan of a dead supervisor generation) gets
+        killed and the port reclaimed; a foreign listener returns a clear
+        error string instead. Without this gate a doomed child spends a full
+        model load before dying at bind — and the stale listener's health 200s
+        made the supervisor call that boot "ready", defeating backoff and the
+        breaker (the first-run EADDRINUSE storm).
+        """
+        ports = [si.inst.port]
+        if si.inst.relay:
+            ports.append(si.inst.engine_port)
+        for port in ports:
+            if not _port_bound(port):
+                continue
+            pids = listener_pids(port)
+            foreign = [p for p in pids if not _is_engine_command(_pid_command(p))]
+            if foreign:
+                cmd = _pid_command(foreign[0])[:80] or "unknown process"
+                return (f"port {port} is in use by another app "
+                        f"(pid {foreign[0]}: {cmd}) — quit it, or change the "
+                        f"port in config.toml and restart")
+            for pid in pids:
+                print(f"  [{si.inst.role}] reclaiming port {port} from stale "
+                      f"engine pid {pid}", flush=True)
+                _kill_pid(pid)
+            deadline = time.monotonic() + 3.0
+            while _port_bound(port) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if _port_bound(port):
+                return (f"port {port} still bound after reclaiming a stale "
+                        f"engine — retry, or change the port in config.toml")
+        return None
+
     # -- boot one instance (start + wait + warmup) --
     def _boot(self, si: ServeInstance) -> None:
         role = si.inst.role
@@ -166,6 +287,20 @@ class Supervisor:
             print(f"  [{role}] {missing}", flush=True)
             return
         self._awaiting_model.discard(role)
+        conflict = self._port_conflict_error(si)
+        if conflict:
+            # Fail fast with the real diagnosis. The monitor's restart path
+            # sees a dead, not-ready instance, so backoff escalates and the
+            # breaker trips instead of hot-looping — and last_error carries
+            # the port story to every surface that renders it.
+            self._port_conflict.add(role)
+            si.state.status = "failed"
+            si.state.ready = False
+            si.state.last_error = conflict
+            self._persist()
+            print(f"  [{role}] {conflict}", flush=True)
+            return
+        self._port_conflict.discard(role)
         si.start()
         self._persist()
         ready = si.wait_until_ready(timeout_s=240.0)
@@ -179,11 +314,20 @@ class Supervisor:
     def run_foreground(self) -> int:
         self._started_at = time.time()
         self._install_signals()
+        self._lock_fh = acquire_singleton_lock()
+        if self._lock_fh is None:
+            st = state_mod.read()
+            other = st.pid if st else "?"
+            print(f"Another supervisor is already running (pid {other}); exiting.",
+                  file=sys.stderr, flush=True)
+            # Exit 0: under launchd, KeepAlive={SuccessfulExit: False} must not
+            # respawn the loser of the lock race into an endless duel.
+            return 0
         if not self.instances:
             print("No enabled instances in config. Nothing to supervise.", file=sys.stderr)
             return 1
 
-        reaped = _reap_orphan_engines()
+        reaped = _reap_orphan_engines(self.cfg)
         if reaped:
             print(f"Reaped {reaped} orphaned engine process(es) from a prior crash.", flush=True)
             time.sleep(1.0)  # let the OS release the ports
@@ -340,8 +484,9 @@ class Supervisor:
         role = si.inst.role
         # Record WHY it went down (exit code + log tail) BEFORE relaunching — a
         # crash that happened after the engine had gone ready used to leave
-        # last_error empty in supervisor.json.
-        if not si.is_alive():
+        # last_error empty in supervisor.json. A port-gate failure keeps its
+        # own diagnosis: no child ever spawned, so the log tail is stale noise.
+        if not si.is_alive() and role not in self._port_conflict:
             si.state.last_error = self._crash_reason(si)
 
         # Crash-loop breaker: count restarts since the last SUSTAINED health; once

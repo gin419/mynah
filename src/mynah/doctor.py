@@ -88,9 +88,16 @@ def run_checks() -> list[Check]:
     missing_bytes = [0]          # list so the closures below can accumulate into it
     models_check_ok = [False]    # set True only when check_models ran to completion
 
-    # 5. ports — PASS if free OR healthily served by our own instance
+    # 5. ports — PASS if free, healthily served, or held by our own instance
+    # mid-boot. Only a listener the running supervisor doesn't account for is
+    # a real conflict — a warming engine (or the meeting relay, which binds
+    # its public port while the upstream engine loads) used to be mislabeled
+    # "another process", scaring first-run users during normal startup.
     def check_ports() -> None:
         from .backends import get_backend
+        from .supervisor import state as sstate
+        st = sstate.read()
+        sup = st if (st and sstate.pid_alive(st.pid)) else None
         for inst in cfg.enabled_instances():
             base = cfg.base_url(inst)
             if get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0):
@@ -98,8 +105,13 @@ def run_checks() -> list[Check]:
             elif _port_free(inst.port):
                 checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "free"))
             else:
-                checks.append(Check(WARN, f"port {inst.port} ({inst.role})",
-                                    "in use by another process (not mynah)"))
+                own = sup and next((i for i in sup.instances if i.port == inst.port), None)
+                if own is not None and own.status not in ("failed", "stopped"):
+                    checks.append(Check(PASS, f"port {inst.port} ({inst.role})",
+                                        "held by mynah (engine starting)"))
+                else:
+                    checks.append(Check(WARN, f"port {inst.port} ({inst.role})",
+                                        "in use by another process (not mynah)"))
     _guarded(checks, "ports", check_ports)
 
     # 6. models present

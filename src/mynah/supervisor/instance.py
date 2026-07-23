@@ -14,6 +14,20 @@ from .. import paths
 from .state import InstanceState
 
 
+def listener_pids(port: int) -> list[int]:
+    """Pids currently LISTENING on a local TCP port ([] when unknowable).
+
+    Absolute lsof path: the launchd plist PATH has no /usr/sbin.
+    """
+    try:
+        out = subprocess.run(
+            ["/usr/sbin/lsof", "-t", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+            capture_output=True, text=True, timeout=5)
+    except Exception:  # noqa: BLE001 — identification is best-effort
+        return []
+    return sorted({int(t) for t in out.stdout.split() if t.isdigit()})
+
+
 class ServeInstance:
     def __init__(self, cfg: Config, inst: InstanceCfg):
         self.cfg = cfg
@@ -89,6 +103,25 @@ class ServeInstance:
     def health(self) -> bool:
         return self.backend.health(self.base_url, self.cfg.server.api_key, timeout=3.0)
 
+    def _listeners_ours(self) -> bool:
+        """True when every pid listening on our port(s) is our own child.
+
+        A health 200 alone is NOT proof of a successful boot: a stale engine
+        from a dead supervisor generation answers on the port while our child
+        is still warming — trusting it declared doomed boots "ready", which
+        suppressed backoff/breaker accounting (the first-run EADDRINUSE storm).
+        Fails open on [] — lsof being unavailable must not fail healthy boots.
+        """
+        expected = {(self.inst.port,
+                     self.relay_proc.pid if self.inst.relay else self.proc.pid)}
+        if self.inst.relay:
+            expected.add((self.inst.engine_port, self.proc.pid))
+        for port, own_pid in expected:
+            pids = listener_pids(port)
+            if pids and any(p != own_pid for p in pids):
+                return False
+        return True
+
     def wait_until_ready(self, timeout_s: float = 180.0, poll_s: float = 2.0) -> bool:
         """Poll /v1/models until healthy or the process dies / times out."""
         deadline = time.monotonic() + timeout_s
@@ -97,7 +130,7 @@ class ServeInstance:
                 self.state.status = "failed"
                 self.state.last_error = f"engine exited (code {self.proc.returncode if self.proc else '?'}) — see {self.log_path.name}"
                 return False
-            if self.health():
+            if self.health() and self.is_alive() and self._listeners_ours():
                 self.state.status = "ready"
                 self.state.ready = True
                 return True
