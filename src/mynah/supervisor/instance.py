@@ -104,12 +104,15 @@ class ServeInstance:
         return self.backend.health(self.base_url, self.cfg.server.api_key, timeout=3.0)
 
     def _listeners_ours(self) -> bool:
-        """True when every pid listening on our port(s) is our own child.
+        """True when OUR child is among the pids listening on our port(s).
 
         A health 200 alone is NOT proof of a successful boot: a stale engine
         from a dead supervisor generation answers on the port while our child
         is still warming — trusting it declared doomed boots "ready", which
         suppressed backoff/breaker accounting (the first-run EADDRINUSE storm).
+        The test is "our pid is absent", not "an extra pid is present" — a
+        wildcard/IPv6 co-listener on the same port number can't intercept our
+        loopback traffic and must not fail a genuinely successful boot.
         Fails open on [] — lsof being unavailable must not fail healthy boots.
         """
         expected = {(self.inst.port,
@@ -118,7 +121,7 @@ class ServeInstance:
             expected.add((self.inst.engine_port, self.proc.pid))
         for port, own_pid in expected:
             pids = listener_pids(port)
-            if pids and any(p != own_pid for p in pids):
+            if pids and own_pid not in pids:
                 return False
         return True
 

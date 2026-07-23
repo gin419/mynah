@@ -671,6 +671,14 @@ def cmd_install_launchd(args) -> int:
     if launchd.is_installed():
         launchd.plist.bootout()  # stops a launchd-managed one; harmless otherwise
     running, pid = _supervisor_running()
+    if not running:
+        # supervisor.json can miss a live supervisor (pre-first-persist
+        # startup, mid-shutdown after state clear) — the flock is the
+        # authority, so consult its holder as the fallback signal.
+        from .supervisor.manager import read_lock_holder
+        holder = read_lock_holder()
+        if holder:
+            running, pid = True, holder
     if running:
         print("Stopping running supervisor before installing launchd...")
         _stop_supervisor_pid(pid)

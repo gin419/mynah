@@ -36,7 +36,17 @@ _OWN_CMD_MARKERS = ("mynah._engine_serve", "mynah.diarize_serve",
 
 
 def _is_engine_command(cmd: str) -> bool:
-    return any(marker in cmd for marker in _OWN_CMD_MARKERS)
+    """Marker match alone is spoofable-by-coincidence; every process we spawn
+    is a `python -m …` invocation, so require a python argv[0] too before we
+    ever treat a pid as killable-ours (pgrep matches are re-checked here)."""
+    if not cmd or not any(marker in cmd for marker in _OWN_CMD_MARKERS):
+        return False
+    exe = os.path.basename(cmd.split(" ", 1)[0]).lower()
+    return exe.startswith("python")
+
+
+def _is_engine_process(pid: int) -> bool:
+    return _is_engine_command(_pid_command(pid))
 
 
 def _pid_command(pid: int) -> str:
@@ -49,8 +59,14 @@ def _pid_command(pid: int) -> str:
 
 
 def _port_bound(port: int, host: str = "127.0.0.1") -> bool:
+    """Would binding (host, port) fail right now?
+
+    Deliberately NO SO_REUSEADDR on the probe: with it, a specific-address
+    bind succeeds over a live 0.0.0.0 listener on macOS/BSD, so a wildcard
+    squatter was invisible and the child still burned a model load before
+    dying at bind. Callers pass the host the child will actually bind.
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind((host, port))
             return False
@@ -91,6 +107,29 @@ def acquire_singleton_lock():
     return fh
 
 
+def read_lock_holder() -> int | None:
+    """Pid of the live supervisor holding run/supervisor.lock, else None.
+
+    supervisor.json alone can miss a live supervisor (pre-first-persist
+    startup, mid-shutdown after state clear) — the flock is the authority.
+    Non-destructive: never truncates, releases immediately when un-held.
+    """
+    try:
+        fh = (paths.run_dir() / "supervisor.lock").open("r")
+    except OSError:
+        return None
+    with fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                return int(fh.read().strip() or 0) or None
+            except ValueError:
+                return None
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return None
+
+
 def _reap_orphan_engines(cfg: Config | None = None) -> int:
     """Kill stray engine processes left over from a previously crashed supervisor.
 
@@ -110,8 +149,7 @@ def _reap_orphan_engines(cfg: Config | None = None) -> int:
     if prior is not None:
         for inst in prior.instances:
             pid = inst.child_pid
-            if pid and pid != os.getpid() and state_mod.pid_alive(pid) \
-                    and _is_engine_command(_pid_command(pid)):
+            if pid and state_mod.pid_alive(pid):
                 victims.add(pid)
 
     try:
@@ -124,15 +162,20 @@ def _reap_orphan_engines(cfg: Config | None = None) -> int:
 
     for inst in (cfg.enabled_instances() if cfg else []):
         try:
+            # ([^0-9]|$) as the number boundary: macOS pgrep's POSIX ERE has
+            # no \b (it matches a literal "b" — verified), which silently
+            # turned this whole pass into dead code.
             out = subprocess.run(
-                ["pgrep", "-f", rf"mlx_lm server.*--port {inst.engine_port}\b"],
+                ["pgrep", "-f", rf"mlx_lm server.*--port {inst.engine_port}([^0-9]|$)"],
                 capture_output=True, text=True)
             victims.update(int(t) for t in out.stdout.split() if t.isdigit())
         except Exception:  # noqa: BLE001
             pass
 
     victims.discard(os.getpid())
-    return sum(1 for pid in victims if _kill_pid(pid))
+    # Identity check AT KILL TIME for every victim — pgrep's substring match
+    # alone must never SIGKILL a process that isn't provably one of ours.
+    return sum(1 for pid in victims if _is_engine_process(pid) and _kill_pid(pid))
 
 
 def _warmup_wav() -> Path | None:
@@ -243,27 +286,37 @@ class Supervisor:
         made the supervisor call that boot "ready", defeating backoff and the
         breaker (the first-run EADDRINUSE storm).
         """
-        ports = [si.inst.port]
+        # Probe the address each process will ACTUALLY bind (instance.py start):
+        # the public port binds cfg.server.host; a relayed engine hides on
+        # engine_port at 127.0.0.1.
+        ports = [(si.inst.port, self.cfg.server.host)]
         if si.inst.relay:
-            ports.append(si.inst.engine_port)
-        for port in ports:
-            if not _port_bound(port):
+            ports.append((si.inst.engine_port, "127.0.0.1"))
+        for port, host in ports:
+            if not _port_bound(port, host):
                 continue
-            pids = listener_pids(port)
-            foreign = [p for p in pids if not _is_engine_command(_pid_command(p))]
+            stale, foreign = [], []
+            for p in listener_pids(port):
+                cmd = _pid_command(p)
+                if _is_engine_command(cmd):
+                    stale.append(p)
+                elif not cmd and not state_mod.pid_alive(p):
+                    pass  # died between lsof and ps — vanished, not foreign
+                else:
+                    foreign.append((p, cmd))
             if foreign:
-                cmd = _pid_command(foreign[0])[:80] or "unknown process"
+                pid, cmd = foreign[0]
                 return (f"port {port} is in use by another app "
-                        f"(pid {foreign[0]}: {cmd}) — quit it, or change the "
-                        f"port in config.toml and restart")
-            for pid in pids:
+                        f"(pid {pid}: {cmd[:80] or 'unknown process'}) — quit "
+                        f"it, or change the port in config.toml and restart")
+            for pid in stale:
                 print(f"  [{si.inst.role}] reclaiming port {port} from stale "
                       f"engine pid {pid}", flush=True)
                 _kill_pid(pid)
             deadline = time.monotonic() + 3.0
-            while _port_bound(port) and time.monotonic() < deadline:
+            while _port_bound(port, host) and time.monotonic() < deadline:
                 time.sleep(0.2)
-            if _port_bound(port):
+            if _port_bound(port, host):
                 return (f"port {port} still bound after reclaiming a stale "
                         f"engine — retry, or change the port in config.toml")
         return None

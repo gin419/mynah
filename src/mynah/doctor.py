@@ -96,8 +96,14 @@ def run_checks() -> list[Check]:
     def check_ports() -> None:
         from .backends import get_backend
         from .supervisor import state as sstate
+        from .supervisor.instance import listener_pids
+        from .supervisor.manager import _is_engine_process, _pid_command
         st = sstate.read()
-        sup = st if (st and sstate.pid_alive(st.pid)) else None
+        # Identity, not just existence: supervisor.json outlives a crash and
+        # its pid can be recycled by an unrelated process — only trust it when
+        # that pid is actually running our supervisor entrypoint.
+        sup = st if (st and sstate.pid_alive(st.pid)
+                     and "_supervise" in _pid_command(st.pid)) else None
         for inst in cfg.enabled_instances():
             base = cfg.base_url(inst)
             if get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0):
@@ -106,7 +112,14 @@ def run_checks() -> list[Check]:
                 checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "free"))
             else:
                 own = sup and next((i for i in sup.instances if i.port == inst.port), None)
-                if own is not None and own.status not in ("failed", "stopped"):
+                pids = listener_pids(inst.port)
+                # "held by mynah" needs BOTH the supervisor's account of the
+                # role AND the listener actually being ours (recorded child,
+                # our relay, or an engine-shaped process) — a foreign app
+                # squatting during the pre-boot window must stay a WARN.
+                ours = (not pids) or (own is not None and own.child_pid in pids) \
+                    or any(_is_engine_process(p) for p in pids)
+                if own is not None and own.status not in ("failed", "stopped") and ours:
                     checks.append(Check(PASS, f"port {inst.port} ({inst.role})",
                                         "held by mynah (engine starting)"))
                 else:

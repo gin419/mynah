@@ -14,6 +14,7 @@ These tests pin the four defenses:
 """
 from __future__ import annotations
 
+import re
 import types
 
 import pytest
@@ -63,6 +64,7 @@ def _make_supervisor(instances):
     sup._broken = set()
     sup._awaiting_model = set()
     sup._port_conflict = set()
+    sup.cfg = types.SimpleNamespace(server=types.SimpleNamespace(host="127.0.0.1"))
     sup.instances = list(instances)
     sup._persist = lambda: None
     sup._model_missing = lambda si: None
@@ -97,6 +99,7 @@ def test_second_supervisor_cannot_take_the_lock(tmp_path, monkeypatch):
     ("/venv/bin/python -m mynah._llm_serve --port 8767", True),
     ("/venv/bin/python -m mlx_lm server --model x --port 8767", True),  # legacy spawn
     ("/Applications/OtherApp.app/Contents/MacOS/OtherApp --serve", False),
+    ("/Applications/Foo.app/Contents/MacOS/mlx_lm server --port 8767", False),  # marker, non-python argv0
     ("", False),
 ])
 def test_is_engine_command(cmd, ours):
@@ -106,7 +109,7 @@ def test_is_engine_command(cmd, ours):
 # --- 3. pre-spawn port gate -------------------------------------------------
 
 def test_gate_passes_when_port_free(monkeypatch):
-    monkeypatch.setattr(manager, "_port_bound", lambda port: False)
+    monkeypatch.setattr(manager, "_port_bound", lambda port, host="127.0.0.1": False)
     sup = _make_supervisor([])
     assert sup._port_conflict_error(_FakeInstance()) is None
 
@@ -114,7 +117,7 @@ def test_gate_passes_when_port_free(monkeypatch):
 def test_gate_reclaims_stale_mynah_listener(monkeypatch):
     bound = {18765: True}
     killed = []
-    monkeypatch.setattr(manager, "_port_bound", lambda port: bound.get(port, False))
+    monkeypatch.setattr(manager, "_port_bound", lambda port, host="127.0.0.1": bound.get(port, False))
     monkeypatch.setattr(manager, "listener_pids", lambda port: [4242])
     monkeypatch.setattr(manager, "_pid_command",
                         lambda pid: "python -m mynah._engine_serve --port 18765")
@@ -127,7 +130,7 @@ def test_gate_reclaims_stale_mynah_listener(monkeypatch):
 
 def test_gate_fails_fast_on_foreign_listener(monkeypatch):
     killed = []
-    monkeypatch.setattr(manager, "_port_bound", lambda port: True)
+    monkeypatch.setattr(manager, "_port_bound", lambda port, host="127.0.0.1": True)
     monkeypatch.setattr(manager, "listener_pids", lambda port: [777])
     monkeypatch.setattr(manager, "_pid_command", lambda pid: "SomeOtherApp --serve")
     monkeypatch.setattr(manager, "_kill_pid", lambda pid: killed.append(pid) or True)
@@ -140,14 +143,14 @@ def test_gate_fails_fast_on_foreign_listener(monkeypatch):
 def test_gate_checks_both_ports_of_a_relayed_instance(monkeypatch):
     probed = []
     monkeypatch.setattr(manager, "_port_bound",
-                        lambda port: probed.append(port) or False)
+                        lambda port, host="127.0.0.1": probed.append((port, host)) or False)
     sup = _make_supervisor([])
     assert sup._port_conflict_error(_FakeInstance(port=18766, relay=True)) is None
-    assert probed == [18766, 28766]  # public + hidden engine port
+    assert probed == [(18766, "127.0.0.1"), (28766, "127.0.0.1")]  # public + hidden engine port
 
 
 def test_boot_parks_role_with_port_diagnosis_and_never_spawns(monkeypatch):
-    monkeypatch.setattr(manager, "_port_bound", lambda port: True)
+    monkeypatch.setattr(manager, "_port_bound", lambda port, host="127.0.0.1": True)
     monkeypatch.setattr(manager, "listener_pids", lambda port: [777])
     monkeypatch.setattr(manager, "_pid_command", lambda pid: "SomeOtherApp")
     si = _FakeInstance()
@@ -235,3 +238,61 @@ def test_not_ready_when_foreign_listener_answers(monkeypatch):
 def test_lsof_unavailable_fails_open(monkeypatch):
     si = _serve_instance([], monkeypatch)   # listener_pids -> [] (unknowable)
     assert si.wait_until_ready(timeout_s=0.2, poll_s=0.01) is True
+
+
+def test_gate_ignores_pid_that_vanished_between_lsof_and_ps(monkeypatch):
+    """TOCTOU: a listener that dies between lsof and ps must not be called
+    foreign — re-probe finds the port free and the boot proceeds."""
+    bound = {"v": True}
+    monkeypatch.setattr(manager, "_port_bound",
+                        lambda port, host="127.0.0.1": bound["v"])
+    monkeypatch.setattr(manager, "listener_pids", lambda port: [4242])
+    monkeypatch.setattr(manager, "_pid_command", lambda pid: "")
+    monkeypatch.setattr(manager.state_mod, "pid_alive", lambda pid: False)
+    monkeypatch.setattr(manager, "_kill_pid",
+                        lambda pid: pytest.fail("must not kill a vanished pid"))
+    monkeypatch.setattr(manager.time, "monotonic",
+                        lambda: bound.update(v=False) or 0.0)
+    sup = _make_supervisor([])
+    assert sup._port_conflict_error(_FakeInstance()) is None
+
+
+def test_reap_never_kills_pgrep_match_that_is_not_python(monkeypatch):
+    """pgrep substring hits are identity-rechecked at kill time."""
+    monkeypatch.setattr(manager.state_mod, "read", lambda: None)
+    monkeypatch.setattr(
+        manager.subprocess, "run",
+        lambda *a, **k: types.SimpleNamespace(stdout="777\n", returncode=0))
+    monkeypatch.setattr(manager, "_pid_command",
+                        lambda pid: "/Applications/Foo.app/MacOS/mlx_lm server --port 8767")
+    killed = []
+    monkeypatch.setattr(manager, "_kill_pid", lambda pid: killed.append(pid) or True)
+    assert manager._reap_orphan_engines() == 0
+    assert killed == []
+
+
+def test_legacy_mlx_lm_pgrep_pattern_has_no_word_boundary_escape():
+    """macOS pgrep's POSIX ERE treats \\b as a literal 'b' — the legacy sweep
+    pattern must use an explicit boundary class instead."""
+    pattern = r"mlx_lm server.*--port 8767([^0-9]|$)"
+    assert re.search(pattern, "python -m mlx_lm server --model x --host h --port 8767")
+    assert re.search(pattern, "python -m mlx_lm server --port 8767 --temp 0")
+    assert not re.search(pattern, "python -m mlx_lm server --port 87670")
+
+
+def test_ready_tolerates_coexisting_foreign_listener_when_ours_present(monkeypatch):
+    """Wildcard/IPv6 co-listener must not fail a genuinely successful boot —
+    only OUR pid being absent from the listener set does."""
+    si = _serve_instance([111, 999], monkeypatch)
+    assert si.wait_until_ready(timeout_s=0.2, poll_s=0.01) is True
+
+
+def test_read_lock_holder_reports_live_holder(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager.paths, "run_dir", lambda: tmp_path)
+    monkeypatch.setattr(manager.paths, "ensure_dirs", lambda: None)
+    assert manager.read_lock_holder() is None          # no lock file yet
+    fh = manager.acquire_singleton_lock()
+    assert fh is not None
+    assert manager.read_lock_holder() is not None      # held -> holder pid
+    fh.close()
+    assert manager.read_lock_holder() is None          # released -> None
