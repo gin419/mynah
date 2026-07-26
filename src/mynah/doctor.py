@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import platform
-import shutil
 import socket
 import sys
 from dataclasses import dataclass
 
 from . import config as config_mod
 from . import paths
+from . import toolprobe
 from .models import registry, status as model_status, free_disk_bytes
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
@@ -68,10 +68,15 @@ def run_checks() -> list[Check]:
                        ("huggingface_hub", "huggingface_hub"), ("httpx", "httpx")):
         checks.append(_import_check(mod, label))
 
-    # 4. ffmpeg
-    ff = shutil.which("ffmpeg")
-    checks.append(Check(PASS if ff else WARN, "ffmpeg",
-                        ff or "not found — needed for mp3/m4a/mp4 (brew install ffmpeg)"))
+    # 4. ffmpeg — verified by EXECUTING it, not by `shutil.which`. A file on
+    # PATH is not a working tool (wrong arch under Rosetta, dangling symlink,
+    # quarantine all satisfy `which` and fail at transcode time), and a wrong
+    # answer here tells a user who already HAS ffmpeg to go install ffmpeg.
+    # Caveat this report cannot escape: it describes the environment of
+    # whichever process ran `doctor`. The authoritative reading is the engine's
+    # own — GET /mynah/env on the serving port (see _engine_serve).
+    ff = toolprobe.probe_ffmpeg()
+    checks.append(Check(PASS if ff.ok else WARN, "ffmpeg", ff.detail))
 
     # config-dependent checks
     if not config_mod.exists():
