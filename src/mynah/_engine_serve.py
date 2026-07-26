@@ -63,10 +63,47 @@ def _main_thread_warmup(session) -> None:
         print(f"[mynah] main-thread warmup failed (continuing): {exc}", flush=True)
 
 
+def _add_env_route(app) -> None:
+    """Expose the ENGINE's own environment at GET /mynah/env.
+
+    Why: the health panel used to shell out `mynah doctor` from the GUI and
+    then label the result as the *engine's* capability — two independently
+    constructed environments that agree only by luck. A Finder-launched app
+    hands its children launchd's bare PATH (/usr/bin:/bin:/usr/sbin:/sbin), so
+    /opt/homebrew/bin vanishes and ffmpeg reads as missing on a machine where
+    this process can see it perfectly well. Every exported diagnostics bundle
+    then carried that false reading.
+
+    The durable fix is not another patch to the GUI's env construction: it is
+    to stop asking a different process. Transcoding actually happens HERE
+    (mlx_qwen3_asr's audio.py shells out to ffmpeg from this process), so this
+    is the only process whose answer is authoritative.
+
+    Deliberately read-only and unauthenticated: it reports, never acts, and the
+    health panel must reach it even when the app's stored api_key has drifted
+    from the running engine's.
+    """
+    import os
+    import sys
+
+    from .toolprobe import probe_ffmpeg
+
+    @app.get("/mynah/env")
+    def mynah_env() -> dict:
+        return {
+            "pid": os.getpid(),
+            "python": sys.version.split()[0],
+            "executable": sys.executable,
+            "path": os.environ.get("PATH", ""),
+            "tools": {"ffmpeg": probe_ffmpeg().as_dict()},
+        }
+
+
 def _build_app(config):
     from mlx_qwen3_asr.server import create_app
 
     app = create_app(config)
+    _add_env_route(app)
     original_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
