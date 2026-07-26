@@ -51,6 +51,92 @@ def test_models_report_meeting_not_required_by_default(tmp_home):
     assert by_id["qwen3.5-4b"]["required"] is True  # enhance still ships enabled
 
 
+# --- `required` follows the enabled instances (the app's whole download rule) ---
+#
+# `required` is the ONLY signal the app has for what to fetch on first run, and
+# `mynah instance enable|disable` is the only lever it has to change that set.
+# The two halves are unit-tested apart (test_instance_toggle.py flips the config;
+# the tests above read the report) — but nothing pinned the CHAIN, and on
+# 2026-07-27 that gap shipped: the 0.6B stayed `required` forever because its
+# instance was never disabled, so the wizard billed every user 1.9 GB for a
+# model an accurate-only setup never runs. The app now offers each ASR model as
+# a free choice and leans entirely on this chain to make the choice real.
+#
+# These run the chain end to end (toggle -> config -> report). No engine, no
+# downloads: `models_report` derives `required` from the config alone.
+
+
+def _required_ids(tmp_home):
+    from mynah import appapi
+
+    return {m["id"] for m in appapi.models_report()["models"] if m["required"]}
+
+
+def test_disabling_the_dictation_instance_clears_required_on_the_0_6b(tmp_home):
+    """Accurate-only installs exist ONLY because of this line. If `required`
+    stopped following the instance, the app would silently go back to forcing a
+    1.9 GB download on users who picked the 1.7B."""
+    from argparse import Namespace
+
+    from mynah import cli, config
+
+    config.init()
+    assert "qwen3-asr-0.6b" in _required_ids(tmp_home), "baseline: shipped enabled"
+
+    assert cli.cmd_instance(Namespace(role="dictation", enable=False)) == 0
+    assert "qwen3-asr-0.6b" not in _required_ids(tmp_home)
+
+
+def test_accurate_only_selection_requires_the_1_7b_and_nothing_else_asr(tmp_home):
+    """The full accurate-only combination the wizard writes: meeting on,
+    dictation off. Exactly one ASR model may come out required — the wizard
+    downloads the required set, so a stray one here is gigabytes of the user's
+    bandwidth."""
+    from argparse import Namespace
+
+    from mynah import cli, config
+
+    config.init()
+    assert cli.cmd_instance(Namespace(role="meeting", enable=True)) == 0
+    assert cli.cmd_instance(Namespace(role="dictation", enable=False)) == 0
+
+    required = _required_ids(tmp_home)
+    assert "qwen3-asr-1.7b" in required
+    assert "qwen3-asr-0.6b" not in required
+    assert required & {"qwen3-asr-0.6b", "qwen3-asr-1.7b"} == {"qwen3-asr-1.7b"}
+
+
+def test_reenabling_the_dictation_instance_restores_required(tmp_home):
+    """Switching back must be a real switch, not a one-way door: a user who
+    tries accurate-only and returns to the 0.6B has to get it downloaded again."""
+    from argparse import Namespace
+
+    from mynah import cli, config
+
+    config.init()
+    cli.cmd_instance(Namespace(role="dictation", enable=False))
+    assert cli.cmd_instance(Namespace(role="dictation", enable=True)) == 0
+    assert "qwen3-asr-0.6b" in _required_ids(tmp_home)
+
+
+def test_backend_does_not_police_an_empty_asr_selection(tmp_home):
+    """Boundary marker, not an endorsement. With BOTH ASR instances off the
+    report is simply quiet — no error, no fallback, nothing required. Dictation
+    cannot come back from that state on its own, and the guard against it lives
+    APP-side (`ASRSelection` makes it unrepresentable), not here. If this ever
+    starts raising, the app's guard is no longer the only one and both sides
+    need to agree on the error."""
+    from argparse import Namespace
+
+    from mynah import cli, config
+
+    config.init()
+    assert cli.cmd_instance(Namespace(role="dictation", enable=False)) == 0
+    assert cli.cmd_instance(Namespace(role="meeting", enable=False)) == 0
+
+    assert _required_ids(tmp_home) & {"qwen3-asr-0.6b", "qwen3-asr-1.7b"} == set()
+
+
 def test_doctor_report_shape(tmp_home):
     from mynah import appapi
 
