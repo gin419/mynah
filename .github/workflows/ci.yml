@@ -33,8 +33,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # v7 is the newest floating major tag AND the first that declares
+      # runs.using: node24 (verified against the tag's action.yml). v5 still
+      # works, but only because the runner force-migrates it off the deprecated
+      # Node 20 — an annotation on every run, and eventually a hard failure.
+      # (Releases have reached 9.x, but no v8/v9 floating major tag exists yet,
+      # so pinning past v7 would 404 the workflow.)
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           # torch + mlx + pyannote is a multi-GB resolve; without a cache key
