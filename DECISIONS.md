@@ -178,3 +178,28 @@
 - **修复(全部落在本仓库)**:①`free_disk_bytes` 向上走到最近存在的祖先目录(无副作用,不 mkdir);②App 面向的 `--json` 命令**永不输出 traceback**——doctor 每项检查独立降级为 FAIL 行,models_report 的 free_gb 安全回退,CLI 兜底输出 `{"error": …}`/FAIL 报告;③supervisor 增加**启动前模型存在门**:模型缺失时角色停在 `failed` + 人话 last_error,不烧重启预算、不跳闸,每 tick 复查,模型下载完成后自动带全新计数器开机(已跳闸的缺模型角色同样经此路径自愈);④`_crash_reason` 跳过 mlx_lm 弃用横幅等噪声行;⑤mlxlm 改用受支持的 `python -m mlx_lm server` 子命令(venv 内 mlx-lm 0.31.3 实测支持);⑥镜像+HF 双双失败时输出**同时点名两者**的合并错误;⑦plist 去掉 `~/.lmstudio/bin` PATH 项,HF_HOME 改从 `cfg.hf_home()`(config 优先)渲染。
 - **决策 —— `mynah init` 默认 `[models] source="mirror"`(dl.mynah.ginslife.uk)**:与 App 侧 default-ON 对齐,纯终端下载在中国网络也能走通(CLI 遇 MirrorError 自动回退 HF)。**存量配置不迁移**:用户改过的 `[models]` 保留原值;`ModelsCfg` dataclass 默认值也保持 `official`(缺 [models] 段的旧配置行为不变);要采用新默认用 `mynah init --force` 重渲。
 - **回归测试**:`tests/test_fresh_account.py`(不存在的 HF_HOME 下 free_disk_bytes / models_report / run_checks / 两条 `--json` 子进程 + mirror 默认渲染)+ `test_supervisor_breaker.py` 新增模型门 5 例。46/46 通过。
+
+---
+
+## 14. GPL 依赖藏在未发布的 extra 里 —— CI 首跑捞出来的(2026-07-27)
+
+- **怎么发现的**:后端刚补上的 CI 第一次运行就红了。`test_thirdparty_licenses` 报出一个
+  **强 copyleft 包:`soynlp 0.0.493`(GPL-3.0)**。这条测试遍历 `importlib.metadata` 里
+  **真实安装**的发行包,所以它报什么完全取决于那个环境装了什么 —— 这正是它的价值,也是它
+  的脆弱之处。
+- **查清楚了 —— 产品没问题**:soynlp 是 `mlx-qwen3-asr[aligner]` 的传递依赖,而
+  `scripts/package-backend.sh:81/83` 只装 `--extra diarize`。**aligner 从不进 .pkg**,
+  所以 GPL 代码从没被再分发过。开发用的 `.venv` 也正好是 diarize-only,这就是为什么这条
+  测试在本地一直是绿的。
+- **真正的缺陷在 CI 自己**:我最初写的是 `uv sync --all-extras`,审的是**比实际发布更大**
+  的一套依赖。这让两种结果都失去意义 —— 红,是在指控一个用户根本收不到的包;绿,也证明
+  不了真正发出去的产物是干净的。许可证清点本来就是一项**再分发**检查,它看到的就必须刚好
+  是被再分发的那一套。已改成 `--extra diarize --extra dev`,与 package-backend.sh 对齐。
+- **留下的隐患(尚未发生,但会)**:registry 里**已经有 `qwen3-aligner` 模型**
+  (`Qwen/Qwen3-ForcedAligner-0.6B`,role="aligner"),只是没有任何 config 实例引用它。
+  哪天真把强制对齐功能接上,就得给 pkg 加 `[aligner]` —— **GPL-3.0 会跟着一起进用户机器**。
+  届时这不再是误报:一个把解释器和全部依赖打包分发的闭源 .pkg 里塞 GPL 库,是需要法务
+  过目的事(强 copyleft 的义务可能超出「附一份声明」,涉及源码可得性与衍生作品的许可)。
+  所以现在的判断是「**当下无风险,但这是一道有开关的门**」,不是「这个包无所谓」。
+- **对 CI 的约束**:workflow 里的 extras 必须跟 `package-backend.sh` 保持一致,注释里写死了
+  这条。真要防住漂移,应该让两边读同一个来源(未做,值得单开一条)。
