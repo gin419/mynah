@@ -132,17 +132,32 @@ def run_checks() -> list[Check]:
                                         "in use by another process (not mynah)"))
     _guarded(checks, "ports", check_ports)
 
-    # 6. models present
+    # 6. models — sized, deliberately NOT reported as per-model check rows.
+    #
+    # A model that is not on disk is not a fault: either it has not been
+    # downloaded yet, or the user chose not to install it. Amber means "this
+    # needs your attention", and neither of those does — a not-yet-downloaded
+    # model is the *download* surface's business (`mynah models list`, the
+    # wizard, the Models section), and a declined one is nobody's. Emitting
+    # `WARN model qwen3-asr-0.6b` painted the health panel amber for exactly
+    # the two states where nothing is wrong, which is the same cry-wolf bug the
+    # wizard's false "not downloaded" red rows were (Gin, on-device 2026-07-27).
+    #
+    # Note the declined case never reached here anyway — `enabled_instances()`
+    # filters it out, so an opt-out was already invisible to doctor. What this
+    # removes is the amber for "haven't downloaded it yet".
+    #
+    # Nothing is lost: the byte total still feeds the disk check below (which
+    # now states the remaining download at PASS level, and still FAILs when the
+    # disk genuinely cannot hold it), per-model presence is one command away in
+    # `mynah models list --json` — which the app's diagnostics bundle already
+    # collects alongside doctor.json — and whether an engine can actually serve
+    # is answered by the supervisor/engine rows, not by a weights-on-disk check.
     def check_models() -> None:
         for inst in cfg.enabled_instances():
             spec = registry.get(inst.model)
-            st = model_status(spec, hf)
-            if st.present:
-                checks.append(Check(PASS, f"model {spec.id}", f"{st.on_disk_bytes/1e9:.1f} GB cached"))
-            else:
+            if not model_status(spec, hf).present:
                 missing_bytes[0] += spec.approx_bytes
-                checks.append(Check(WARN, f"model {spec.id}",
-                                    f"missing (~{spec.approx_gb:.1f} GB) — `mynah models download`"))
         models_check_ok[0] = True
     _guarded(checks, "models", check_models)
 
@@ -172,11 +187,18 @@ def run_checks() -> list[Check]:
             # and PASSing free space against it would be a lie.
             checks.append(Check(WARN, "disk",
                                 f"{free/1e9:.0f} GB free; cannot size missing models — models check failed"))
-        elif free >= missing_bytes[0]:
-            checks.append(Check(PASS, "disk", f"{free/1e9:.0f} GB free"))
-        else:
+        elif free < missing_bytes[0]:
             checks.append(Check(FAIL, "disk",
                                 f"{free/1e9:.0f} GB free < ~{missing_bytes[0]/1e9:.0f} GB needed for missing models"))
+        elif missing_bytes[0]:
+            # Says what is still to come WITHOUT calling it a problem — this is
+            # where the per-model WARN rows went (see check_models). PASS: the
+            # disk can hold it, so there is nothing for the user to act on here.
+            checks.append(Check(PASS, "disk",
+                                f"{free/1e9:.0f} GB free · ~{missing_bytes[0]/1e9:.1f} GB still to download"
+                                " (`mynah models list`)"))
+        else:
+            checks.append(Check(PASS, "disk", f"{free/1e9:.0f} GB free"))
     _guarded(checks, "disk", check_disk)
 
     return checks
