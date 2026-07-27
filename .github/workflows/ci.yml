@@ -1,0 +1,54 @@
+name: CI
+
+# R1 of the verification ladder, backend side. mynah-app has had this gate since
+# Round 0; this repo never did, so every backend release up to 0.2.3 shipped on
+# "pytest was green on someone's laptop" — including two that were merged into
+# main without a single automated run.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest (macOS · Apple Silicon)
+    # NOT ubuntu, and this is not a cost oversight. The dependency set is
+    # Apple-Silicon-only (mlx, mlx-lm, mlx-qwen3-asr) and two test modules need
+    # the REAL installed distributions, not stubs:
+    #   • test_thirdparty_licenses inventories importlib.metadata and asserts
+    #     torch / pyannote-audio / numpy / scikit-learn are present WITH their
+    #     license texts — a legal-compliance test that is meaningless against a
+    #     partial install (Apache-2.0 §4 obligations ride on it).
+    #   • test_diarize_serve_field needs python-multipart, which only arrives
+    #     with the real transitive set.
+    # Measured on a reduced Linux-style install (pytest + httpx + hf_hub +
+    # starlette + fastapi, no MLX): 7 failures, all of them false. A green
+    # ubuntu job would have to skip exactly the checks worth having.
+    # macos-15 runners are arm64, matching the only platform this ships on.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          # torch + mlx + pyannote is a multi-GB resolve; without a cache key
+          # tied to the lock this job re-downloads all of it on every push.
+          cache-dependency-glob: uv.lock
+
+      # --frozen: install exactly uv.lock, never silently re-resolve. A CI that
+      # quietly resolves something newer than the lock is not testing what a
+      # release would ship — and this repo has already shipped one version whose
+      # uv.lock lagged pyproject.toml (0.2.3, fixed in a follow-up commit).
+      # --all-extras: diarize/aligner/mic pull pyannote & friends, which the
+      # license inventory test asserts on; dev brings pytest itself.
+      - name: Install dependencies
+        run: uv sync --frozen --all-extras
+
+      - name: pytest
+        run: uv run --frozen --all-extras pytest -q
