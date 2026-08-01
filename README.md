@@ -170,7 +170,7 @@ mynah transcribe meeting.m4a --summary  # produce minutes
 
 ```
 mynah init | up | down | restart | status | logs
-mynah models list | download [id | --role R | --all]
+mynah models list | download [id | --role R | --all] | remove <id> [--force]
 mynah transcribe <file> [--role --context --diarize -f --clean --summary -o]
 mynah clean <file|-> [--summary -o]
 mynah doctor | install-launchd | uninstall-launchd | rotate-key
@@ -182,6 +182,7 @@ mynah doctor | install-launchd | uninstall-launchd | rotate-key
 | `mynah status` | Instances, health, API key, app endpoints |
 | `mynah logs [--role dictation|meeting|supervisor] [-f]` | Tail logs |
 | `mynah models list / download / status` | Model registry + cache |
+| `mynah models remove <id>` | Delete ONE model's weights from the HF cache. Refuses while an enabled instance references it, or while its engine is still running (`--force` overrides). Disabling an instance stops a process — only this frees disk. |
 | `mynah transcribe … --diarize` | One-shot CLI transcription (+ speakers / cleanup) |
 | `mynah doctor` | Preflight: arch, python, ffmpeg, ports, models, cleanup, disk |
 | `mynah rotate-key` | New API key (update your apps after) |

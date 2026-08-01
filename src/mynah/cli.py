@@ -1,7 +1,7 @@
 """Mynah command-line interface.
 
     mynah init | up | down | restart | status | logs
-    mynah models list | download | status
+    mynah models list | download | status | remove
     mynah instance enable|disable <role>
     mynah transcribe <file> [--role --context --diarize -f --clean --summary -o]
     mynah clean <textfile|-> [-o]
@@ -307,6 +307,9 @@ def cmd_models(args) -> int:
             sys.stdout.write(notices_mod.render_notices())
         return 0
 
+    if args.models_cmd == "remove":
+        return _models_remove(args, cfg, hf)
+
     if args.models_cmd == "download":
         specs = _select_download_specs(args, cfg)
         if not specs:
@@ -370,6 +373,132 @@ def cmd_models(args) -> int:
                 rc = 1
         return rc
     return 0
+
+
+def _remove_blocker(spec, cfg) -> tuple[str, str] | None:
+    """Why deleting `spec` right now would break something — or None.
+
+    Two distinct hazards, each with its own code so the app can say something
+    true about it instead of a generic "can't":
+
+      "required" — an ENABLED instance in config.toml references this model.
+        Deleting it parks that role as `failed` on the next boot ("model <id>
+        not downloaded"). `models list --json` already publishes the same fact
+        as `required: true`, so a well-behaved app never even offers the
+        button — this is the backstop for the terminal and for a stale UI.
+
+      "running"  — config no longer references the model, but its engine is
+        STILL ALIVE. Instance toggles only take effect on `mynah restart`, so
+        "I disabled it" and "the process is gone" are different moments. The
+        weights are already mapped, so deletion looks like it worked and then
+        the engine dies at its next cold load with nothing to explain why.
+        That silent time-bomb is the whole reason this guard exists.
+    """
+    if cfg:
+        for inst in cfg.enabled_instances():
+            if inst.model == spec.id:
+                return "required", f"referenced by enabled instance '{inst.role}'"
+    # Only trust the state file while its supervisor is alive: a stale file left
+    # by a crashed supervisor can name PIDs the OS has long since recycled, and
+    # refusing on a recycled PID would be an unfixable "can't delete" for the user.
+    running, _pid = _supervisor_running()
+    if running:
+        st = sstate.read()
+        for inst in (st.instances if st else []):
+            if inst.model == spec.id and sstate.pid_alive(inst.child_pid):
+                return "running", (
+                    f"instance '{inst.role}' is still serving this model "
+                    f"(pid {inst.child_pid}) — run `mynah restart` first")
+    return None
+
+
+def _models_remove(args, cfg, hf) -> int:
+    """`mynah models remove <id>` — delete ONE model's weights from the HF cache.
+
+    Deliberately separate from `mynah instance disable`: disabling stops a
+    process, removing reclaims disk. They were conflated before, and the app
+    promised "frees disk space" for an action that freed none — the only way to
+    actually reclaim anything was `uninstall --models`, all five models at once.
+
+    Exit codes: 0 removed (or already absent), 2 unknown id, 3 refused
+    (required/running), 1 the delete itself failed. In --json mode the `error`
+    field is the contract; stdout carries the JSON object and nothing else.
+    """
+    from .models import registry, remove as remove_model, UnsafeCachePath
+
+    json_mode = getattr(args, "json", False)
+    force = bool(getattr(args, "force", False))
+
+    try:
+        spec = registry.get(args.id)
+    except KeyError:
+        known = [m.id for m in registry.all_models()]
+        detail = f"unknown model id '{args.id}' — known ids: {', '.join(known)}"
+        if json_mode:
+            print(json.dumps({"error": "unknown_model", "detail": detail, "known": known}))
+        else:
+            _err(detail)
+        return 2
+
+    warning = ""
+    blocker = _remove_blocker(spec, cfg)
+    if blocker:
+        code, detail = blocker
+        if not force:
+            if json_mode:
+                print(json.dumps({"error": code, "detail": detail}))
+            else:
+                _err(f"'{spec.id}' is {detail}")
+                _err("refusing to delete it. Re-run with --force to delete anyway.")
+            return 3
+        warning = f"{spec.id} is {detail}"
+        if not json_mode:
+            # Loud on purpose: --force here is the one path that can leave a
+            # working install broken, and it must not read like a footnote.
+            print("!" * 72, file=sys.stderr)
+            print(f"!! WARNING: {warning}.", file=sys.stderr)
+            print("!! Deleting it anyway (--force). That instance will fail to start until",
+                  file=sys.stderr)
+            print("!! you re-download the model (`mynah models download "
+                  f"{spec.id}`) or point", file=sys.stderr)
+            print("!! it at a different one.", file=sys.stderr)
+            print("!" * 72, file=sys.stderr)
+
+    try:
+        res = remove_model(spec, hf)
+    except (UnsafeCachePath, OSError) as exc:
+        detail = f"{spec.id}: {exc}"
+        if json_mode:
+            print(json.dumps({"error": "delete_failed", "detail": detail}))
+        else:
+            _err(detail)
+        return 1
+
+    if not res.removed:
+        if json_mode:
+            print(json.dumps({"removed": None, "freed_bytes": 0, "note": "not present"}))
+        else:
+            print(f"{spec.id}: not present — nothing to remove.")
+        return 0
+
+    payload = {"removed": spec.id, "freed_bytes": res.freed_bytes, "path": res.path}
+    if warning:
+        payload["warning"] = warning
+    if json_mode:
+        print(json.dumps(payload))
+    else:
+        print(f"removed {spec.id} — freed {_human_bytes(res.freed_bytes)}")
+        print(f"  {res.path}")
+    return 0
+
+
+def _human_bytes(n: int) -> str:
+    # Deleting a half-finished download is a normal reason to run this, and
+    # "freed 0.00 GB" reads like nothing happened. Scale to the number's size.
+    for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= size:
+            return f"{n / size:.2f} {unit}"
+    return f"{n} bytes"
 
 
 def _select_download_specs(args, cfg):
@@ -744,7 +873,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-n", "--lines", type=int, default=40)
     s.set_defaults(func=cmd_logs)
 
-    s = sub.add_parser("models", help="list/download models")
+    s = sub.add_parser("models", help="list/download/remove models")
     s.add_argument("--json", action="store_true", help="machine-readable output (list/status)")
     msub = s.add_subparsers(dest="models_cmd")
     ls = msub.add_parser("list", help="list registry + cache status")
@@ -758,6 +887,19 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--no-fallback", action="store_true",
                    help="mirror only — do NOT auto-fall back to HuggingFace on failure "
                         "(the app orchestrates the HF fallback itself, gated on a reachability probe)")
+    rm = msub.add_parser("remove", help="delete ONE downloaded model from the HF cache "
+                                        "(disabling an instance does NOT free disk)")
+    rm.add_argument("id", help="a registry id (see `mynah models list`)")
+    # default=SUPPRESS, unlike its siblings, so `models --json remove X` works too.
+    # A subparser's ordinary default OVERWRITES the parent's parsed value, which
+    # on a read-only command is a cosmetic annoyance — here it would mean a
+    # DESTRUCTIVE command silently running in human mode while the caller waits
+    # for JSON on stdout, sees prose, and concludes the delete failed.
+    rm.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                    help="machine-readable output")
+    rm.add_argument("--force", action="store_true",
+                    help="delete even if an enabled instance still references the model, "
+                         "or its engine is still running (that role will fail to start)")
     pr = msub.add_parser("probe-hf", help="probe HuggingFace reachability from THIS process's env")
     pr.add_argument("--repo", default=None, help="repo to probe (default: the enhance model)")
     pr.add_argument("--json", action="store_true", help="machine-readable output")

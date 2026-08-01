@@ -22,6 +22,51 @@ BACKEND_API = 1
 # Oldest app contract this backend still speaks (for a future app that is behind).
 MIN_APP_API = 1
 
+# Every machine-facing subcommand this backend understands — "cmd" or "cmd sub".
+# Published in `mynah version --json` so the GUI can FEATURE-DETECT one command
+# instead of parsing a version string or guessing from argparse's exit code (an
+# unknown subcommand exits 2 with an empty stdout, which is indistinguishable
+# from any other usage error).
+#
+# Backends that predate this key (≤ 0.2.4) simply omit it, so an app that reads
+# `commands` as optional and treats absent/missing as "unsupported" degrades
+# correctly on every backend that ships today.
+#
+# Deliberately NOT a BACKEND_API bump: nothing here changes an existing shape,
+# and BACKEND_API is the coarse "this app/backend pairing is incompatible" gate.
+# An app that raised its own contract number just to detect one optional command
+# would tell every user still on 0.2.3 that their backend is too old — a false
+# alarm about the whole install, for a feature they simply don't have yet.
+#
+# Hand-maintained on purpose (it is a contract, not a reflection), but
+# test_appapi derives the same list from build_parser() and asserts equality, so
+# it cannot silently drift from the CLI.
+COMMANDS: tuple[str, ...] = (
+    "clean",
+    "doctor",
+    "down",
+    "init",
+    "install-launchd",
+    "instance disable",
+    "instance enable",
+    "licenses thirdparty",
+    "logs",
+    "models download",
+    "models list",
+    "models notices",
+    "models probe-hf",
+    "models remove",
+    "models status",
+    "restart",
+    "rotate-key",
+    "status",
+    "transcribe",
+    "uninstall",
+    "uninstall-launchd",
+    "up",
+    "version",
+)
+
 
 def version_info() -> dict[str, Any]:
     """`mynah version --json` — the handshake payload."""
@@ -32,6 +77,7 @@ def version_info() -> dict[str, Any]:
         "backend_api": BACKEND_API,
         "min_app_api": MIN_APP_API,
         "home": str(paths.home()),
+        "commands": list(COMMANDS),
     }
 
 
