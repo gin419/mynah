@@ -25,12 +25,15 @@ def _repo_cache_dir(hf_home: Path, repo_id: str) -> Path:
     return hf_home / "hub" / ("models--" + repo_id.replace("/", "--"))
 
 
-def _staging_path(hf_home: Path, spec: ModelSpec) -> Path:
+def _staging_for(cache_dir: Path) -> Path:
     # The in-progress mirror tarball, staged next to (not inside) the cache dir.
     # NB string concat, not with_suffix: repo names contain dots ("0.6B") that
     # with_suffix would mistake for an extension and clobber.
-    cdir = _repo_cache_dir(hf_home, spec.hf_repo)
-    return cdir.parent / (cdir.name + ".incomplete.tar.gz")
+    return cache_dir.parent / (cache_dir.name + ".incomplete.tar.gz")
+
+
+def _staging_path(hf_home: Path, spec: ModelSpec) -> Path:
+    return _staging_for(_repo_cache_dir(hf_home, spec.hf_repo))
 
 
 def _dir_size(path: Path) -> int:
@@ -72,6 +75,80 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
         present = False
     return CacheStatus(spec=spec, present=present, local_path=str(cdir) if present else None,
                        on_disk_bytes=size)
+
+
+class UnsafeCachePath(RuntimeError):
+    """A delete target escaped the one directory `remove` is allowed to touch."""
+
+
+@dataclass
+class RemoveResult:
+    removed: bool          # False = nothing was on disk (idempotent no-op)
+    path: str | None       # what was deleted (the cache dir, or the staging tarball)
+    freed_bytes: int
+
+
+def _validated_cache_dir(hf_home: Path, spec: ModelSpec) -> Path:
+    """The ONE directory `remove()` may ever delete — or raise.
+
+    The boundary is deliberately narrow: exactly `<hf_home>/hub/models--<…>`, a
+    DIRECT child of the hub dir, named the way huggingface_hub names repo dirs,
+    and not a symlink. Everything one level up is shared property — the user's
+    other models, models we never downloaded, and `~/.cache/huggingface/token`
+    (their HF login). An `rmtree` that slipped a level would take all of it, and
+    "the app deleted my HuggingFace cache" is not a recoverable first impression.
+
+    The current formula cannot escape on its own (`/` is replaced by `--`, so no
+    repo id can produce a traversal), which is exactly why this is written down
+    and pinned by a test: the hazard is a future edit to `_repo_cache_dir`, not
+    today's registry.
+    """
+    hub = hf_home / "hub"
+    target = _repo_cache_dir(hf_home, spec.hf_repo)
+    name = target.name
+    if not name.startswith("models--") or len(name) <= len("models--"):
+        raise UnsafeCachePath(
+            f"refusing to delete '{target}': not a huggingface_hub repo dir "
+            f"(expected a 'models--…' directory under {hub})")
+    if target.parent != hub:
+        raise UnsafeCachePath(
+            f"refusing to delete '{target}': not a direct child of {hub}")
+    if target.is_symlink():
+        raise UnsafeCachePath(
+            f"refusing to delete '{target}': it is a symlink, and deleting "
+            f"through it would destroy whatever it points at")
+    return target
+
+
+def remove(spec: ModelSpec, hf_home: Path) -> RemoveResult:
+    """Delete ONE model's weights from the HF cache. Idempotent.
+
+    Also drops any leftover mirror staging tarball — a cancelled download leaves
+    multi-GB of `.incomplete.tar.gz` beside the cache dir, and a user reclaiming
+    disk means *that* too, not just the extracted copy.
+
+    A model that is not on disk is not an error: reports removed=False and 0
+    bytes, so re-running (or racing two clients) is safe.
+    """
+    cache_dir = _validated_cache_dir(hf_home, spec)
+    # Derive staging from the VALIDATED dir, so it inherits the same boundary.
+    staging = _staging_for(cache_dir)
+
+    freed = 0
+    path: str | None = None
+    if cache_dir.exists():
+        freed += _dir_size(cache_dir)
+        path = str(cache_dir)
+        shutil.rmtree(cache_dir)
+    if staging.exists():
+        try:
+            freed += staging.stat().st_size
+        except OSError:
+            pass
+        if path is None:
+            path = str(staging)
+        staging.unlink(missing_ok=True)
+    return RemoveResult(removed=path is not None, path=path, freed_bytes=freed)
 
 
 class GatedModelError(RuntimeError):
