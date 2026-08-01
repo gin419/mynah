@@ -1,10 +1,27 @@
-"""Preflight checks. Each returns (level, message): level in PASS/WARN/FAIL."""
+"""Preflight checks. Each returns (level, message): level in PASS/WARN/FAIL.
+
+House rule for everything in this file (learned the hard way, three times):
+**a check may only report on what the user actually opted into.** Amber means
+"this needs your attention" — something the user declined needs nothing, and a
+report that says otherwise trains people to ignore the health panel.
+
+So when adding a check, don't stop at "which config flag turns this on"; ask
+whether a *more specific* opt-out sits underneath it. A feature flag says the
+user wants the feature; the `[[instances]]` block that has to serve it says
+whether the machinery for it exists at all, and the narrower answer wins.
+`check_ports`/`check_models` obey this through `cfg.enabled_instances()`;
+`check_cleanup` didn't — `backend != "none"` alone probed an endpoint served by
+an instance the user had switched off, so everyone who declined the Enhance
+model got a permanent "NOT reachable" warning (Gin, on-device 2026-08-01).
+"""
 from __future__ import annotations
 
+import ipaddress
 import platform
 import socket
 import sys
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from . import config as config_mod
 from . import paths
@@ -29,6 +46,57 @@ def _port_free(port: int, host: str = "127.0.0.1") -> bool:
             return True
         except OSError:
             return False
+
+
+def _is_local_host(cfg: config_mod.Config, host: str) -> bool:
+    """Would a listener of ours answer at `host`? (loopback, unspecified, or our bind address)"""
+    if host in ("", "localhost") or host.endswith(".localhost"):
+        return True
+    if host == (cfg.server.host or "").strip().lower():
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False          # a real name (lan.local, some-box, a domain) — not us
+    return ip.is_loopback or ip.is_unspecified
+
+
+def managed_instance_for(cfg: config_mod.Config, endpoint: str) -> config_mod.InstanceCfg | None:
+    """The configured instance that is supposed to serve `endpoint`, if any.
+
+    Matching is host+port, deliberately not role or model: an endpoint is "ours"
+    exactly when a `[[instances]]` block claims that address, whether or not that
+    block is enabled — the caller decides what a disabled owner means.
+
+    Returns None for anything we don't run: another host, a name we can't prove
+    is us, or a local port no instance claims (LM Studio on :1234, a hand-rolled
+    llama.cpp, a colleague's box). Those stay fully checked — the user is running
+    that service on purpose, so it being down is a real finding.
+
+    The two ways this can be wrong, and why the asymmetry is deliberate:
+      * missing an owner (odd spelling of localhost, an alias hostname) →
+        the endpoint is merely checked as if external: at worst one WARN too
+        many, which is the behaviour we already had;
+      * claiming one wrongly (a foreign service squatting the exact port of a
+        DISABLED instance, e.g. LM Studio moved onto :8767) → the row goes
+        silent. Narrow, and that port is mynah's by configuration anyway.
+    Erring toward "external" therefore costs noise; erring the other way costs
+    a missed outage, so ambiguity resolves to external.
+    """
+    try:
+        u = urlsplit(endpoint if "//" in endpoint else "//" + endpoint)
+        host = (u.hostname or "").lower()
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:        # malformed port etc. — treat as somebody else's
+        return None
+    if not _is_local_host(cfg, host):
+        return None
+    for inst in cfg.instances:
+        # engine_port too: with a relay the public port fronts an engine hidden
+        # on port+10000, and both addresses are equally ours.
+        if port in (inst.port, inst.engine_port):
+            return inst
+    return None
 
 
 def _guarded(checks: list[Check], name: str, body) -> None:
@@ -161,8 +229,30 @@ def run_checks() -> list[Check]:
         models_check_ok[0] = True
     _guarded(checks, "models", check_models)
 
-    # 7. cleanup endpoint
+    # 7. cleanup endpoint — probed only when someone is meant to be listening.
+    #
+    # `backend != "none"` is not that question. The default config wires cleanup
+    # to the supervised `enhance` instance on :8767, so a user who declines the
+    # Enhance model (`mynah instance disable enhance`, or just saying no in the
+    # wizard) leaves a config that names an endpoint nothing will ever serve.
+    # Probing it then reports the user's own choice back to them as a warning —
+    # the panel went amber forever for exactly the people who had installed
+    # precisely what they wanted (Gin, on-device 2026-08-01). Same philosophy as
+    # check_models above: what you didn't ask for isn't a fault, and shouldn't
+    # even be a row.
+    #
+    # The silence is scoped to endpoints WE own: point [cleanup] at LM Studio,
+    # at some other local server, at another machine — anything no instance
+    # claims — and it is checked exactly as before, because you chose to run
+    # that and its being down is a genuine finding. See managed_instance_for.
+    #
+    # Resolved inside the guarded body on purpose: an endpoint string is user
+    # input, and a crash while parsing it must degrade to one row like every
+    # other check, not take the whole report down.
     def check_cleanup() -> None:
+        owner = managed_instance_for(cfg, cfg.cleanup.endpoint)
+        if owner is not None and not owner.enabled:
+            return          # served by an instance the user switched off — no row
         from .cleanup import get_cleaner
         ok = get_cleaner(cfg.cleanup).available()
         checks.append(Check(PASS if ok else WARN, f"cleanup ({cfg.cleanup.backend})",
