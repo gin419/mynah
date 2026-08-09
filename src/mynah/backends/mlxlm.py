@@ -13,6 +13,7 @@ import subprocess
 import sys
 import urllib.request
 
+from .. import netutil
 from .base import ServeSpec, Transcript
 
 
@@ -48,8 +49,11 @@ class MlxLmBackend:
             # base_url already ends in /v1 (Config.base_url), so append only
             # "/models" — appending "/v1/models" hit /v1/v1/models → 404, which
             # made the supervisor kill this instance every ~15s in a restart loop.
+            # netutil.urlopen: loopback targets bypass ALL proxy sources (env
+            # vars + macOS system proxy — see netutil, incident 2026-08-09);
+            # a non-loopback base_url keeps stock urlopen behavior.
             req = urllib.request.Request(base_url.rstrip("/") + "/models")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with netutil.urlopen(req, timeout=timeout) as resp:
                 return resp.status == 200
         except Exception:
             return False
