@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 
 def test_version_info_shape_stable(tmp_path, monkeypatch):

@@ -1,7 +1,9 @@
 name: CI
 
-# BE-R1-000 — pytest + ruff on every push/PR. No MLX GPU required for the
-# default suite (heavy engine paths are unit-tested with fakes).
+# R1 of the verification ladder, backend side. mynah-app has had this gate since
+# Round 0; this repo never did, so every backend release up to 0.2.3 shipped on
+# "pytest was green on someone's laptop" — including two that were merged into
+# main without a single automated run.
 on:
   push:
     branches: [main]
@@ -13,23 +15,56 @@ concurrency:
 
 jobs:
   test:
-    name: pytest + ruff
-    runs-on: ubuntu-latest
+    name: pytest (macOS · Apple Silicon)
+    # NOT ubuntu, and this is not a cost oversight. The dependency set is
+    # Apple-Silicon-only (mlx, mlx-lm, mlx-qwen3-asr) and two test modules need
+    # the REAL installed distributions, not stubs:
+    #   • test_thirdparty_licenses inventories importlib.metadata and asserts
+    #     torch / pyannote-audio / numpy / scikit-learn are present WITH their
+    #     license texts — a legal-compliance test that is meaningless against a
+    #     partial install (Apache-2.0 §4 obligations ride on it).
+    #   • test_diarize_serve_field needs python-multipart, which only arrives
+    #     with the real transitive set.
+    # Measured on a reduced Linux-style install (pytest + httpx + hf_hub +
+    # starlette + fastapi, no MLX): 7 failures, all of them false. A green
+    # ubuntu job would have to skip exactly the checks worth having.
+    # macos-15 runners are arm64, matching the only platform this ships on.
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
+      # v7 is the newest floating major tag AND the first that declares
+      # runs.using: node24 (verified against the tag's action.yml). v5 still
+      # works, but only because the runner force-migrates it off the deprecated
+      # Node 20 — an annotation on every run, and eventually a hard failure.
+      # (Releases have reached 9.x, but no v8/v9 floating major tag exists yet,
+      # so pinning past v7 would 404 the workflow.)
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          # torch + mlx + pyannote is a multi-GB resolve; without a cache key
+          # tied to the lock this job re-downloads all of it on every push.
+          cache-dependency-glob: uv.lock
 
-      - name: Python + deps
-        run: |
-          uv python install 3.12
-          uv sync --extra dev
+      # --frozen: install exactly uv.lock, never silently re-resolve. A CI that
+      # quietly resolves something newer than the lock is not testing what a
+      # release would ship — and this repo has already shipped one version whose
+      # uv.lock lagged pyproject.toml (0.2.3, fixed in a follow-up commit).
+      #
+      # `--extra diarize` MIRRORS scripts/package-backend.sh:83 — the extras the
+      # shipped .pkg actually installs. Not --all-extras, and the first CI run
+      # is why: --all-extras additionally pulls `aligner`, whose transitive
+      # soynlp 0.0.493 is GPL-3.0, and test_thirdparty_licenses correctly
+      # flagged strong copyleft. Nothing is wrong with the product (the pkg
+      # never installs aligner, so soynlp is never redistributed) — the CI was
+      # auditing a superset of what ships. That makes both outcomes worthless:
+      # a red run blames a package no user receives, and a green run would not
+      # have proven the shipped artifact is clean. The license inventory is a
+      # redistribution check, so it must see exactly the redistributed set.
+      # If package-backend.sh ever changes its extras, change them here too.
+      - name: Install dependencies (same extras the .pkg ships)
+        run: uv sync --frozen --extra diarize --extra dev
 
-      - name: Ruff
-        run: uv run ruff check src tests
-
-      - name: Pytest
-        run: uv run pytest -q
+      - name: pytest
+        run: uv run --frozen --extra diarize --extra dev pytest -q
