@@ -9,6 +9,13 @@ from __future__ import annotations
 import httpx
 
 from ..config import CleanupCfg
+from ..netutil import httpx_trust_env
+
+# trust_env is resolved per target URL: the default endpoint is the loopback
+# LM Studio / mlx_lm server and must NEVER be reached through a proxy (see
+# netutil — the 2026-08-09 system-proxy hijack), but the endpoint is user
+# config and may point at a LAN box, where httpx's default env/proxy handling
+# must keep working exactly as before.
 
 
 class OpenAIChatCleaner:
@@ -21,7 +28,7 @@ class OpenAIChatCleaner:
     def available(self) -> bool:
         url = self.cfg.endpoint.rstrip("/") + "/models"
         try:
-            r = httpx.get(url, timeout=3.0)
+            r = httpx.get(url, timeout=3.0, trust_env=httpx_trust_env(url))
             return r.status_code == 200
         except httpx.HTTPError:
             return False
@@ -31,7 +38,7 @@ class OpenAIChatCleaner:
             return self.cfg.model
         # auto-pick the first served model if the user didn't pin one
         url = self.cfg.endpoint.rstrip("/") + "/models"
-        r = httpx.get(url, timeout=5.0)
+        r = httpx.get(url, timeout=5.0, trust_env=httpx_trust_env(url))
         r.raise_for_status()
         data = r.json().get("data", [])
         if not data:
@@ -53,7 +60,8 @@ class OpenAIChatCleaner:
             "temperature": 0.2,
             "stream": False,
         }
-        r = httpx.post(url, headers=self._headers(), json=body, timeout=self.cfg.timeout_s)
+        r = httpx.post(url, headers=self._headers(), json=body, timeout=self.cfg.timeout_s,
+                       trust_env=httpx_trust_env(url))
         r.raise_for_status()
         payload = r.json()
         return payload["choices"][0]["message"]["content"].strip()
