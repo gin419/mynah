@@ -247,3 +247,35 @@
   会得到 `json=False`)。在只读命令上这只是别扭;在删除命令上,它意味着**一个破坏性操作
   静默地跑在人类模式**,调用方等着 stdout 上的 JSON,收到的是散文,于是判定「删除失败」——
   而删除已经发生了。两种写法都必须进 JSON 模式,有测试钉住。
+
+## 16. 换个代理配置,后端全灭 —— 回环免代理 + 端口闸门镜像 REUSEADDR(2026-08-09)
+
+- **事故链**:用户把 Surge 换成极简配置(只剩 `GEOIP,CN,DIRECT` + `FINAL,PROXY`),
+  mynah 当场熔断。这不是新 bug,是两个**潜伏多月**的 bug 同时曝光:旧 ACL4SSR 配置里的
+  LAN/回环 DIRECT 规则一直在替我们兜底,规则一撤,伪装成「健康」的路径塌了。
+- **Bug A —— httpx 吃系统代理却不认 macOS 例外表**:launchd 环境没有代理变量,但 CPython
+  在 macOS 上 `getproxies()` 会 fallback 到 `_scproxy` 读系统代理,且**只返回代理地址、
+  不返回 ExceptionsList**;httpx(`trust_env=True` 默认)拿了就用,也不调 `proxy_bypass()`。
+  于是发往 `127.0.0.1:876x` 的健康检查/转写请求被送进 Surge → 远端 VPS 连不回**我们的**
+  回环 → 恒定 ~0.6s 的代理 503(与本机引擎死活无关)→ supervisor 把健康引擎当
+  unhealthy 反复强杀直至熔断。urllib 路径当天幸存,只因它调 `proxy_bypass()` 而用户系统
+  例外表**恰好**含 127.0.0.1 —— 那是用户可改的设置,不是不变量。
+- **Bug B —— 端口闸门把 TIME_WAIT 当占用(与代理无关,所有用户可中)**:app 对引擎常年挂
+  keep-alive 连接;supervisor 杀引擎后连接对进 TIME_WAIT(macOS 实测 ~30s),而
+  `_port_bound()` 的探测**刻意**不带 SO_REUSEADDR、闸门只等 3 秒 → 误报「port still
+  bound」。被拦下的启动其实必然成功:uvicorn/asyncio/mlx_lm 的真实 bind 全带
+  REUSEADDR,当场就能绑上。这道闸把 Bug A 的杀-重启循环放大成退避+熔断风暴。
+- **不变量 1(netutil.py,三处客户端共用)**:**回环目标(127.0.0.0/8、::1、
+  localhost/\*.localhost 字面量)绕过一切代理来源** —— httpx 用 `trust_env=False`、
+  urllib 用 `ProxyHandler({})` 私有 opener,一个开关同时关掉环境变量与 `_scproxy` 两个
+  来源;**非回环目标行为一字节不变**(cleanup endpoint 可配到 LAN 的 LM Studio,必须
+  继续认代理)。公网路径(`models/download.py`、`probe-hf`)刻意不经此模块 —— 墙内
+  用户靠代理下载,免代理只属于「连自己」的流量。
+- **不变量 2(manager._port_bound)**:**探测必须镜像子进程的真实 bind 标志**(全部
+  REUSEADDR,已逐一核实运行时源码)—— probe 过 ⇒ 子进程必过,probe 拦 ⇒ 子进程必死。
+  通配占位者论证随之重写:REUSEADDR probe 与 0.0.0.0 监听共存是**正确判定**(子进程
+  同样共存成功、回环流量优先命中特定 bind、`_listeners_ours()` 本就容忍通配);同一
+  特定地址的活监听依然 EADDRINUSE,stale/foreign 甄别原样保留。三种行为 macOS 26 实测。
+- **教训**:「在我机器上活着」可能只是**环境在兜底**。两个探测(健康检查的网络路径、
+  端口的 bind 语义)都必须和被探测对象走**同一条路**,否则探测的是别的东西 —— 一个在
+  探 Surge 的出口,一个在探一条已死连接的余温。
