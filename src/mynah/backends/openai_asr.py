@@ -10,7 +10,13 @@ from pathlib import Path
 
 import httpx
 
+from ..netutil import httpx_trust_env
 from .base import Transcript
+
+# trust_env is resolved per target URL: a loopback engine must NEVER be
+# reached through a proxy (see netutil — the 2026-08-09 system-proxy hijack
+# killed healthy engines), while any non-loopback server keeps httpx's
+# default env/proxy handling untouched.
 
 
 def _auth(api_key: str) -> dict:
@@ -20,7 +26,8 @@ def _auth(api_key: str) -> dict:
 def health(base_url: str, api_key: str, *, timeout: float = 3.0) -> bool:
     url = base_url.rstrip("/") + "/models"
     try:
-        r = httpx.get(url, headers=_auth(api_key), timeout=timeout)
+        r = httpx.get(url, headers=_auth(api_key), timeout=timeout,
+                      trust_env=httpx_trust_env(url))
         return r.status_code == 200
     except httpx.HTTPError:
         return False
@@ -28,7 +35,8 @@ def health(base_url: str, api_key: str, *, timeout: float = 3.0) -> bool:
 
 def list_models(base_url: str, api_key: str, *, timeout: float = 3.0) -> list[str]:
     url = base_url.rstrip("/") + "/models"
-    r = httpx.get(url, headers=_auth(api_key), timeout=timeout)
+    r = httpx.get(url, headers=_auth(api_key), timeout=timeout,
+                  trust_env=httpx_trust_env(url))
     r.raise_for_status()
     data = r.json()
     return [m.get("id", "") for m in data.get("data", [])]
@@ -64,7 +72,8 @@ def transcribe(
     mime = _guess_mime(path)
     with path.open("rb") as fh:
         files = {"file": (path.name, fh, mime)}
-        r = httpx.post(url, headers=_auth(api_key), data=data, files=files, timeout=timeout)
+        r = httpx.post(url, headers=_auth(api_key), data=data, files=files, timeout=timeout,
+                       trust_env=httpx_trust_env(url))
     r.raise_for_status()
 
     if response_format in ("text", "srt", "vtt"):
