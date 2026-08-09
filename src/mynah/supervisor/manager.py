@@ -59,14 +59,38 @@ def _pid_command(pid: int) -> str:
 
 
 def _port_bound(port: int, host: str = "127.0.0.1") -> bool:
-    """Would binding (host, port) fail right now?
+    """Would the supervised child's bind of (host, port) fail right now?
 
-    Deliberately NO SO_REUSEADDR on the probe: with it, a specific-address
-    bind succeeds over a live 0.0.0.0 listener on macOS/BSD, so a wildcard
-    squatter was invisible and the child still burned a model load before
-    dying at bind. Callers pass the host the child will actually bind.
+    Invariant: the probe must mirror the child's real bind flags — and every
+    process we spawn binds with SO_REUSEADDR (verified in the shipped runtime:
+    uvicorn.run's single-process path goes through asyncio create_server,
+    whose POSIX default is reuse_address=True; relay.py's asyncio.start_server
+    takes the same path; mlx_lm's ThreadingHTTPServer inherits http.server's
+    allow_reuse_address=1). With matching flags the probe IS the child's bind:
+    probe passes ⇒ the child's bind will pass; probe fails ⇒ the child would
+    die at bind. Callers pass the host the child will actually bind.
+
+    Learned 2026-08-09: a bare probe (no SO_REUSEADDR) is STRICTER than the
+    child. The app holds keep-alive connections to the engines, so killing an
+    engine leaves that port's connection pairs in TIME_WAIT (~30s on macOS);
+    a bare bind then EADDRINUSEs although the child's SO_REUSEADDR bind would
+    succeed instantly. The gate's 3s reclaim wait can't outlast TIME_WAIT, so
+    restarts of a *healthy* setup were blocked with "port still bound after
+    reclaiming a stale engine" and escalated into backoff + breaker storms.
+
+    Wildcard squatters (why the flag was once deliberately omitted): with
+    SO_REUSEADDR a specific-address probe coexists with a live 0.0.0.0
+    listener on macOS/BSD — that is now the CORRECT verdict, not a blind
+    spot: the child binds with the same flag so it will succeed identically,
+    loopback traffic prefers the specific bind over the wildcard, and
+    _listeners_ours() tolerates wildcard co-listeners by design (see its
+    docstring). A live listener on the SAME specific (host, port) still
+    EADDRINUSEs even with SO_REUSEADDR (coexisting there would need
+    SO_REUSEPORT), so _port_conflict_error's lsof stale/foreign triage keeps
+    firing on genuine conflicts. All three behaviors verified on macOS 26.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind((host, port))
             return False

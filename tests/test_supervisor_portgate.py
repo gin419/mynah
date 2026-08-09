@@ -5,16 +5,22 @@ an orphan engine holding a port; each new child then finished a full model
 warmup before dying at bind, while the orphan's health 200s made every doomed
 boot look "ready" (so backoff never escalated and the breaker never tripped).
 
-These tests pin the four defenses:
+These tests pin the five defenses:
   1. singleton flock — a second supervisor exits instead of dueling;
   2. orphan reap by RECORDED pid (identity-checked, catches raw mlx_lm);
   3. pre-spawn port gate — reclaim stale mynah listeners, fail fast (with the
      real diagnosis, preserved across _restart) on foreign ones;
-  4. wait_until_ready refuses a "ready" verdict from a foreign listener.
+  4. wait_until_ready refuses a "ready" verdict from a foreign listener;
+  5. the port probe mirrors the child's SO_REUSEADDR bind semantics — a
+     TIME_WAIT left by killing an engine must not read as "occupied"
+     (2026-08-09: the bare probe turned every engine restart under app
+     keep-alive connections into a false port conflict → breaker storm).
 """
 from __future__ import annotations
 
 import re
+import socket
+import sys
 import types
 
 import pytest
@@ -285,6 +291,64 @@ def test_ready_tolerates_coexisting_foreign_listener_when_ours_present(monkeypat
     only OUR pid being absent from the listener set does."""
     si = _serve_instance([111, 999], monkeypatch)
     assert si.wait_until_ready(timeout_s=0.2, poll_s=0.01) is True
+
+
+# --- 5. probe mirrors the child's SO_REUSEADDR bind (2026-08-09) -------------
+
+def _reuse_listener(host: str = "127.0.0.1"):
+    """A listener bound the way every supervised child binds (SO_REUSEADDR)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, 0))
+    s.listen(1)
+    return s, s.getsockname()[1]
+
+
+def test_port_bound_ignores_time_wait():
+    """Deterministic TIME_WAIT: the server side closes an accepted connection
+    FIRST (active close → its (port, peer) pair enters TIME_WAIT), then the
+    listener goes away. macOS holds that pair ~30s; a bare-bind probe reads
+    EADDRINUSE the whole time while the child's SO_REUSEADDR bind succeeds
+    immediately — the gate must agree with the child, or every engine restart
+    under app keep-alive connections becomes a false "port still bound"."""
+    lst, port = _reuse_listener()
+    cli = socket.create_connection(("127.0.0.1", port))
+    srv, _ = lst.accept()
+    srv.close()   # server closes first → TIME_WAIT on (127.0.0.1, port)
+    cli.close()
+    lst.close()
+    # Precondition, so the assertion below can't pass vacuously: the port is
+    # genuinely still occupied by the TIME_WAIT pair for a REUSEADDR-less bind.
+    bare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    with bare, pytest.raises(OSError):
+        bare.bind(("127.0.0.1", port))
+    assert manager._port_bound(port) is False
+
+
+def test_port_bound_true_for_live_specific_listener():
+    """A live listener on the SAME specific (host, port) still trips the gate:
+    SO_REUSEADDR does not allow coexisting there (that would need
+    SO_REUSEPORT), so the stale/foreign lsof triage keeps firing."""
+    lst, port = _reuse_listener()
+    try:
+        assert manager._port_bound(port) is True
+    finally:
+        lst.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin",
+                    reason="BSD-specific bind coexistence; prod + CI are macOS")
+def test_port_bound_allows_specific_bind_over_wildcard_listener():
+    """The wildcard-squatter case the bare probe was guarding, re-derived:
+    a live 0.0.0.0 listener no longer fails the 127.0.0.1 probe — correctly,
+    because the child's own SO_REUSEADDR bind succeeds the same way, loopback
+    traffic prefers the specific bind, and _listeners_ours() tolerates
+    wildcard co-listeners by design."""
+    lst, port = _reuse_listener(host="0.0.0.0")
+    try:
+        assert manager._port_bound(port, "127.0.0.1") is False
+    finally:
+        lst.close()
 
 
 def test_read_lock_holder_reports_live_holder(tmp_path, monkeypatch):
