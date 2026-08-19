@@ -279,3 +279,56 @@
 - **教训**:「在我机器上活着」可能只是**环境在兜底**。两个探测(健康检查的网络路径、
   端口的 bind 语义)都必须和被探测对象走**同一条路**,否则探测的是别的东西 —— 一个在
   探 Surge 的出口,一个在探一条已死连接的余温。
+
+## 17. 一个空文件让听写哑了 39 小时 —— 配置原子写 + 拒绝哑配置 + supervisor 重读(2026-08-18)
+
+- **事故链(每一环都实测确认过)**:supervisor 于 08-18 12:55:25 开机登录时启动,
+  `supervise()` 只调一次 `config.load()`,`Supervisor.__init__` 把结果冻成快照。那一刻
+  读到的 `~/.mynah/config.toml` 是**空文件** → `load()` 宽容处理 → `api_key=""` +
+  回落 `default_instances()`(meeting 是关的)→ 引擎被 `--api-key ""` 起来 →
+  上游 `_check_auth` 把空 key 集合当作"拒绝一切"(无 header 401、任何 key 403)→
+  app 每次都新读配置拿真 key,所以永远 403,重启 app 无效 → supervisor 的健康探针
+  用同一把空 key,也吃 403,判定"活着但卡死",强制重启 ×5 直至熔断 → 一台完全健康的
+  引擎被自己的保姆杀到熔断,几千行 403 全是它自己打自己;meeting/:8766 顺带静默消失。
+  Enhance/:8767 毫发无伤,只因为 mlxlm 后端根本不传 `--api-key`。
+- **空文件从哪来**:`config.toml` 是全仓**唯一**还在用 `p.write_text(...)` 的写入点
+  (truncate 到 0 再写),而同仓的 `supervisor/control.py` 早就用 `tmp.replace(p)` 了。
+  登录时 app 与 launchd agent 并发启动,supervisor 那一次性的 `load()` 落进了那个
+  零字节窗口。窗口只有毫秒级,但它每天登录都开一次,开了 300 天总会中一次。
+- **五个修复,对应五个"本该拦住它却帮它藏起来"的层**:
+  1. `paths.atomic_write_text()` —— 同目录 mkstemp → fsync → **先 chmod 再 replace**
+     (key 不能有哪怕一瞬间是宽权限)。三个写入点全部改用,control.py 复用同一份实现。
+     顺带删掉 `cmd_instance` 里"校验失败就写回原文"那句:走到那步文件根本没被改过,
+     这个"回滚"本身又是一次 truncate+write —— 纯风险零收益。
+  2. `config.ConfigError` —— 空文档 / 缺 `[server].api_key` 直接抛错。**保留**"合法
+     `[server]` + 无 `[[instances]]` 回落默认实例集"这条既有宽容度,只堵"整个文档是空的"。
+  3. 引擎 fail-fast —— 我们自己的显式检查放在重量级 import 之前,上游私有的
+     `_validate_config` 只作为可选加固(私有名随时会改,不能当唯一保障)。
+  4. supervisor 按 `(mtime_ns, size, inode)` 重读配置,**stamp 必须早于 read**:
+     若 config 在这两步之间被改写,我们手里是旧 stamp 对旧内容,第一个 tick 就会重载;
+     反过来(先 load 再 stamp)会把陈旧快照永久盖章 —— 那正是本次事故。
+  5. 健康探针区分 401/403 与"没人应答"。
+- **"坏配置绝不顶替好配置"是这次修复的灵魂**。重载失败时保留上一份已知良好的内存配置,
+  并且**故意不推进 stamp**,于是每个 tick 都重试,文件一修好就自动接上。这条规则让第 2 条
+  (拒绝哑配置)从"可能把服务锁死"变成"可能让服务多等 5 秒"。
+- **`_supervise` 遇到坏配置故意返回非零**:launchd agent 是 `KeepAlive={SuccessfulExit:
+  False}`,约每 10s 重试一次。于是登录期的写入竞态变成"自愈重试",而不是冻结 39 小时的
+  坏快照。代价是配置**永久**损坏时会一直重试 —— 与仓里既有的"没有 enabled 实例就 return 1"
+  同一套语义,可接受。
+- **跨仓契约:不引入新的 `status` 取值(慎重决定)**。`run/supervisor.json` 是 app 读的
+  契约。查过 `~/Repo/mynah-app/Sources`(只读):Swift 侧 `SupervisorState.Instance.status`
+  是 `let status: String`,**解码**上对未知值宽容;但**行为**上不宽容 ——
+  `SetupStatus.conclusiveDictationFailure`(`guard !ready, status == "failed" ||
+  status == "stopped"`)、`Preflight.swift:52`、`OnboardingController.swift:168/188`、
+  `ModelControl.swift:84` 一律把"既不是 failed 也不是 stopped"读作"还在启动中"。
+  引入 `"auth-drift"` 之类的新值,用户会盯着一个永远转的圈,而真正的原因被藏起来 ——
+  与本次事故同一种病。所以:状态用既有的 `"failed"`(app 会连同 `last_error` 一起显著
+  呈现),原因写进 `last_error`。app 仓一个字节都没有改。
+- **`health()` 从 `bool` 改成 `Health` 的取舍**:bool 抹掉了唯一真正重要的区分 ——
+  "没应答"(重启能修)与"应答了、拒绝我们"(重启永远修不好,新子进程拿到的是同一把旧
+  key)。用带 `__bool__` 的 frozen dataclass 而不是枚举,是为了让所有既有
+  `if backend.health(...)` 调用点一字不改;只有做身份比较(`is True`)的三处测试需要跟。
+- **教训**:这次事故里没有任何一个组件"崩溃"。每一层都在按自己的设计**优雅降级** ——
+  宽容解析、默认值回落、空 key 视作合法、非 200 一律重启 —— 而这些优雅降级叠在一起,
+  把"配置没了"这个本该一秒诊断出来的事实,变成了 39 小时的沉默。**降级必须留下痕迹**:
+  当一个组件用默认值补上了它没读到的东西时,那件事本身就是要报出来的信息。

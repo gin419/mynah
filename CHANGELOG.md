@@ -3,6 +3,73 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+Empty-config outage (2026-08-18 → 08-20). One truncated `~/.mynah/config.toml`
+read at the wrong millisecond silenced dictation for 39 hours, and every layer
+that should have caught it instead helped hide it. All five links are closed.
+
+### Fixed
+- **`config.toml` was written non-atomically** — `init`, `instance
+  enable/disable` and `rotate-key` all used `Path.write_text`, i.e. truncate to
+  zero bytes and only then write. At login the app and the launchd supervisor
+  start together, and the supervisor's one-shot `config.load()` landed inside
+  that window. New `paths.atomic_write_text()` (temp file in the same directory
+  → `fsync` → `chmod` → `os.replace`, with the temp file cleaned up on failure)
+  is now used by all three; readers only ever see the complete old or the
+  complete new file, and the api key is never briefly world-readable.
+  `supervisor/control.py` reuses the same helper instead of its own copy.
+- **`config.load()` accepted a config that said nothing** — an empty document
+  silently produced `api_key = ""` plus the default instance set (in which
+  `meeting` is disabled, so :8766 vanished for 39 hours too). `load()` now
+  raises the new `config.ConfigError` for an empty document or a
+  missing/blank `[server].api_key`, naming the file and the remedy. Partial
+  configs stay as tolerant as before — a valid `[server]` with no
+  `[[instances]]` still falls back to `default_instances()`. Every CLI path
+  (`status`, `init`, `rotate-key`, `doctor`, `doctor --json`, `models`,
+  `_supervise`, the app's `models list --json`) prints a plain message and
+  exits non-zero instead of tracebacking.
+- **Engines started happily with no API key** — `_engine_serve.main()` built its
+  own `ServerConfig` and called `uvicorn.run` directly, bypassing upstream's
+  `_validate_config` ("at least one API key is required"). The result bound its
+  port, passed health checks and rejected 100% of traffic (401 without a header,
+  403 with any key). Both `_engine_serve` and `diarize_serve` now refuse to
+  start without a key, before any heavy import, and additionally call upstream's
+  validator when it is importable. `diarize_serve` had the inverse bug too: its
+  `_check_auth` treats an empty key set as "no auth", so a keyless meeting
+  engine served everyone.
+- **The supervisor froze its config at boot** — `supervise()` loaded once and
+  `Supervisor.__init__` snapshotted the result, so the bad config was handed to
+  every respawn for 39 hours and hand-editing `config.toml` had no effect. The
+  monitor tick now re-reads `config.toml` whenever it changes (stamped by
+  mtime/size/inode, sampled *before* the read), updates `self.cfg`, and
+  reconciles the instance set through the same add/remove path control.json
+  already drives — including replacing any child whose spawn-time settings
+  (api_key, host, port, model, dtype, relay, diarize, HF_HOME) moved. A config
+  that does not load is logged once and **keeps the last known-good one**.
+- **A 401/403 health probe was read as "wedged" and force-restarted** — the
+  supervisor probed with the same key it had spawned the engine with, so the
+  403 it got back was self-inflicted; it then restarted a perfectly healthy
+  engine 5× into the crash-loop breaker and wrote thousands of its own 403s
+  into `engine-dictation.log`. Backend `health()` now returns a bool-ish
+  `Health(ok, status, detail)`; 401/403 is reported as api-key drift with no
+  restart, no backoff, no crash-loop budget and no breaker. Ordinary
+  unhealthiness (no answer, 404, 5xx) still force-restarts exactly as before.
+
+### Changed
+- **`mynah status` distinguishes `AUTH` from `DOWN`**, and `mynah doctor`'s port
+  row says "engine running but rejects the config's api_key" instead of
+  mislabelling it "in use by another process".
+- **`mynah rotate-key` no longer requires a *loadable* config** — a blank
+  `api_key` is exactly the state it repairs.
+- **Editing `config.toml` now takes effect within one monitor tick (~5s)** —
+  including `mynah instance enable/disable` and `mynah rotate-key`, which
+  previously needed a `mynah restart`. Changing spawn-time settings restarts the
+  affected engine (a model reload); cosmetic edits restart nothing.
+- **`AsrBackend.health()` returns `Health`, not `bool`** (internal API). It is
+  bool-ish, so `if backend.health(...)` is unchanged; identity checks
+  (`is True` / `is False`) are not.
+
 ## [0.1.1] - 2026-07-19
 
 Fresh-account fixes — a first external tester (China network, brand-new macOS
