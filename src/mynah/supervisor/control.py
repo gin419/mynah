@@ -51,9 +51,9 @@ def consume_retry() -> set[str]:
     if not roles:
         return set()
     try:
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        # 0644 keeps the previous (umask-derived) mode: the app writes this same
+        # file, and it holds no secrets. Shared helper => one atomic-write impl.
+        paths.atomic_write_text(p, json.dumps(data, indent=2), mode=0o644)
     except OSError:
         pass  # worst case the request fires again next tick (recovery is idempotent)
     return roles
@@ -81,7 +81,5 @@ def set_disabled(role: str, disabled: bool) -> set[str]:
         roles.discard(role)
     data["disabled"] = sorted(roles)
     paths.ensure_dirs()
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(p)
+    paths.atomic_write_text(p, json.dumps(data, indent=2), mode=0o644)
     return roles

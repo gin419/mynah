@@ -624,11 +624,14 @@ def cmd_instance(args) -> int:
     except Exception:  # noqa: BLE001
         ok = False
     if not ok:
-        p.write_text(original, encoding="utf-8")
-        _err("edit produced an invalid config; original restored")
+        # No rollback: nothing has been written yet — the edit lives entirely in
+        # `new_text`. The old "restore the original" line was pure risk with no
+        # upside, because rewriting the file was itself another truncate+write
+        # (a window in which a concurrent reader sees an empty config — the very
+        # failure mode of the 2026-08-18 incident).
+        _err("edit produced an invalid config; nothing was written")
         return 1
-    p.write_text(new_text, encoding="utf-8")
-    p.chmod(0o600)
+    paths.atomic_write_text(p, new_text, mode=0o600)
     print(f"instance '{args.role}': enabled = {value}")
     return 0
 
@@ -836,8 +839,7 @@ def cmd_rotate_key(args) -> int:
     if n == 0:
         _err("could not find api_key line to rotate; edit config.toml manually")
         return 1
-    p.write_text(new_text, encoding="utf-8")
-    p.chmod(0o600)
+    paths.atomic_write_text(p, new_text, mode=0o600)
     print(f"new api key: {key}")
     print("Update VoiceInk / MacWhisper, then `mynah restart`.")
     return 0

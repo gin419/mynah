@@ -174,8 +174,9 @@ def init(force: bool = False) -> Config:
     if p.exists() and not force:
         return load()
     api_key = new_api_key()
-    p.write_text(render_default(api_key), encoding="utf-8")
-    p.chmod(0o600)
+    # Atomic: a truncate-then-write here is readable as an EMPTY config by any
+    # concurrent reader (see paths.atomic_write_text).
+    paths.atomic_write_text(p, render_default(api_key), mode=0o600)
     return load()
 
 
