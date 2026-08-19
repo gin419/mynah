@@ -119,6 +119,17 @@ def _build_app(config):
     return app
 
 
+_NO_KEY_ERROR = (
+    "refusing to start without an --api-key.\n"
+    "An engine with an empty key set does not mean 'auth disabled' — it rejects\n"
+    "EVERY request (401 without a header, 403 with any key) while still binding\n"
+    "its port and answering health checks, so its supervisor sees a 'started'\n"
+    "engine that is 100% unusable. That is exactly how 2026-08-18 stayed broken\n"
+    "for 39 hours. Fix [server].api_key in ~/.mynah/config.toml (or run\n"
+    "`mynah rotate-key`) and restart the service."
+)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mynah._engine_serve")
     parser.add_argument("--host", default="127.0.0.1")
@@ -130,6 +141,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-queue-depth", dest="max_queue_depth", type=int, default=10)
     parser.add_argument("--job-ttl", dest="job_ttl", type=int, default=3600)
     args = parser.parse_args(argv)
+
+    # OUR OWN check, first and unconditional. Upstream's `_validate_config` says
+    # the same thing, but it is private (a leading underscore is a promise to
+    # nobody) AND we never called it: main() builds a ServerConfig and hands it
+    # straight to uvicorn.run, bypassing upstream's run_server entirely. Check
+    # here, before the heavy MLX imports, so the failure is instant and loud.
+    if not args.api_key.strip():
+        raise SystemExit(f"mynah._engine_serve: {_NO_KEY_ERROR}")
 
     from mlx_qwen3_asr.server import ServerConfig
     import uvicorn
@@ -144,6 +163,17 @@ def main(argv: list[str] | None = None) -> int:
         max_queue_depth=args.max_queue_depth,
         job_ttl_sec=args.job_ttl,
     )
+    # Belt and braces: also run upstream's own validator when it is importable
+    # (it additionally range-checks rate-limit / queue-depth / port). Guarded
+    # because it is a private symbol that may be renamed or removed upstream —
+    # the real guarantee is the explicit check above, not this.
+    try:
+        from mlx_qwen3_asr.server import _validate_config
+    except ImportError:
+        pass
+    else:
+        _validate_config(config)
+
     threading.Thread(target=_watch_parent, daemon=True).start()
     app = _build_app(config)
     uvicorn.run(app, host=config.host, port=config.port, log_level="info")
