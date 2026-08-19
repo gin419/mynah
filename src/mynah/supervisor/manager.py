@@ -16,7 +16,7 @@ import time
 from importlib import resources
 from pathlib import Path
 
-from ..config import Config
+from ..config import Config, InstanceCfg
 from .. import paths
 from .instance import ServeInstance, listener_pids
 from . import control
@@ -202,6 +202,38 @@ def _reap_orphan_engines(cfg: Config | None = None) -> int:
     return sum(1 for pid in victims if _is_engine_process(pid) and _kill_pid(pid))
 
 
+def config_stamp() -> tuple | None:
+    """Cheap change-detector for ~/.mynah/config.toml, or None when unreadable.
+
+    (mtime_ns, size, inode): an atomic write lands a NEW inode, so this also
+    catches a rewrite that happens to reuse the same mtime and size.
+
+    IMPORTANT — stamp BEFORE reading, never after. Stamping after the read
+    would record the new file's identity against the old file's contents if a
+    write slipped between the two, and we would never reload. That ordering IS
+    the bug being fixed here, one level up.
+    """
+    try:
+        st = paths.config_path().stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _spawn_signature(cfg: Config, inst: InstanceCfg) -> tuple:
+    """Everything that, if it changes, makes a RUNNING child stale.
+
+    Includes the server-level values because they are baked into the child at
+    spawn time and cannot be updated in place: the api_key becomes argv
+    (`--api-key …`), the host becomes its bind address, hf_home becomes its
+    HF_HOME. A change in any of them means "stop this child and start a new
+    one", not "keep going and hope".
+    """
+    return (cfg.server.host, cfg.server.api_key, str(cfg.hf_home()),
+            inst.engine, inst.model, inst.port, inst.engine_port,
+            inst.dtype, inst.relay, inst.diarize, inst.warmup)
+
+
 def _warmup_wav() -> Path | None:
     try:
         with resources.as_file(resources.files("mynah") / "data" / "warmup_1s.wav") as p:
@@ -211,9 +243,14 @@ def _warmup_wav() -> Path | None:
 
 
 class Supervisor:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, cfg_stamp: tuple | None = None):
         self.cfg = cfg
         self.instances = [ServeInstance(cfg, i) for i in cfg.enabled_instances()]
+        # Config is re-read on change, NOT frozen at boot. `cfg_stamp` must be
+        # sampled BEFORE `cfg` was read (see supervise()); defaulting to "now"
+        # is only for callers that build a Config in memory (tests).
+        self._cfg_stamp = cfg_stamp if cfg_stamp is not None else config_stamp()
+        self._cfg_error: str | None = None  # last reload failure, for log dedup
         self._stop = False
         self._backoff_idx: dict[str, int] = {}
         self._unhealthy_count: dict[str, int] = {}
@@ -223,6 +260,7 @@ class Supervisor:
         self._broken: set[str] = set()            # roles whose breaker has tripped
         self._awaiting_model: set[str] = set()    # roles parked until their model is downloaded
         self._port_conflict: set[str] = set()     # roles whose last boot failed the port gate
+        self._auth_drift: set[str] = set()        # roles whose engine rejects our api_key
         self._lock_fh = None                      # singleton flock, held for our lifetime
 
     # -- state bookkeeping --
@@ -241,6 +279,7 @@ class Supervisor:
         self._consec_fail[role] = 0
         self._healthy_ticks[role] = 0
         self._unhealthy_count[role] = 0
+        self._auth_drift.discard(role)
 
     # Log lines that never explain a crash: routine access logs plus known
     # startup banners printed on EVERY launch (the mlx_lm deprecation banner
@@ -388,6 +427,114 @@ class Supervisor:
                 si.warmup(wav)
                 self._persist()
 
+    # -- config reload: the snapshot must never outlive the file ---------------
+    def _forget(self, role: str) -> None:
+        """Drop every scrap of bookkeeping for a role that is going away."""
+        for d in (self._backoff_idx, self._unhealthy_count,
+                  self._consec_fail, self._healthy_ticks):
+            d.pop(role, None)
+        for st in (self._broken, self._awaiting_model,
+                   self._port_conflict, self._auth_drift):
+            st.discard(role)
+
+    def reload_config_if_changed(self) -> bool:
+        """Re-read config.toml when it changed on disk; True if anything moved.
+
+        THIS is the fix for the 39-hour outage. The old supervisor called
+        `config.load()` exactly once, in `supervise()`, and `__init__` froze the
+        result — so the empty config it happened to read during a login-time
+        write window was still being handed to every respawn 39 hours later,
+        with no way to recover short of restarting the service.
+
+        A failed reload keeps the last known-good config. That rule is the soul
+        of this fix: a truncated file must never be allowed to replace a working
+        configuration, no matter how many times we re-read it.
+        """
+        stamp = config_stamp()
+        if stamp is None or stamp == self._cfg_stamp:
+            return False
+        from ..config import load as load_config
+        try:
+            new_cfg = load_config()
+        except Exception as exc:  # noqa: BLE001 — incl. ConfigError / TOMLDecodeError
+            # Deliberately do NOT advance the stamp: keep retrying every tick so
+            # the moment the file becomes valid again we pick it up. Log once
+            # per distinct reason so a permanently broken file can't flood the
+            # supervisor log.
+            reason = f"{type(exc).__name__}: {exc}"
+            if reason != self._cfg_error:
+                self._cfg_error = reason
+                print(f"  [config] changed but does NOT load — keeping the previous "
+                      f"config: {reason}", flush=True)
+            return False
+        self._cfg_stamp = stamp
+        if self._cfg_error is not None:
+            self._cfg_error = None
+            print("  [config] reloaded successfully", flush=True)
+        return self._apply_config(new_cfg)
+
+    def _apply_config(self, new_cfg: Config) -> bool:
+        """Adopt a freshly loaded config; reconcile the running instance set.
+
+        Reuses the SAME add/remove machine control.json already drives: a role
+        that must (re)start is left as a not-alive instance with
+        `status == "stopped"`, and `_tick` boots it on this very cycle with
+        fresh counters. Nothing here spawns a process directly.
+        """
+        old_cfg, self.cfg = self.cfg, new_cfg
+        changed = old_cfg is not new_cfg
+        wanted = {i.role: i for i in new_cfg.enabled_instances()}
+
+        # 1. roles that vanished from the config (deleted, or enabled=false)
+        for si in list(self.instances):
+            role = si.inst.role
+            if role in wanted:
+                continue
+            print(f"  [{role}] removed from config; stopping", flush=True)
+            try:
+                si.stop(timeout_s=6.0)
+            except Exception:  # noqa: BLE001 — a stubborn child must not abort the reload
+                pass
+            self.instances.remove(si)
+            self._forget(role)
+            changed = True
+
+        # 2. roles that stayed but whose child is now stale (api_key, port,
+        #    model, dtype, relay, diarize, host, hf_home). The api_key case is
+        #    the incident's own recovery path: the running engine was spawned
+        #    with the old value and cannot be told the new one.
+        for idx, si in enumerate(list(self.instances)):
+            role = si.inst.role
+            new_inst = wanted[role]
+            if _spawn_signature(new_cfg, new_inst) == _spawn_signature(old_cfg, si.inst):
+                si.cfg = new_cfg  # nothing spawn-relevant moved; just stay current
+                continue
+            print(f"  [{role}] config changed; restarting with the new settings", flush=True)
+            try:
+                si.stop(timeout_s=6.0)
+            except Exception:  # noqa: BLE001
+                pass
+            fresh = ServeInstance(new_cfg, new_inst)
+            fresh.state.restarts = 0
+            fresh.state.status = "stopped"  # -> _tick boots it this cycle
+            self.instances[idx] = fresh
+            self._forget(role)
+            changed = True
+
+        # 3. roles the config just introduced (or re-enabled)
+        have = {si.inst.role for si in self.instances}
+        for role, inst in wanted.items():
+            if role in have:
+                continue
+            print(f"  [{role}] added by config; starting", flush=True)
+            fresh = ServeInstance(new_cfg, inst)
+            fresh.state.status = "stopped"  # -> _tick boots it this cycle
+            self.instances.append(fresh)
+            self._forget(role)
+            changed = True
+
+        return changed
+
     def run_foreground(self) -> int:
         self._started_at = time.time()
         self._install_signals()
@@ -427,9 +574,12 @@ class Supervisor:
             time.sleep(5.0)
             if self._stop:
                 break
+            # Re-read the config BEFORE ticking, so every respawn this cycle
+            # uses the latest values and an edited config self-heals without a
+            # service restart.
+            changed = self.reload_config_if_changed()
             disabled = control.read_disabled()
             retry = control.consume_retry()
-            changed = False
             for si in self.instances:
                 if self._tick(si, disabled, retry):
                     changed = True
@@ -620,5 +770,10 @@ def supervise() -> int:
     """Entry point for `mynah _supervise` (foreground, launchd target)."""
     from ..config import load
 
+    # Stamp BEFORE reading: if config.toml is rewritten between these two lines
+    # we hold the OLD stamp against the OLD contents, so the very first monitor
+    # tick notices the mismatch and reloads. Stamping afterwards would silently
+    # bless a stale snapshot — which is precisely how 2026-08-18 happened.
+    stamp = config_stamp()
     cfg = load()
-    return Supervisor(cfg).run_foreground()
+    return Supervisor(cfg, cfg_stamp=stamp).run_foreground()
