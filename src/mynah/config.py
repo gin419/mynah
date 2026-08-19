@@ -3,6 +3,13 @@
 Read with stdlib tomllib (3.11+). Written on `init` from a template with a
 freshly minted api key. Parsing is tolerant: missing keys fall back to defaults
 so an older/partial config keeps working.
+
+Tolerance has ONE hard limit (learned 2026-08-18): a config that carries no
+information at all is a corruption signal, not a request for defaults. An empty
+document used to yield `api_key = ""` plus the default instance set, silently —
+the supervisor booted engines that rejected 100% of traffic and nothing said
+why. `load()` now raises `ConfigError` for an empty document or a missing/blank
+`[server].api_key`; everything else stays as forgiving as before.
 """
 from __future__ import annotations
 
@@ -12,6 +19,16 @@ from pathlib import Path
 
 from . import paths
 from .keygen import new_api_key
+
+
+class ConfigError(Exception):
+    """The config file exists but is unusable (empty, truncated, no api key).
+
+    Distinct from FileNotFoundError ("run `mynah init`") and from
+    tomllib.TOMLDecodeError ("syntax error"): the file parsed fine, it just
+    cannot be used to run a service. Every CLI path catches this and prints a
+    plain message — a user with a truncated config must never see a traceback.
+    """
 
 # ---- default cleanup prompts -------------------------------------------------
 
@@ -136,14 +153,40 @@ def exists() -> bool:
 
 
 def load() -> Config:
-    """Load config, filling defaults for anything missing. Raises if file absent."""
+    """Load config, filling defaults for anything missing.
+
+    Raises FileNotFoundError when the file is absent, tomllib.TOMLDecodeError on
+    a syntax error, and ConfigError when the file parses but says nothing usable
+    (empty document, or no `[server].api_key`).
+    """
     p = paths.config_path()
     if not p.exists():
         raise FileNotFoundError(f"No config at {p}. Run `mynah init` first.")
     with p.open("rb") as fh:
         data = tomllib.load(fh)
 
+    # An empty/truncated document is NOT "a config that happens to want all the
+    # defaults" — it is a file that lost its contents. Defaulting it produced the
+    # 2026-08-18 outage: `api_key = ""` + the fallback instance set (which has
+    # meeting DISABLED), frozen into a supervisor that then 403'd every request
+    # and restarted a healthy engine into its own breaker. Fail loudly instead.
+    if not data:
+        raise ConfigError(
+            f"config at {p} is empty or truncated — nothing was read from it. "
+            f"Restore a backup, or run `mynah init --force` to recreate it "
+            f"(that mints a NEW api key; re-paste it into your apps)."
+        )
+
     server = ServerCfg(**_pick(data.get("server", {}), ServerCfg))
+    # No key = an engine that answers 403 to everything while looking "up". The
+    # supervisor's own health probe uses this same value, so a blank key also
+    # makes the supervisor mistake its healthy engine for a wedged one.
+    if not str(server.api_key or "").strip():
+        raise ConfigError(
+            f"[server].api_key is missing or empty in {p} — an engine started "
+            f"without a key rejects every request with 403. Set it by hand, or "
+            f"run `mynah rotate-key` (config intact) / `mynah init --force`."
+        )
     cleanup = CleanupCfg(**_pick(data.get("cleanup", {}), CleanupCfg))
     diar = DiarizationCfg(**_pick(data.get("diarization", {}), DiarizationCfg))
     mdl = ModelsCfg(**_pick(data.get("models", {}), ModelsCfg))

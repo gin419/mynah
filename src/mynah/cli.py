@@ -30,10 +30,37 @@ def _err(msg: str) -> None:
 
 
 def _require_config() -> config_mod.Config:
+    """The config, or a clean error + exit(2). Never a traceback.
+
+    A truncated config.toml is a routine failure (see the 2026-08-18 incident),
+    not a programming error — every command that needs the config must tell the
+    user what is wrong and how to fix it, not dump a stack trace at them.
+    """
     if not config_mod.exists():
         _err("no config found — run `mynah init` first")
         raise SystemExit(2)
-    return config_mod.load()
+    try:
+        return config_mod.load()
+    except config_mod.ConfigError as exc:
+        _err(str(exc))
+        raise SystemExit(2) from None
+    except Exception as exc:  # noqa: BLE001 — incl. tomllib.TOMLDecodeError
+        _err(f"config at {paths.config_path()} does not load: {exc}")
+        raise SystemExit(2) from None
+
+
+def _optional_config() -> config_mod.Config | None:
+    """The config for commands that only want HINTS from it (hf_home, ports).
+
+    Absent or unusable degrades to None instead of failing the command: deleting
+    models or rendering a plist must still work with a broken config.toml.
+    """
+    if not config_mod.exists():
+        return None
+    try:
+        return config_mod.load()
+    except Exception:  # noqa: BLE001 — a corrupt config must not break these commands
+        return None
 
 
 def _supervisor_running() -> tuple[bool, int | None]:
@@ -46,7 +73,14 @@ def _supervisor_running() -> tuple[bool, int | None]:
 # ----------------------------------------------------------------------------- commands
 def cmd_init(args) -> int:
     existed = config_mod.exists()
-    cfg = config_mod.init(force=args.force)
+    try:
+        cfg = config_mod.init(force=args.force)
+    except config_mod.ConfigError as exc:
+        # Plain `init` on an EXISTING config re-reads it rather than clobbering
+        # it — so a truncated file lands here. Say so (the message already names
+        # `init --force`) instead of tracebacking or silently minting a new key.
+        _err(str(exc))
+        return 2
     where = paths.config_path()
     print(f"{DISPLAY_NAME} initialised.")
     print(f"  config: {where}" + ("  (already existed)" if existed and not args.force else ""))
@@ -258,7 +292,7 @@ def cmd_models(args) -> int:
     from .models import (registry, status as model_status, download, GatedModelError,
                          resolve_token, download_from_mirror, cleanup_staging,
                          resolve_source, MirrorError)
-    cfg = config_mod.load() if config_mod.exists() else None
+    cfg = _optional_config()
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
     if args.models_cmd in (None, "list", "status"):
@@ -756,7 +790,7 @@ def cmd_uninstall(args) -> int:
     # 2. optionally delete downloaded models from the HF cache
     if args.models:
         from .models import registry, status as model_status
-        cfg = config_mod.load() if config_mod.exists() else None
+        cfg = _optional_config()
         hf = cfg.hf_home() if cfg else paths.default_hf_home()
         for spec in registry.all_models():
             st = model_status(spec, hf)
@@ -827,7 +861,13 @@ def cmd_uninstall_launchd(args) -> int:
 
 
 def cmd_rotate_key(args) -> int:
-    cfg = _require_config()
+    # Deliberately does NOT go through _require_config(): a blank/missing
+    # [server].api_key is exactly the state this command REPAIRS, and load()
+    # now (correctly) refuses to return such a config. Only the file's
+    # existence and its api_key line matter here.
+    if not config_mod.exists():
+        _err("no config found — run `mynah init` first")
+        return 2
     from .keygen import new_api_key
     key = new_api_key()
     # rewrite config preserving everything else: simplest safe path is regenerate default
@@ -847,7 +887,15 @@ def cmd_rotate_key(args) -> int:
 
 def cmd_supervise(args) -> int:
     from .supervisor import supervise
-    return supervise()
+    try:
+        return supervise()
+    except (config_mod.ConfigError, FileNotFoundError) as exc:
+        # Exit non-zero on purpose: the launchd agent runs with
+        # KeepAlive={SuccessfulExit: False}, so it retries us ~every 10s. That
+        # turns a login-time race (config being rewritten as we boot) into a
+        # self-healing retry instead of 39 hours of a frozen bad snapshot.
+        _err(str(exc))
+        return 1
 
 
 # ----------------------------------------------------------------------------- parser

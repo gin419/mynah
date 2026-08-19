@@ -153,6 +153,11 @@ def run_checks() -> list[Check]:
 
     try:
         cfg = config_mod.load()
+    except config_mod.ConfigError as exc:
+        # Already a full, actionable sentence ("config at … is empty or
+        # truncated — run `mynah init --force`"); don't bury it behind a prefix.
+        checks.append(Check(FAIL, "config", str(exc)))
+        return checks
     except Exception as exc:  # noqa: BLE001 — a corrupt config must not traceback
         checks.append(Check(FAIL, "config", f"config does not load: {exc}"))
         return checks
