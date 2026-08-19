@@ -200,3 +200,64 @@ def test_a_dead_process_still_restarts_even_after_drift():
     si.is_alive = lambda: False
     sup._tick(si, set())
     assert sup.restarted == ["dictation"]
+
+
+# --------------------------------------------- the human-facing surfaces say so too
+def _config_at(tmp_path, monkeypatch, port: int):
+    """An isolated config whose dictation instance points at `port`."""
+    monkeypatch.setenv("MYNAH_HOME", str(tmp_path / "home"))
+    from mynah import config, paths
+
+    config.init()
+    text = paths.config_path().read_text(encoding="utf-8")
+    paths.atomic_write_text(paths.config_path(), text.replace("port    = 8765", f"port    = {port}"))
+
+
+@pytest.fixture
+def rejecting_server():
+    """A local server that answers 403 to /v1/models — an engine with a different key."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(403)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield srv.server_address[1]
+    srv.shutdown()
+
+
+def test_mynah_status_says_AUTH_not_DOWN(tmp_path, monkeypatch, capsys, rejecting_server):
+    """`mynah status` printing DOWN for a running-but-rejecting engine is what
+    made 2026-08-18 take 39 hours to diagnose."""
+    from argparse import Namespace
+
+    from mynah import cli
+
+    _config_at(tmp_path, monkeypatch, rejecting_server)
+    monkeypatch.setattr(cli.launchd, "is_installed", lambda: False)
+    assert cli.cmd_status(Namespace()) == 0
+    out = capsys.readouterr().out
+    assert "[AUTH]" in out
+    assert "rejected the api key" in out
+    assert "403" in out
+
+
+def test_doctor_port_row_names_the_key_mismatch(tmp_path, monkeypatch, rejecting_server):
+    """Without this the port lands in the "in use by another process" bucket,
+    sending the reader hunting for a squatter that isn't there."""
+    from mynah import doctor
+
+    _config_at(tmp_path, monkeypatch, rejecting_server)
+    rows = [c for c in doctor.run_checks() if c.name.startswith(f"port {rejecting_server}")]
+    assert rows, "the configured port must still produce a row"
+    assert rows[0].level == doctor.WARN
+    assert "rejects the config's api_key" in rows[0].detail
+    assert "another process" not in rows[0].detail
