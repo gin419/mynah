@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 
 from ..netutil import httpx_trust_env
-from .base import Transcript
+from .base import Health, Transcript
 
 # trust_env is resolved per target URL: a loopback engine must NEVER be
 # reached through a proxy (see netutil — the 2026-08-09 system-proxy hijack
@@ -23,14 +23,19 @@ def _auth(api_key: str) -> dict:
     return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
 
-def health(base_url: str, api_key: str, *, timeout: float = 3.0) -> bool:
+def health(base_url: str, api_key: str, *, timeout: float = 3.0) -> Health:
+    """Probe /v1/models. Reports WHY it failed, not just that it did.
+
+    401/403 mean the engine is up and rejecting our key — a different problem
+    from "no answer", with a different remedy (fix the key, don't restart).
+    """
     url = base_url.rstrip("/") + "/models"
     try:
         r = httpx.get(url, headers=_auth(api_key), timeout=timeout,
                       trust_env=httpx_trust_env(url))
-        return r.status_code == 200
-    except httpx.HTTPError:
-        return False
+        return Health(ok=r.status_code == 200, status=r.status_code)
+    except httpx.HTTPError as exc:
+        return Health(ok=False, detail=f"{type(exc).__name__}: {exc}"[:200])
 
 
 def list_models(base_url: str, api_key: str, *, timeout: float = 3.0) -> list[str]:

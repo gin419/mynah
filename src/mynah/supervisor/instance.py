@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from ..backends import ServeSpec, get_backend
+from ..backends import Health, ServeSpec, get_backend
 from ..config import Config, InstanceCfg
 from ..models import registry
 from .. import paths
@@ -100,7 +100,13 @@ class ServeInstance:
             return self.relay_proc is not None and self.relay_proc.poll() is None
         return True
 
-    def health(self) -> bool:
+    def health(self) -> Health:
+        """Probe the engine. Truthy when serving; carries WHY when it is not.
+
+        Returns Health (bool-ish), so `if si.health():` keeps its old meaning
+        while callers that must distinguish "no answer" from "answered 403"
+        can — the supervisor's restart decision depends on exactly that.
+        """
         return self.backend.health(self.base_url, self.cfg.server.api_key, timeout=3.0)
 
     def _listeners_ours(self) -> bool:
@@ -128,18 +134,29 @@ class ServeInstance:
     def wait_until_ready(self, timeout_s: float = 180.0, poll_s: float = 2.0) -> bool:
         """Poll /v1/models until healthy or the process dies / times out."""
         deadline = time.monotonic() + timeout_s
+        last = Health(ok=False)
         while time.monotonic() < deadline:
             if not self.is_alive():
                 self.state.status = "failed"
                 self.state.last_error = f"engine exited (code {self.proc.returncode if self.proc else '?'}) — see {self.log_path.name}"
                 return False
-            if self.health() and self.is_alive() and self._listeners_ours():
+            last = self.health()
+            if last and self.is_alive() and self._listeners_ours():
                 self.state.status = "ready"
                 self.state.ready = True
                 return True
             time.sleep(poll_s)
         self.state.status = "unhealthy"
-        self.state.last_error = "health check timed out"
+        # Say WHY we gave up. A boot that timed out because the engine kept
+        # answering 403 is an api_key problem, and "health check timed out"
+        # sends whoever reads it hunting for a hang that isn't there.
+        # getattr: `health` is a Protocol method — a stub or a third-party
+        # backend may still hand back a bare bool, and that must not crash boot.
+        self.state.last_error = (
+            f"engine rejected our api_key (HTTP {getattr(last, 'status', None)}) "
+            f"for the whole {timeout_s:.0f}s boot window — config drift"
+            if getattr(last, "auth_failed", False) else "health check timed out"
+        )
         return False
 
     def warmup(self, wav_path: Path) -> None:
