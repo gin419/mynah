@@ -116,7 +116,7 @@ def test_asr_health_ignores_proxy_env_for_loopback(http_200_server, monkeypatch)
     proxy and report the healthy engine as down."""
     port, _ = http_200_server
     _poison_proxy_env(monkeypatch, f"http://127.0.0.1:{_dead_port()}")
-    assert openai_asr.health(f"http://127.0.0.1:{port}/v1", "sk-test") is True
+    assert openai_asr.health(f"http://127.0.0.1:{port}/v1", "sk-test")
 
 
 def test_asr_list_models_ignores_proxy_env_for_loopback(http_200_server, monkeypatch):
@@ -137,7 +137,7 @@ def test_mlxlm_health_ignores_proxy_env_for_loopback(http_200_server, monkeypatc
     (urllib's default opener would only survive via the user's ExceptionsList)."""
     port, _ = http_200_server
     _poison_proxy_env(monkeypatch, f"http://127.0.0.1:{_dead_port()}")
-    assert MlxLmBackend().health(f"http://127.0.0.1:{port}/v1", "") is True
+    assert MlxLmBackend().health(f"http://127.0.0.1:{port}/v1", "")
 
 
 # --- non-loopback targets still honor proxies (must not regress) --------------
@@ -149,7 +149,7 @@ def test_asr_health_to_non_loopback_goes_through_proxy(http_200_server, monkeypa
     request went to the proxy rather than to the host."""
     port, requests = http_200_server
     _poison_proxy_env(monkeypatch, f"http://127.0.0.1:{port}")
-    assert openai_asr.health("http://asr-canary.invalid/v1", "sk-test") is True
+    assert openai_asr.health("http://asr-canary.invalid/v1", "sk-test")
     assert requests == ["http://asr-canary.invalid/v1/models"]
 
 

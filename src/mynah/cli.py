@@ -182,7 +182,8 @@ def cmd_status(args) -> int:
     from .backends import get_backend
     for inst in cfg.enabled_instances():
         base = cfg.base_url(inst)
-        healthy = get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0)
+        probe = get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0)
+        healthy = bool(probe)
         # merge live health with recorded state
         recorded = ""
         if st:
@@ -191,8 +192,15 @@ def cmd_status(args) -> int:
                     recorded = f" state={i.status} restarts={i.restarts}"
                     if i.last_error:
                         recorded += f" note='{i.last_error}'"
-        mark = "UP  " if healthy else "DOWN"
+        # An engine that answers 401/403 is UP and refusing the key printed
+        # above — a completely different problem from "DOWN", and the one that
+        # took 39 hours to spot on 2026-08-18. Say which.
+        mark = "UP  " if healthy else ("AUTH" if getattr(probe, "auth_failed", False) else "DOWN")
         print(f"  [{mark}] {inst.role:9s} {inst.model:20s} {base}{recorded}")
+        if mark == "AUTH":
+            print(f"         ^ engine is running but rejected the api key above "
+                  f"(HTTP {probe.status}) — it was started with a different key; "
+                  f"`mynah restart` re-reads config.toml")
     print()
     _print_client_hints(cfg)
     return 0

@@ -673,7 +673,45 @@ class Supervisor:
                 self._restart(si)
             return True
 
-        if not si.health():
+        probe = si.health()
+        if not probe and getattr(probe, "auth_failed", False):
+            # The engine is ALIVE and answering — it just refuses our api_key
+            # (401/403). Restarting cannot fix that: we would hand the new child
+            # the very same stale key. On 2026-08-18 this branch (as a plain
+            # "unhealthy") force-restarted a perfectly healthy engine 5× and
+            # tripped its breaker, then wrote thousands of self-inflicted 403s
+            # into engine-dictation.log.
+            #
+            # So: no restart, no backoff, no crash-loop budget, no breaker. Just
+            # report the real reason and wait. The config-reload path above is
+            # the actual cure — the moment config.toml's key differs from the
+            # one this child was spawned with, the child is replaced.
+            self._unhealthy_count[role] = 0
+            self._healthy_ticks[role] = 0
+            msg = (f"engine rejected our api_key (HTTP {probe.status}) — config "
+                   f"drift; restart the supervisor or fix [server].api_key in "
+                   f"config.toml")
+            changed = False
+            if role not in self._auth_drift:
+                self._auth_drift.add(role)
+                print(f"  [{role}] {msg} (not restarting — a restart cannot fix "
+                      f"a key mismatch)", flush=True)
+                changed = True
+            # NOTE (cross-repo contract): status stays within the existing
+            # vocabulary. run/supervisor.json is read by the Swift app, which
+            # treats anything that is not "failed"/"stopped" as "still
+            # starting" (SetupStatus.conclusiveDictationFailure, Preflight,
+            # OnboardingController) — a NEW status value would hide this from
+            # the user behind a permanent spinner. The reason goes in
+            # last_error, which the app already surfaces verbatim.
+            if (si.state.status, si.state.ready, si.state.last_error) != ("failed", False, msg):
+                si.state.status = "failed"
+                si.state.ready = False
+                si.state.last_error = msg
+                changed = True
+            return changed
+
+        if not probe:
             # process alive but endpoint unhealthy (e.g. uvicorn wedged on a stuck
             # request). Give it a few checks, then force a restart so a wedged engine
             # self-heals instead of hanging forever.
@@ -697,6 +735,7 @@ class Supervisor:
         # On real recovery, clear the crash-loop bookkeeping AND the restart counter
         # so a since-fixed engine stops showing a scary cumulative count.
         self._unhealthy_count[role] = 0
+        self._auth_drift.discard(role)
         self._healthy_ticks[role] = self._healthy_ticks.get(role, 0) + 1
         if self._healthy_ticks[role] >= _RECOVER_TICKS and (
             self._backoff_idx.get(role) or self._consec_fail.get(role) or si.state.restarts

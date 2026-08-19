@@ -184,10 +184,22 @@ def run_checks() -> list[Check]:
                      and "_supervise" in _pid_command(st.pid)) else None
         for inst in cfg.enabled_instances():
             base = cfg.base_url(inst)
-            if get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0):
+            probe = get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0)
+            if probe:
                 checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "served by mynah (healthy)"))
             elif _port_free(inst.port):
                 checks.append(Check(PASS, f"port {inst.port} ({inst.role})", "free"))
+            elif getattr(probe, "auth_failed", False):
+                # Answering 401/403 means an engine IS there — it just was not
+                # started with the key now in config.toml. Without this branch
+                # the port lands in the "in use by another process" bucket,
+                # which sends the reader hunting for a squatter that isn't there.
+                # (Checked after `_port_free` on purpose: a free port cannot
+                # have answered anything, so "free" is the stronger evidence.)
+                checks.append(Check(WARN, f"port {inst.port} ({inst.role})",
+                                    f"engine running but rejects the config's api_key "
+                                    f"(HTTP {probe.status}) — it was started with a "
+                                    f"different key; run `mynah restart`"))
             else:
                 own = sup and next((i for i in sup.instances if i.port == inst.port), None)
                 pids = listener_pids(inst.port)
