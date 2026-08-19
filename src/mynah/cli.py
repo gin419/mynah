@@ -170,13 +170,41 @@ def cmd_restart(args) -> int:
     return cmd_up(args)
 
 
+def print_config_fault(ce) -> None:
+    """Render the supervisor's own account of why its config.toml is unusable.
+
+    Read from run/supervisor.json, not from our own `config.load()`: the two can
+    legitimately disagree (the user may have just fixed the file, and the
+    supervisor's next tick is up to 5s away) and the service's version is what
+    explains why nothing is serving right now. `doctor` reports the same facts
+    as a check row (`doctor._service_config_fault_checks`).
+    """
+    when = time.strftime("%H:%M:%S", time.localtime(ce.since)) if ce.since else "?"
+    head = ("running with NO engines — config unusable" if ce.degraded else
+            "config file on disk is unusable; engines still on the last good copy")
+    print(f"  ! {head}   (since {when})")
+    print(f"    {ce.message}")
+    print(f"    file: {ce.path}")
+    print("    the service re-reads it every ~5s — fix the file and the engines "
+          "come back on their own; no restart needed")
+
+
 def cmd_status(args) -> int:
-    cfg = _require_config()
     st = sstate.read()
+    fault = st.config_error if st else None
+    # A running-but-degraded supervisor is the one case where `status` must
+    # survive an unloadable config: its whole job right then is to explain that
+    # config. `_require_config` would exit(2) before printing a single line.
+    cfg = _optional_config() if fault is not None else _require_config()
     running, pid = _supervisor_running()
     print(f"{DISPLAY_NAME} {__version__}")
     print(f"  supervisor: {'running pid ' + str(pid) if running else 'not running'}"
           f"   launchd: {'installed' if launchd.is_installed() else 'not installed'}")
+    if fault is not None:
+        print_config_fault(fault)
+    if cfg is None:
+        print()
+        return 2
     print(f"  api key:    {cfg.server.api_key}")
     print()
     from .backends import get_backend
@@ -898,10 +926,14 @@ def cmd_supervise(args) -> int:
     try:
         return supervise()
     except (config_mod.ConfigError, FileNotFoundError) as exc:
-        # Exit non-zero on purpose: the launchd agent runs with
-        # KeepAlive={SuccessfulExit: False}, so it retries us ~every 10s. That
-        # turns a login-time race (config being rewritten as we boot) into a
-        # self-healing retry instead of 39 hours of a frozen bad snapshot.
+        # Belt and braces — as of 2026-08-20 `supervise()` handles an unusable
+        # config itself, by coming up DEGRADED: zero engines, the reason written
+        # to run/supervisor.json, self-healing on the next tick. Exiting here is
+        # what used to happen, and it was wrong: launchd respawned us every ~10s
+        # while we died before ever writing the state file the app reads, so the
+        # user got an endless spinner and no reason at all (DECISIONS §18).
+        # If a config error still reaches this line it is a bug in that path;
+        # say so plainly rather than tracebacking at the user.
         _err(str(exc))
         return 1
 

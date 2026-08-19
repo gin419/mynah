@@ -13,15 +13,16 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from importlib import resources
 from pathlib import Path
 
-from ..config import Config, InstanceCfg
+from ..config import Config, ConfigError, InstanceCfg
 from .. import paths
 from .instance import ServeInstance, listener_pids
 from . import control
 from . import state as state_mod
-from .state import SupervisorState
+from .state import ConfigErrorState, SupervisorState
 
 _BACKOFF = [1, 2, 4, 8, 15, 30]  # seconds, capped
 _MAX_RESTARTS = 5   # consecutive failed restarts before the breaker trips (then give up)
@@ -250,7 +251,11 @@ class Supervisor:
         # sampled BEFORE `cfg` was read (see supervise()); defaulting to "now"
         # is only for callers that build a Config in memory (tests).
         self._cfg_stamp = cfg_stamp if cfg_stamp is not None else config_stamp()
-        self._cfg_error: str | None = None  # last reload failure, for log dedup
+        # Why the on-disk config is unusable, or None. Doubles as the log-dedup
+        # key (see _record_config_fault) and is published in supervisor.json.
+        self._config_error: ConfigErrorState | None = None
+        self._degraded = False   # True = we hold NO usable config, hence no engines
+        self._started_at = 0.0   # real value set by run_foreground; safe to snapshot before
         self._stop = False
         self._backoff_idx: dict[str, int] = {}
         self._unhealthy_count: dict[str, int] = {}
@@ -263,11 +268,63 @@ class Supervisor:
         self._auth_drift: set[str] = set()        # roles whose engine rejects our api_key
         self._lock_fh = None                      # singleton flock, held for our lifetime
 
+    # -- degraded bootstrap: alive with no engines rather than dead ------------
+    @classmethod
+    def degraded(cls, exc: BaseException) -> "Supervisor":
+        """A supervisor for a machine whose config.toml does not load.
+
+        Envoy/kubelet school, not systemd's: the service does NOT exit. It comes
+        up carrying ZERO engines, publishes the real reason in
+        run/supervisor.json, and re-reads the config on every tick — so the
+        moment the file is repaired the ordinary `_apply_config` path boots
+        every enabled instance, with no restart and no user action.
+
+        Why not `return 1`, which is what we did until 2026-08-20: launchd's
+        KeepAlive={SuccessfulExit:False} respawns us ~every 10s, and we died
+        BEFORE writing run/supervisor.json — the one file the app reads to learn
+        what the backend is doing. So a broken config produced a permanent
+        spinner and not one word of explanation, which is the same disease as
+        the incident that motivated all of this. A backend that cannot serve
+        must still be alive enough to say why.
+        """
+        sup = cls(Config())
+        # No config we trust ⇒ no stamp to compare against, so every tick
+        # re-reads. `config_stamp()` returning None for a still-absent file is
+        # what keeps that from becoming a busy loop.
+        sup._cfg_stamp = None
+        sup._degraded = True
+        sup._record_config_fault(exc)
+        return sup
+
+    def _record_config_fault(self, exc: BaseException) -> bool:
+        """Remember why the on-disk config is unusable; True if the record moved.
+
+        Dedup lives here so a permanently broken file can neither flood the log
+        nor rewrite supervisor.json every 5 seconds — the caller logs and
+        persists only when this returns True. `since` therefore marks when the
+        fault FIRST appeared, not when it was last seen.
+        """
+        kind, message = type(exc).__name__, str(exc)
+        prev = self._config_error
+        if prev is not None and (prev.kind, prev.message) == (kind, message):
+            return False
+        self._config_error = ConfigErrorState(
+            path=str(paths.config_path()), kind=kind, message=message, since=time.time(),
+        )
+        return True
+
     # -- state bookkeeping --
     def _snapshot(self) -> SupervisorState:
+        ce = self._config_error
+        if ce is not None:
+            # `degraded` is derived, never stored: instances come and go (a
+            # repaired config, a control.json unload) and a stale flag here
+            # would be exactly the kind of quiet lie this whole branch is about.
+            ce = replace(ce, degraded=self._degraded)
         return SupervisorState(
             started_at=self._started_at,
             instances=[si.state for si in self.instances],
+            config_error=ce,
         )
 
     def _persist(self) -> None:
@@ -449,8 +506,17 @@ class Supervisor:
         A failed reload keeps the last known-good config. That rule is the soul
         of this fix: a truncated file must never be allowed to replace a working
         configuration, no matter how many times we re-read it.
+
+        This is ALSO the self-heal path for a degraded bootstrap (DECISIONS §18):
+        a supervisor that started with no usable config carries `_cfg_stamp is
+        None`, so every tick re-reads, and the first load that succeeds boots the
+        whole instance set through `_apply_config` — no restart, no new code.
         """
         stamp = config_stamp()
+        # `stamp is None` = the file is absent/unreadable. Keep whatever we have
+        # (a deleted config must not tear down running engines) and, when we have
+        # nothing, simply wait — the absence IS the answer, so there is nothing
+        # to retry until the file shows up and the stamp stops being None.
         if stamp is None or stamp == self._cfg_stamp:
             return False
         from ..config import load as load_config
@@ -460,17 +526,21 @@ class Supervisor:
             # Deliberately do NOT advance the stamp: keep retrying every tick so
             # the moment the file becomes valid again we pick it up. Log once
             # per distinct reason so a permanently broken file can't flood the
-            # supervisor log.
-            reason = f"{type(exc).__name__}: {exc}"
-            if reason != self._cfg_error:
-                self._cfg_error = reason
-                print(f"  [config] changed but does NOT load — keeping the previous "
-                      f"config: {reason}", flush=True)
+            # supervisor log — and persist at the same moment, so the reason
+            # reaches supervisor.json without waiting for an unrelated change.
+            if self._record_config_fault(exc):
+                what = ("still unusable — running with NO engines"
+                        if self._degraded else
+                        "changed but does NOT load — keeping the previous config")
+                print(f"  [config] {what}: {type(exc).__name__}: {exc}", flush=True)
+                self._persist()
             return False
         self._cfg_stamp = stamp
-        if self._cfg_error is not None:
-            self._cfg_error = None
-            print("  [config] reloaded successfully", flush=True)
+        if self._config_error is not None:
+            self._config_error = None
+            print("  [config] reloaded successfully"
+                  + (" — starting engines" if self._degraded else ""), flush=True)
+        self._degraded = False
         return self._apply_config(new_cfg)
 
     def _apply_config(self, new_cfg: Config) -> bool:
@@ -547,9 +617,19 @@ class Supervisor:
             # Exit 0: under launchd, KeepAlive={SuccessfulExit: False} must not
             # respawn the loser of the lock race into an endless duel.
             return 0
-        if not self.instances:
+        if not self.instances and not self._degraded:
+            # A config that loads fine and enables nothing is a user decision,
+            # and exiting is the long-standing behaviour for it. Degraded is the
+            # opposite case — we could not read the config AT ALL — and there
+            # exiting is what hid the reason from everyone (DECISIONS §18).
             print("No enabled instances in config. Nothing to supervise.", file=sys.stderr)
             return 1
+        if self._degraded:
+            ce = self._config_error
+            print(f"Supervisor up with NO engines — {ce.kind}: {ce.message}", flush=True)
+            print(f"  Not exiting: re-reading {ce.path} every 5s; every enabled instance "
+                  f"starts by itself the moment it loads. `mynah status` and "
+                  f"`mynah doctor` print this same reason.", flush=True)
 
         reaped = _reap_orphan_engines(self.cfg)
         if reaped:
@@ -568,6 +648,12 @@ class Supervisor:
             self._boot(si)
             status = si.state.status
             print(f"  [{si.inst.role}] {si.inst.model} :{si.inst.port} -> {status}", flush=True)
+
+        # Unconditional: with zero instances nothing above wrote supervisor.json,
+        # and a supervisor whose state file never appears is indistinguishable
+        # from one that never started — which is exactly the failure this branch
+        # exists to end.
+        self._persist()
 
         # monitor loop
         while not self._stop:
@@ -814,5 +900,15 @@ def supervise() -> int:
     # tick notices the mismatch and reloads. Stamping afterwards would silently
     # bless a stale snapshot — which is precisely how 2026-08-18 happened.
     stamp = config_stamp()
-    cfg = load()
+    try:
+        cfg = load()
+    except (ConfigError, OSError, ValueError) as exc:
+        # ConfigError: empty document / no api_key. OSError: absent or
+        # unreadable (FileNotFoundError, PermissionError). ValueError:
+        # tomllib.TOMLDecodeError. Operationally these are one condition —
+        # "there is no config we can serve from" — and dying fixes none of them.
+        # Note the deliberately NARROW tuple: anything else escaping `load()` is
+        # a bug in us and must still crash loudly rather than be filed away as
+        # a config fault the user is expected to fix.
+        return Supervisor.degraded(exc).run_foreground()
     return Supervisor(cfg, cfg_stamp=stamp).run_foreground()

@@ -112,6 +112,39 @@ def _guarded(checks: list[Check], name: str, body) -> None:
         checks.append(Check(FAIL, name, f"check crashed: {type(exc).__name__}: {exc}"))
 
 
+def _service_config_fault_checks() -> list[Check]:
+    """What the RUNNING supervisor says about its own config, if anything.
+
+    Since 2026-08-20 a supervisor whose config.toml does not load stays alive
+    with zero engines instead of crash-looping (DECISIONS §18). That is far
+    better than dying, but it is invisible unless someone repeats it — and
+    doctor is where people look. Returns [] when there is no live supervisor or
+    it has no complaint.
+    """
+    try:
+        from .supervisor import state as sstate
+        from .supervisor.manager import _pid_command
+        st = sstate.read()
+        # Identity, not just existence: supervisor.json outlives a crash and its
+        # pid can be recycled (same rule as check_ports).
+        if st is None or st.config_error is None:
+            return []
+        if not (sstate.pid_alive(st.pid) and "_supervise" in _pid_command(st.pid)):
+            return []
+        ce = st.config_error
+        if ce.degraded:
+            return [Check(FAIL, "service",
+                          f"running (pid {st.pid}) with NO engines — {ce.kind}: {ce.message} "
+                          f"It re-reads the file every ~5s and starts the engines by "
+                          f"itself the moment it loads; nothing to restart.")]
+        return [Check(WARN, "service",
+                      f"running (pid {st.pid}) on the last known-good config — the file "
+                      f"on disk does NOT load: {ce.kind}: {ce.message} Engines are fine "
+                      f"until the next restart, which would come up with none.")]
+    except Exception:  # noqa: BLE001 — a diagnostic must never break the report
+        return []
+
+
 def run_checks() -> list[Check]:
     checks: list[Check] = []
 
@@ -157,10 +190,18 @@ def run_checks() -> list[Check]:
         # Already a full, actionable sentence ("config at … is empty or
         # truncated — run `mynah init --force`"); don't bury it behind a prefix.
         checks.append(Check(FAIL, "config", str(exc)))
+        checks.extend(_service_config_fault_checks())
         return checks
     except Exception as exc:  # noqa: BLE001 — a corrupt config must not traceback
         checks.append(Check(FAIL, "config", f"config does not load: {exc}"))
+        checks.extend(_service_config_fault_checks())
         return checks
+
+    # The running supervisor may know something this process does not: its
+    # config went bad AFTER it booted, so it is still serving from the last
+    # known-good copy. Nothing is broken yet, but the next restart would come up
+    # with no engines — say so while it is still cheap to fix.
+    checks.extend(_service_config_fault_checks())
 
     hf = cfg.hf_home()
     missing_bytes = [0]          # list so the closures below can accumulate into it
