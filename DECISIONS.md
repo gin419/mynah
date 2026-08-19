@@ -311,10 +311,12 @@
 - **"坏配置绝不顶替好配置"是这次修复的灵魂**。重载失败时保留上一份已知良好的内存配置,
   并且**故意不推进 stamp**,于是每个 tick 都重试,文件一修好就自动接上。这条规则让第 2 条
   (拒绝哑配置)从"可能把服务锁死"变成"可能让服务多等 5 秒"。
-- **`_supervise` 遇到坏配置故意返回非零**:launchd agent 是 `KeepAlive={SuccessfulExit:
-  False}`,约每 10s 重试一次。于是登录期的写入竞态变成"自愈重试",而不是冻结 39 小时的
-  坏快照。代价是配置**永久**损坏时会一直重试 —— 与仓里既有的"没有 enabled 实例就 return 1"
-  同一套语义,可接受。
+- ~~**`_supervise` 遇到坏配置故意返回非零**~~:**已于 2026-08-20 推翻,见 §18。**
+  当时的理由是:launchd agent 是 `KeepAlive={SuccessfulExit: False}`,约每 10s 重试一次,
+  于是登录期的写入竞态变成"自愈重试"。这条推理只看了**进程**,没看**用户**:进程在写
+  `run/supervisor.json` 之前就死了,而那是 app 唯一的后台状态来源。"代价是永久损坏时
+  一直重试"被写成可接受,实际代价是**用户永远看着转圈,一个字的原因都看不到** ——
+  与本节最后那条教训("降级必须留下痕迹")自相矛盾。
 - **跨仓契约:不引入新的 `status` 取值(慎重决定)**。`run/supervisor.json` 是 app 读的
   契约。查过 `~/Repo/mynah-app/Sources`(只读):Swift 侧 `SupervisorState.Instance.status`
   是 `let status: String`,**解码**上对未知值宽容;但**行为**上不宽容 ——
@@ -332,3 +334,73 @@
   宽容解析、默认值回落、空 key 视作合法、非 200 一律重启 —— 而这些优雅降级叠在一起,
   把"配置没了"这个本该一秒诊断出来的事实,变成了 39 小时的沉默。**降级必须留下痕迹**:
   当一个组件用默认值补上了它没读到的东西时,那件事本身就是要报出来的信息。
+
+## 18. 桌面软件永不放弃,但要退避、要出声 —— 配置坏掉时 supervisor 降级不退出(2026-08-20)
+
+- **§17 第 5 条的直接后果,也是对它的自我推翻**。之前:开机配置坏 → `cmd_supervise`
+  捕获 `ConfigError` → 打印 → `return 1` → launchd(`KeepAlive={SuccessfulExit:False}`,
+  没设 `ThrottleInterval`,即默认 10 秒下限)拉起 → 又坏 → 又退,无限循环。
+  **问题不在循环本身,在于进程每次都死在写 `run/supervisor.json` 之前** —— app 靠读
+  这个文件判断后台状态,读不到就一直显示"引擎启动中 —— 马上就好"。于是**配置坏掉时
+  用户看到的是永远转圈,零原因**。这与 §17 结尾"降级必须留下痕迹"完全对立,也与
+  §17 里否决"新增 status 取值"的理由是同一个:任何让 app 显示不出原因的设计都是错的。
+- **改成 Envoy / kubelet 那一派:不退出,起一个空壳**。`supervise()` 在 bootstrap 期
+  `load()` 失败时不再 `return 1`,而是 `Supervisor.degraded(exc)` —— 零实例、正常
+  monitor 循环、照常持有单例 flock、**照常写 `run/supervisor.json`**,并在里面登记
+  真实原因。CLI 立刻受益(`mynah status` 不再没打印一行就 exit 2;`mynah doctor` 多一
+  条 `service` 行);诊断包因为是原样拷贝这个文件,也立刻带上原因。
+- **为什么不选 systemd 那派("试 N 次就躺平")**。systemd 的 `StartLimitBurst` 是给
+  **服务器机群**设计的:一台机器躺平了有监控、有 oncall、有另外九台顶着。桌面软件没有
+  这三样中的任何一样 —— 躺平之后没人会来看,用户只知道"听写坏了"。而这里的故障是
+  **本质可自愈**的(用户改一下文件就好了),放弃重试等于把一个 5 秒的问题变成永久的。
+  同理也不选"指数退避到几小时":退避的价值是保护**被调用方**,而重读一个本地文件既不
+  打扰任何人也不耗电,退避只会让恢复变慢。所以选择是**恒定 5 秒重读 + 恒定发声**:
+  永不放弃,但每个 tick 只做一次 stat(见下),同一个原因只记一次日志。
+- **"退避"退在哪里 —— 三道闸门,都是复用 §17 已有的机制,没有新增轮询**:
+  1. 沿用既有 5s tick,不引入更快的循环;
+  2. `config_stamp()` 返回 None(文件根本不存在)时**连解析都不做** —— 不存在本身
+     就是答案,没什么可重试的,文件一出现 stamp 就不再是 None;
+  3. 降级态刻意持有 `_cfg_stamp = None`(而不是坏文件的 stamp)。不变量:
+     **`_cfg_stamp is None` ⟺ 手上没有一份可信的配置**。于是每个 tick 都真的重读,
+     不会因为"修复后的文件恰好 mtime 没变大"(从备份还原会重置 mtime)而永远错过。
+  日志与状态文件的写入都走 `_record_config_fault()` 的去重:原因不变就不打印、不重写,
+  于是"永久坏配置"既不刷屏也不每 5 秒 rewrite 一次 supervisor.json。
+- **自愈完全复用 `reload_config_if_changed()` / `_apply_config()`,一行新的启停逻辑都
+  没有**。降级 Supervisor 就是一个 `Config()`(零实例)的普通 Supervisor;配置修好后
+  `_apply_config` 走的是"config 新增了 role"那条既有分支,把实例挂成 `status="stopped"`,
+  由同一个 `_tick` 在本轮启动。这是这次改动最好的信号:**如果自愈需要新机制,说明抽象
+  错了**。
+- **`degraded` 是派生的,不是存的**。`SupervisorState.config_error.degraded` 在
+  `_snapshot()` 里从 `self._degraded` 现算。因为实例集会变(配置修好、control.json
+  卸载模型),存一个可能过期的 flag 恰好就是本分支在反对的那种"安静的谎"。
+- **边界:配置**能**读、但一个实例都没 enable,仍然 `return 1`(维持原状)**。
+  "我把模型全关了"是用户的决定,不是故障;把它和"我根本读不到配置"混成一种状态,
+  会让一个刻意的 opt-out 看起来像坏了。(顺带记下:这条路径今天同样会被 launchd
+  每 10s 拉起一次 —— 同一类空转,但语义不同,要不要一起改由 Gin 定。)
+- **降级只包住 `load()`,不包住别的**。`supervise()` 里捕获的是明确的
+  `(ConfigError, OSError, ValueError)` 三元组(空/缺 key、文件不存在或没权限、TOML 语法
+  错),其余异常照旧向上抛。`_supervise` 在真正致命的错误上仍可非零退出 ——
+  降级模式不是"吞掉一切异常"的许可证。
+- **跨仓契约:加字段安全,今天却还没人读(这是本条最重要的遗留)**。只读查过
+  `~/Repo/mynah-app/Sources`:`SupervisorState.load()` 是裸 `JSONDecoder` + `try?`,
+  自定义 `init(from:)` 按名取键、从不枚举 `allKeys`,全仓没有 `keyDecodingStrategy` /
+  `AnyCodable` / supervisor.json 的契约 fixture,也没有任何地方回写这个文件
+  (诊断包是**逐字节拷贝**)。铁证:后端一直在写 `child_pid`,Swift 侧的 `CodingKeys`
+  从来没有它 —— 未知键在生产里已经被安静忽略很久了。所以**加顶层字段安全,改名/删除
+  字段致命**(除 `started_at` 外全是非可选解码,少一个键整份文件解码失败,
+  `try?` 变 nil,全 app 一起读成"supervisor 从没跑过")。**但是**:app 今天没有任何
+  一处读 `config_error`,而且**没有任何状态能表达"supervisor 活着、零引擎"** ——
+  首跑期 `SetupStatus.activity` 会走到 `.starting` 一直转圈,首跑之后引擎行显示"离线",
+  Settings 的服务行还会显示绿灯 `运行中 · pid N`(pid 活着就算数)。也就是说,后端这
+  一步把"用户看不到原因"从**永久**降到了**一条 app 侧工单的距离**,但还没消灭它。
+  → **待办(app 仓,需 Gin 排期)**:读 `supervisor.json.config_error`,`degraded` 为真
+  时把服务行从绿灯改成故障、显示 `message`、并给一个"重新检测"的出口。
+- **刻意没做:伪造一条实例记录**。往 `instances` 里塞一条
+  `role="dictation", status="failed", last_error=<原因>` 能让**今天的 app** 立刻显示原因
+  (`conclusiveDictationFailure` 会命中)。没做,因为配置根本读不出来时我们并不知道用户
+  配了哪些实例、哪个端口 —— 那是编造一份状态。用一条谎话去修"沉默"这个病,和这次事故
+  的根因是同一种。留作 Gin 拍板项。
+- **教训**:`return 1` 从来不是"报告了失败",只是"停止了工作"。**一个报不出自己为什么
+  失败的组件,和一个安静地用默认值兜底的组件,对用户是同一件事** —— 都是沉默。所以
+  失败路径必须先保证"能出声"(状态文件、CLI、日志),再谈退不退出;能出声之后,退出
+  这个选项往往就不再需要了。

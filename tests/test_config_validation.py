@@ -185,12 +185,26 @@ def test_models_report_survives_a_truncated_config(tmp_home):
     assert all(m["required"] is False for m in report["models"])  # no cfg → nothing required
 
 
-def test_supervise_exits_nonzero_without_a_traceback(tmp_home, capsys):
-    """launchd KeepAlive={SuccessfulExit: False} retries us ~every 10s, so a
-    login-time race self-heals instead of freezing a bad snapshot for 39h."""
-    from mynah import cli
+def test_supervise_does_not_die_on_a_truncated_config(tmp_home, monkeypatch):
+    """SUPERSEDES `test_supervise_exits_nonzero_without_a_traceback` (2026-08-20).
+
+    That test pinned `rc == 1`, i.e. exit and let launchd respawn us every ~10s.
+    It self-healed a login-time race, but at the cost of dying BEFORE writing
+    run/supervisor.json — so a permanently bad config gave the app nothing to
+    read and the user an eternal spinner with no reason. The supervisor now
+    stays up with zero engines and publishes the reason instead; see
+    DECISIONS §18 and tests/test_supervisor_degraded_boot.py for the full
+    contract. All that is asserted here is what this file is about: the failure
+    reaches the entrypoint as a sentence, never a traceback.
+    """
+    from mynah.supervisor import manager
+    from mynah.supervisor.manager import Supervisor
 
     _write("")
-    rc = cli.cmd_supervise(Namespace())
-    assert rc == 1
-    assert "empty or truncated" in capsys.readouterr().err
+    seen = {}
+    monkeypatch.setattr(Supervisor, "run_foreground",
+                        lambda self: seen.setdefault("sup", self) and 0)
+    assert manager.supervise() == 0          # did NOT exit non-zero
+    sup = seen["sup"]
+    assert sup.instances == []               # …and brought up nothing
+    assert "empty or truncated" in sup._config_error.message

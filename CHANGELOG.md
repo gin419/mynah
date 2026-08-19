@@ -7,9 +7,26 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 Empty-config outage (2026-08-18 → 08-20). One truncated `~/.mynah/config.toml`
 read at the wrong millisecond silenced dictation for 39 hours, and every layer
-that should have caught it instead helped hide it. All five links are closed.
+that should have caught it instead helped hide it. All six links are closed.
 
 ### Fixed
+- **A bad config killed the supervisor before it could say so** — `_supervise`
+  caught `ConfigError` and exited 1; launchd's `KeepAlive={SuccessfulExit:
+  False}` respawned it ~10s later, and it died again, forever. Every one of
+  those deaths happened *before* `run/supervisor.json` was written — and that
+  file is the only thing the app reads to learn what the backend is doing, so
+  the user got a permanent "Engine starting — almost there" spinner and not one
+  word of explanation. The supervisor now stays up **degraded** instead: zero
+  engines, plus a new top-level `config_error` object in `run/supervisor.json`
+  carrying the file path, the error class, a full actionable sentence, when the
+  fault started, and whether it is currently stopping every engine. The
+  existing mtime-reload machinery is the cure — repair `config.toml` and every
+  enabled instance boots on the next monitor tick (~5s), with no restart of
+  anything and no new start/stop code path. A permanently broken config neither
+  busy-loops nor floods the log (one line per distinct reason); a config that
+  is merely *absent* is not even parsed until it appears. A config that loads
+  and simply enables nothing keeps its long-standing `return 1` — that is a
+  user decision, not a fault.
 - **`config.toml` was written non-atomically** — `init`, `instance
   enable/disable` and `rotate-key` all used `Path.write_text`, i.e. truncate to
   zero bytes and only then write. At login the app and the launchd supervisor
@@ -57,6 +74,20 @@ that should have caught it instead helped hide it. All five links are closed.
   unhealthiness (no answer, 404, 5xx) still force-restarts exactly as before.
 
 ### Changed
+- **`mynah status` and `mynah doctor` report a degraded service** — `status` no
+  longer exits before printing a line when the config is unusable; it names the
+  supervisor's own recorded reason, the file, and the fact that no restart is
+  needed. `doctor` gains a `service` row: FAIL when the running supervisor has
+  no engines, WARN when it is still serving from the last known-good config
+  while the file on disk is broken (i.e. the *next* restart would come up
+  empty). Both read `run/supervisor.json`, so they describe the service rather
+  than re-deriving from a config the service may not have read yet.
+- **`run/supervisor.json` gains a top-level `config_error`** (null when the
+  config is fine). Verified read-only against the app's Swift decoder: it is a
+  bare `JSONDecoder` whose custom `init(from:)` reads named keys and ignores
+  unknown ones, and nothing in the app re-serializes the file — so adding a
+  field is safe. **Nothing in the app reads it yet**; today an app-side ticket
+  is needed before this reaches the menu bar (see DECISIONS §18).
 - **`mynah status` distinguishes `AUTH` from `DOWN`**, and `mynah doctor`'s port
   row says "engine running but rejects the config's api_key" instead of
   mislabelling it "in use by another process".
