@@ -3,6 +3,35 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **The orphan reaper could kill ANOTHER Mynah instance's engines** — at
+  startup the supervisor sweeps the machine for leftover engine processes
+  (`pgrep -f "mynah\.(_engine_serve|diarize_serve|relay|_llm_serve)"`) and
+  SIGKILLs the matches. The identity check before each kill only proved "this
+  is *a* Mynah engine", never "this is *mine*", so a second instance on the
+  same machine — a dev checkout, a test run, another `MYNAH_HOME` — reaped the
+  live one. On 2026-08-20 that killed a working desktop session's dictation,
+  meeting and Enhance engines (exit code `-9`).
+  A kill now also requires **proof of ownership**, as the union of independent
+  proofs: the pid is a `child_pid` in *our* `run/supervisor.json`, **or** its
+  argv binds a port *our* config owns (`--port` / relay `--listen` /
+  `--upstream`), **or** its environment carries *our* `$MYNAH_HOME`. A stamp
+  naming a *different* home vetoes the kill outright, even when the ports
+  collide. Everything else is left alone and logged: sparing an orphan costs a
+  port conflict, which the pre-spawn gate already reports in plain words, while
+  killing a stranger costs silent data loss.
+
+### Added
+- **Engine children are born with an instance stamp** — `$MYNAH_HOME` is now
+  written into every engine and relay subprocess's environment (previously only
+  `HF_HOME` was), so the reaper can tell its own children from another
+  instance's. The union above keeps upgrades safe: orphans spawned by earlier
+  versions carry no stamp and are still reclaimable by their port, so an
+  upgrade never strands an unkillable process on a port the new supervisor
+  needs.
+
 ## [0.1.1] - 2026-07-19
 
 Fresh-account fixes — a first external tester (China network, brand-new macOS
