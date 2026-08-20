@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -50,6 +51,53 @@ def _is_engine_process(pid: int) -> bool:
     return _is_engine_command(_pid_command(pid))
 
 
+# Port flags every process we may spawn carries: the engines and the legacy raw
+# `mlx_lm server` take --port; the relay takes --listen (the public port) and
+# --upstream (the engine port behind it).
+_PORT_FLAGS = ("--port", "--listen", "--upstream")
+
+# Explicit non-digit boundary instead of \b, matching the discipline the legacy
+# pgrep pattern below had to adopt (macOS pgrep's POSIX ERE reads \b as a
+# literal "b"). Keeping ONE boundary style across both matchers means "--port
+# 8765" can never be read out of "--port 87650" in either place. The prefix is
+# likewise anchored on a flag terminator so "--listen-host 127.0.0.1" and
+# "--upstream-host 127.0.0.1" contribute no port.
+_PORT_RE = re.compile(r"(?:" + "|".join(_PORT_FLAGS) + r")[= ](\d+)(?:[^0-9]|$)")
+
+
+def _argv_ports(cmd: str) -> set[int]:
+    """Every port number an engine command line asks to bind or forward to."""
+    return {int(m) for m in _PORT_RE.findall(cmd)}
+
+
+def _our_ports(cfg: Config | None) -> set[int]:
+    """Every TCP port an instance in OUR config would bind: the public port plus
+    the internal port a relayed instance's engine hides on.
+
+    Deliberately NOT limited to enabled instances — an engine we spawned before
+    the user disabled that role is still ours to clean up, and a role can be
+    unloaded at runtime (control.json) while staying enabled in config.
+    """
+    ports: set[int] = set()
+    for inst in (cfg.instances if cfg else []):
+        ports.add(inst.port)
+        ports.add(inst.engine_port)
+    return ports
+
+
+def _pgrep(pattern: str) -> set[int]:
+    """Pids whose full command line matches an ERE (empty when pgrep is unusable).
+
+    Single seam for every sweep so the matching quirks (and the tests' mocks)
+    live in one place. NB: macOS pgrep speaks POSIX ERE — no \b, no lookaround.
+    """
+    try:
+        out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True)
+    except Exception:  # noqa: BLE001 — pgrep being unavailable must not block boot
+        return set()
+    return {int(t) for t in out.stdout.split() if t.isdigit()}
+
+
 def _pid_command(pid: int) -> str:
     try:
         out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
@@ -57,6 +105,51 @@ def _pid_command(pid: int) -> str:
         return out.stdout.strip()
     except Exception:  # noqa: BLE001 — identification is best-effort
         return ""
+
+
+def _pid_environ(pid: int) -> str:
+    """`ps -E` dump (argv followed by the environment) for a pid, "" when
+    unreadable.
+
+    macOS shows the environment of processes owned by the SAME user, which is
+    exactly our case (supervisor and engines share Gin's uid); anything else —
+    another user's process, a vanished pid, no ps — yields "" and therefore no
+    evidence either way. `-ww` disables ps's terminal-width truncation, which
+    would otherwise cut the environment short and turn a present stamp into an
+    absent one. Kept separate from `_pid_command` on purpose: port parsing must
+    see argv ONLY, or an env var whose value contains "--port 8765" would forge
+    an ownership proof.
+    """
+    try:
+        out = subprocess.run(["ps", "-Eww", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True, timeout=5)
+        return out.stdout.strip()
+    except Exception:  # noqa: BLE001 — identification is best-effort
+        return ""
+
+
+def _home_stamp(pid: int, home: str) -> str:
+    """Whose Mynah instance does this pid say it belongs to?
+
+    Returns "ours" | "other" | "unknown". "unknown" covers both an unreadable
+    environment AND a child of a version that predates the stamp — the two are
+    indistinguishable from outside, and both must stay killable through other
+    evidence, or upgrading would leave every pre-upgrade orphan immortal and
+    permanently wedge the port it holds.
+
+    Matching is anchored on OUR exact value rather than parsed into a token,
+    because a home path may contain spaces; the value must then be followed by
+    the start of another `VAR=` (or the end of the dump) so a longer foreign
+    home cannot masquerade as a prefix match of ours.
+    """
+    dump = _pid_environ(pid)
+    var = paths.home_env_var()
+    if not dump or f"{var}=" not in dump:
+        return "unknown"
+    if re.search(rf"(?:^|\s){re.escape(var)}={re.escape(home)}"
+                 rf"(?=\s+[A-Za-z_][A-Za-z0-9_]*=|\s*$)", dump):
+        return "ours"
+    return "other"
 
 
 def _port_bound(port: int, host: str = "127.0.0.1") -> bool:
@@ -159,48 +252,89 @@ def _reap_orphan_engines(cfg: Config | None = None) -> int:
     """Kill stray engine processes left over from a previously crashed supervisor.
 
     Only relevant at startup: a clean supervisor exit already stops its engines,
-    so any engine child alive when we boot is an orphan holding a port. Three
-    passes, most precise first:
-      1. the recorded child_pids from the previous supervisor.json (catches
-         children whose command line no pattern matches), identity-checked via
-         `ps` so a recycled pid never kills an innocent process;
-      2. a pgrep sweep for our own serve modules;
-      3. legacy raw `mlx_lm server` orphans on OUR configured ports (spawned by
-         versions before the `mynah._llm_serve` wrapper — invisible to pass 2).
-    """
-    victims: set[int] = set()
+    so any engine child alive when we boot is an orphan holding a port.
 
+    TWO questions must both answer "yes" before anything dies:
+
+      A. *Is this a Mynah engine at all?*  `_is_engine_command` (module marker
+         plus a python argv[0]), re-checked from `ps` at kill time for every
+         candidate, so a recycled pid or a coincidental pgrep substring hit can
+         never be SIGKILLed.
+      B. *Is this engine MINE?*  A marker match proves only that SOMEBODY's
+         Mynah engine is running — it matches a second instance on the same
+         machine just as well (a dev checkout, a test run, another MYNAH_HOME).
+         On 2026-08-20 that gap let an unmocked test's reaper SIGKILL the live
+         desktop instance's three engines (exit -9) while they were in use.
+
+    Ownership (B) is the UNION of independent proofs, never one gate:
+      1. recorded — the pid is a child_pid in OUR run/supervisor.json;
+      2. port     — the pid's argv binds a port OUR config owns;
+      3. stamp    — the pid's environment carries OUR $MYNAH_HOME.
+    A union is required in every direction. Dropping (1) strands children whose
+    command line no pattern matches. Dropping (2) strands the orphans of a
+    version that predates the stamp: they carry no $MYNAH_HOME, so a
+    stamp-only gate would make every pre-upgrade orphan immortal and wedge the
+    port it holds forever. Dropping (3) strands a child of ours on a port we
+    have since edited out of the config.
+
+    On top of the union sits one VETO: a stamp naming a DIFFERENT home is
+    positive proof the process belongs to another instance, so it is spared
+    even when its ports collide with ours. That is the direction this whole
+    function leans — sparing an orphan costs a port conflict, which the
+    pre-spawn gate already reports in plain words (2026-08-09), while killing a
+    stranger costs silent data loss. So an unreadable environment grants no
+    proof AND casts no veto: it simply is not evidence.
+    """
+    # Pass 1: the recorded child_pids of the previous supervisor generation —
+    # the only proof that survives a child whose command line matches nothing.
+    recorded: set[int] = set()
     prior = state_mod.read()
     if prior is not None:
         for inst in prior.instances:
             pid = inst.child_pid
             if pid and state_mod.pid_alive(pid):
-                victims.add(pid)
+                recorded.add(pid)
 
-    try:
-        out = subprocess.run(
-            ["pgrep", "-f", r"mynah\.(_engine_serve|diarize_serve|relay|_llm_serve)"],
-            capture_output=True, text=True)
-        victims.update(int(t) for t in out.stdout.split() if t.isdigit())
-    except Exception:  # noqa: BLE001 — pgrep being unavailable must not block boot
-        pass
+    # Pass 2: every Mynah serve module ANYWHERE on this machine. Machine-wide
+    # by necessity (an orphan's parent is long gone, so there is no process
+    # tree to walk); ownership is decided per-pid below, never by this sweep.
+    swept = _pgrep(r"mynah\.(_engine_serve|diarize_serve|relay|_llm_serve)")
 
+    # Pass 3: legacy raw `mlx_lm server` orphans on OUR configured ports
+    # (spawned by versions predating the `mynah._llm_serve` wrapper, so pass 2
+    # cannot see them). Scoped to our ports by construction — that IS the
+    # ownership proof, which is why this pass needed no widening.
+    legacy: set[int] = set()
     for inst in (cfg.enabled_instances() if cfg else []):
-        try:
-            # ([^0-9]|$) as the number boundary: macOS pgrep's POSIX ERE has
-            # no \b (it matches a literal "b" — verified), which silently
-            # turned this whole pass into dead code.
-            out = subprocess.run(
-                ["pgrep", "-f", rf"mlx_lm server.*--port {inst.engine_port}([^0-9]|$)"],
-                capture_output=True, text=True)
-            victims.update(int(t) for t in out.stdout.split() if t.isdigit())
-        except Exception:  # noqa: BLE001
-            pass
+        # ([^0-9]|$) as the number boundary: macOS pgrep's POSIX ERE has
+        # no \b (it matches a literal "b" — verified), which silently
+        # turned this whole pass into dead code.
+        legacy |= _pgrep(rf"mlx_lm server.*--port {inst.engine_port}([^0-9]|$)")
 
-    victims.discard(os.getpid())
-    # Identity check AT KILL TIME for every victim — pgrep's substring match
-    # alone must never SIGKILL a process that isn't provably one of ours.
-    return sum(1 for pid in victims if _is_engine_process(pid) and _kill_pid(pid))
+    our_ports = _our_ports(cfg)
+    home = str(paths.home())
+    candidates = (recorded | swept | legacy) - {os.getpid()}
+
+    killed = 0
+    for pid in sorted(candidates):
+        cmd = _pid_command(pid)
+        if not _is_engine_command(cmd):
+            continue
+        stamp = _home_stamp(pid, home)
+        if stamp == "other":
+            reason = "stamped for another MYNAH_HOME"
+        elif (pid in recorded or pid in legacy or stamp == "ours"
+                or (our_ports & _argv_ports(cmd))):
+            if _kill_pid(pid):
+                killed += 1
+            continue
+        else:
+            reason = (f"argv ports {sorted(_argv_ports(cmd)) or 'unknown'} "
+                      f"are not ours {sorted(our_ports) or 'unknown'}, no stamp")
+        # A Mynah engine that is not provably ours to kill. Say so: silence
+        # here is what made the 2026-08-20 cross-instance kill invisible.
+        print(f"  leaving engine pid {pid} alone — {reason}", flush=True)
+    return killed
 
 
 def config_stamp() -> tuple | None:
