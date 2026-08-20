@@ -112,6 +112,56 @@ def _guarded(checks: list[Check], name: str, body) -> None:
         checks.append(Check(FAIL, name, f"check crashed: {type(exc).__name__}: {exc}"))
 
 
+def _live_supervisor_state():
+    """run/supervisor.json — but only if the pid in it IS our supervisor.
+
+    Identity, not mere existence: the file outlives a crash and its pid gets
+    recycled by unrelated processes (same rule as `check_ports`), and quoting a
+    dead supervisor's old account sends the reader chasing a ghost. Returns None
+    when there is no live supervisor to quote.
+    """
+    from .supervisor import state as sstate
+    from .supervisor.manager import _pid_command
+    st = sstate.read()
+    if st is None or not (sstate.pid_alive(st.pid) and "_supervise" in _pid_command(st.pid)):
+        return None
+    return st
+
+
+def _standby_checks(cfg: config_mod.Config) -> list[Check]:
+    """"No instance is enabled" — reported, and reported at PASS level.
+
+    Both halves are deliberate (DECISIONS §19).
+
+    Reported, because with nothing enabled `check_ports` and `check_models`
+    iterate an empty `enabled_instances()` and emit no rows at all: the report
+    would come back all-green with no mention that nothing is serving, which
+    reads as "everything is running". Said plainly, it is a one-line answer to
+    "why is dictation doing nothing".
+
+    At PASS, because of this file's house rule: amber means "this needs your
+    attention", and a user who switched every engine off needs nothing. This is
+    the same distinction the supervisor draws in state — a `config_error` is a
+    fault and gets FAIL/WARN above; `standby` is a setting and gets this.
+    """
+    if cfg.enabled_instances():
+        return []
+    try:
+        from .supervisor import state as sstate
+        st = _live_supervisor_state()
+        sb = (st.standby if st is not None else None) \
+            or sstate.standby_for_config(str(paths.config_path()))
+        detail = sb.message
+        if st is not None:
+            # Worth naming: "no engines" plus a live pid is confusing until you
+            # know the process is up ON PURPOSE, holding the fort for the moment
+            # the user re-enables something.
+            detail = f"supervisor up (pid {st.pid}) and standing by — {detail}"
+        return [Check(PASS, "engines", detail)]
+    except Exception:  # noqa: BLE001 — a diagnostic must never break the report
+        return []
+
+
 def _service_config_fault_checks() -> list[Check]:
     """What the RUNNING supervisor says about its own config, if anything.
 
@@ -122,14 +172,8 @@ def _service_config_fault_checks() -> list[Check]:
     it has no complaint.
     """
     try:
-        from .supervisor import state as sstate
-        from .supervisor.manager import _pid_command
-        st = sstate.read()
-        # Identity, not just existence: supervisor.json outlives a crash and its
-        # pid can be recycled (same rule as check_ports).
+        st = _live_supervisor_state()
         if st is None or st.config_error is None:
-            return []
-        if not (sstate.pid_alive(st.pid) and "_supervise" in _pid_command(st.pid)):
             return []
         ce = st.config_error
         if ce.degraded:
@@ -137,10 +181,17 @@ def _service_config_fault_checks() -> list[Check]:
                           f"running (pid {st.pid}) with NO engines — {ce.kind}: {ce.message} "
                           f"It re-reads the file every ~5s and starts the engines by "
                           f"itself the moment it loads; nothing to restart.")]
+        # The "and nothing is enabled" variant became reachable on 2026-08-20
+        # (DECISIONS §19): a supervisor standing by with zero engines can watch
+        # its config file break under it, and telling that user "engines are
+        # fine" would be describing engines it does not have.
+        consequence = ("Engines are fine until the next restart, which would come up "
+                       "with none." if st.instances else
+                       "No engine is affected — none are enabled — but a restart would "
+                       "come up unable to read the file at all.")
         return [Check(WARN, "service",
                       f"running (pid {st.pid}) on the last known-good config — the file "
-                      f"on disk does NOT load: {ce.kind}: {ce.message} Engines are fine "
-                      f"until the next restart, which would come up with none.")]
+                      f"on disk does NOT load: {ce.kind}: {ce.message} {consequence}")]
     except Exception:  # noqa: BLE001 — a diagnostic must never break the report
         return []
 
@@ -202,6 +253,9 @@ def run_checks() -> list[Check]:
     # known-good copy. Nothing is broken yet, but the next restart would come up
     # with no engines — say so while it is still cheap to fix.
     checks.extend(_service_config_fault_checks())
+    # And the config may enable nothing at all, in which case every row below is
+    # silently skipped and this is the only one that will mention it.
+    checks.extend(_standby_checks(cfg))
 
     hf = cfg.hf_home()
     missing_bytes = [0]          # list so the closures below can accumulate into it

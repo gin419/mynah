@@ -321,11 +321,17 @@ def test_run_foreground_stays_alive_and_publishes_before_it_waits(tmp_home, monk
     assert "NO engines" in out and "Not exiting" in out
 
 
-def test_a_valid_config_with_nothing_enabled_still_exits(tmp_home, monkeypatch):
-    """Scope guard. "I turned everything off" is a user decision and keeps its
-    long-standing `return 1`; degraded mode is only for "I could not read the
-    config AT ALL". Conflating them would make a deliberate opt-out look like a
-    fault."""
+def test_a_valid_config_with_nothing_enabled_is_standby_not_degraded(tmp_home):
+    """Scope guard — rewritten 2026-08-20, when that path stopped exiting too.
+
+    It used to pin `return 1` for "I turned everything off". DECISIONS §19
+    overturned the exit (same launchd respawn loop, same missing state file),
+    but NOT the distinction this test exists for: degraded means "we could not
+    read the config AT ALL" and is a fault; a config that reads fine and enables
+    nothing is a setting. They must never be the same record — writing a
+    deliberate opt-out into `config_error` would report the user's own choice
+    back to them as a breakage. Full coverage: tests/test_supervisor_standby.py.
+    """
     from mynah import config
 
     config.init()
@@ -333,8 +339,11 @@ def test_a_valid_config_with_nothing_enabled_still_exits(tmp_home, monkeypatch):
     for inst in cfg.instances:
         inst.enabled = False
     sup = Supervisor(cfg)
-    monkeypatch.setattr(manager, "_reap_orphan_engines", lambda cfg=None: 0)
-    assert sup.run_foreground() == 1
+    assert sup.instances == []          # zero engines, like a degraded boot…
+    assert sup._degraded is False       # …but for the opposite reason
+    st = sup._snapshot()
+    assert st.config_error is None      # nothing is wrong with the config
+    assert st.standby is not None and st.standby.reason == "no_enabled_instances"
 
 
 # ------------------------------------------------------------------- the CLI says it
