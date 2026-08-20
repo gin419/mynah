@@ -1,7 +1,7 @@
 """Backend registry."""
 from __future__ import annotations
 
-from .base import AsrBackend, ServeSpec, Transcript  # noqa: F401
+from .base import AsrBackend, Health, ServeSpec, Transcript  # noqa: F401
 from .qwen3_mlx import Qwen3MlxBackend
 from .mlxlm import MlxLmBackend
 

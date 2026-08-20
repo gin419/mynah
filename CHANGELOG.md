@@ -3,6 +3,130 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+Empty-config outage (2026-08-18 → 08-20). One truncated `~/.mynah/config.toml`
+read at the wrong millisecond silenced dictation for 39 hours, and every layer
+that should have caught it instead helped hide it. All six links are closed —
+plus the last remaining self-exit the audit turned up on the way out.
+
+### Fixed
+- **A bad config killed the supervisor before it could say so** — `_supervise`
+  caught `ConfigError` and exited 1; launchd's `KeepAlive={SuccessfulExit:
+  False}` respawned it ~10s later, and it died again, forever. Every one of
+  those deaths happened *before* `run/supervisor.json` was written — and that
+  file is the only thing the app reads to learn what the backend is doing, so
+  the user got a permanent "Engine starting — almost there" spinner and not one
+  word of explanation. The supervisor now stays up **degraded** instead: zero
+  engines, plus a new top-level `config_error` object in `run/supervisor.json`
+  carrying the file path, the error class, a full actionable sentence, when the
+  fault started, and whether it is currently stopping every engine. The
+  existing mtime-reload machinery is the cure — repair `config.toml` and every
+  enabled instance boots on the next monitor tick (~5s), with no restart of
+  anything and no new start/stop code path. A permanently broken config neither
+  busy-loops nor floods the log (one line per distinct reason); a config that
+  is merely *absent* is not even parsed until it appears.
+- **A config that enabled nothing killed the supervisor too** — the same
+  `run_foreground` also ended in `return 1` when the config loaded fine but
+  every `[[instances]]` block was `enabled = false`. Switching all the engines
+  off is a perfectly legitimate choice, and it produced the identical launchd
+  respawn loop and the identical spinner: dead before `run/supervisor.json` was
+  written, so the app could not tell "deliberately idle" from "never started".
+  The service now **stands by** instead — alive, zero engines, and re-enabling
+  an instance boots it on the next tick with no restart. Because this is a
+  setting and not a fault, it is published as a **separate** top-level
+  `standby` record (`reason` / `path` / `message` / `since`) rather than as a
+  `config_error`: writing a user's own choice into a field named "error" would
+  make every reader report it as a breakage. `standby` and a *degraded*
+  `config_error` are mutually exclusive by construction (a config we could not
+  read says nothing about what the user wanted), and `standby` is derived on
+  every snapshot so it can never go stale. The runtime unload channel
+  (`run/control.json`,
+  `mynah models unload`, the app's stop button) is deliberately NOT this path —
+  those roles stay configured and simply read `status: "stopped"`.
+- **`config.toml` was written non-atomically** — `init`, `instance
+  enable/disable` and `rotate-key` all used `Path.write_text`, i.e. truncate to
+  zero bytes and only then write. At login the app and the launchd supervisor
+  start together, and the supervisor's one-shot `config.load()` landed inside
+  that window. New `paths.atomic_write_text()` (temp file in the same directory
+  → `fsync` → `chmod` → `os.replace`, with the temp file cleaned up on failure)
+  is now used by all three; readers only ever see the complete old or the
+  complete new file, and the api key is never briefly world-readable.
+  `supervisor/control.py` reuses the same helper instead of its own copy.
+- **`config.load()` accepted a config that said nothing** — an empty document
+  silently produced `api_key = ""` plus the default instance set (in which
+  `meeting` is disabled, so :8766 vanished for 39 hours too). `load()` now
+  raises the new `config.ConfigError` for an empty document or a
+  missing/blank `[server].api_key`, naming the file and the remedy. Partial
+  configs stay as tolerant as before — a valid `[server]` with no
+  `[[instances]]` still falls back to `default_instances()`. Every CLI path
+  (`status`, `init`, `rotate-key`, `doctor`, `doctor --json`, `models`,
+  `_supervise`, the app's `models list --json`) prints a plain message and
+  exits non-zero instead of tracebacking.
+- **Engines started happily with no API key** — `_engine_serve.main()` built its
+  own `ServerConfig` and called `uvicorn.run` directly, bypassing upstream's
+  `_validate_config` ("at least one API key is required"). The result bound its
+  port, passed health checks and rejected 100% of traffic (401 without a header,
+  403 with any key). Both `_engine_serve` and `diarize_serve` now refuse to
+  start without a key, before any heavy import, and additionally call upstream's
+  validator when it is importable. `diarize_serve` had the inverse bug too: its
+  `_check_auth` treats an empty key set as "no auth", so a keyless meeting
+  engine served everyone.
+- **The supervisor froze its config at boot** — `supervise()` loaded once and
+  `Supervisor.__init__` snapshotted the result, so the bad config was handed to
+  every respawn for 39 hours and hand-editing `config.toml` had no effect. The
+  monitor tick now re-reads `config.toml` whenever it changes (stamped by
+  mtime/size/inode, sampled *before* the read), updates `self.cfg`, and
+  reconciles the instance set through the same add/remove path control.json
+  already drives — including replacing any child whose spawn-time settings
+  (api_key, host, port, model, dtype, relay, diarize, HF_HOME) moved. A config
+  that does not load is logged once and **keeps the last known-good one**.
+- **A 401/403 health probe was read as "wedged" and force-restarted** — the
+  supervisor probed with the same key it had spawned the engine with, so the
+  403 it got back was self-inflicted; it then restarted a perfectly healthy
+  engine 5× into the crash-loop breaker and wrote thousands of its own 403s
+  into `engine-dictation.log`. Backend `health()` now returns a bool-ish
+  `Health(ok, status, detail)`; 401/403 is reported as api-key drift with no
+  restart, no backoff, no crash-loop budget and no breaker. Ordinary
+  unhealthiness (no answer, 404, 5xx) still force-restarts exactly as before.
+
+### Changed
+- **`mynah status` and `mynah doctor` report a degraded service** — `status` no
+  longer exits before printing a line when the config is unusable; it names the
+  supervisor's own recorded reason, the file, and the fact that no restart is
+  needed. `doctor` gains a `service` row: FAIL when the running supervisor has
+  no engines, WARN when it is still serving from the last known-good config
+  while the file on disk is broken (i.e. the *next* restart would come up
+  empty). Both read `run/supervisor.json`, so they describe the service rather
+  than re-deriving from a config the service may not have read yet.
+- **`mynah status` and `mynah doctor` state a standing-by service plainly** —
+  `status` prints the reason and the one command that undoes it instead of an
+  empty endpoint list under a "Point your apps here" header, and exits 0.
+  `doctor` gains an `engines` row at **PASS** level: with nothing enabled, the
+  port and model checks emit no rows at all, so without it the report comes
+  back all-green never mentioning that nothing is serving — but amber is
+  reserved for things that need attention, and a user who switched every engine
+  off needs nothing (see DECISIONS §19).
+- **`run/supervisor.json` gains two top-level records: `config_error` and
+  `standby`** (both null in normal operation). Verified read-only against the
+  app's Swift decoder: it is a bare `JSONDecoder` whose custom `init(from:)`
+  reads named keys and ignores unknown ones, and nothing in the app
+  re-serializes the file — so adding a field is safe. **Nothing in the app
+  reads either one yet**; an app-side ticket is needed before this reaches the
+  menu bar (see DECISIONS §18 and §19).
+- **`mynah status` distinguishes `AUTH` from `DOWN`**, and `mynah doctor`'s port
+  row says "engine running but rejects the config's api_key" instead of
+  mislabelling it "in use by another process".
+- **`mynah rotate-key` no longer requires a *loadable* config** — a blank
+  `api_key` is exactly the state it repairs.
+- **Editing `config.toml` now takes effect within one monitor tick (~5s)** —
+  including `mynah instance enable/disable` and `mynah rotate-key`, which
+  previously needed a `mynah restart`. Changing spawn-time settings restarts the
+  affected engine (a model reload); cosmetic edits restart nothing.
+- **`AsrBackend.health()` returns `Health`, not `bool`** (internal API). It is
+  bool-ish, so `if backend.health(...)` is unchanged; identity checks
+  (`is True` / `is False`) are not.
+
 ## [0.1.1] - 2026-07-19
 
 Fresh-account fixes — a first external tester (China network, brand-new macOS

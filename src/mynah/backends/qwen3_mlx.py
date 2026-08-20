@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 from . import openai_asr
-from .base import ServeSpec, Transcript
+from .base import Health, ServeSpec, Transcript
 
 ENGINE_MODULE = "mynah._engine_serve"
 DIARIZE_MODULE = "mynah.diarize_serve"
@@ -57,7 +57,7 @@ class Qwen3MlxBackend:
             start_new_session=True,  # own process group so we can signal cleanly
         )
 
-    def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> bool:
+    def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> Health:
         return openai_asr.health(base_url, api_key, timeout=timeout)
 
     def transcribe(

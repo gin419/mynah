@@ -25,6 +25,33 @@ class ServeSpec:
     env: dict[str, str] = field(default_factory=dict)  # child-env overrides (e.g. the HF_HOME pin)
 
 
+@dataclass(frozen=True)
+class Health:
+    """The outcome of one health probe — richer than a bool, still bool-ish.
+
+    `health()` used to return a plain bool, which erased the single most
+    important distinction there is: "the engine did not answer" versus "the
+    engine answered, and refused us". A restart fixes the first and can never
+    fix the second — on 2026-08-18 the supervisor probed with the same empty
+    api_key it had spawned the engine with, read the resulting 403 as "wedged",
+    and force-restarted a perfectly healthy engine 5× into its crash breaker.
+
+    `__bool__` keeps every existing `if backend.health(...)` call site working
+    unchanged; callers that care ask `.auth_failed` or read `.status`.
+    """
+    ok: bool
+    status: int | None = None   # HTTP status when the server answered, else None
+    detail: str = ""            # transport error text when it did not
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+    @property
+    def auth_failed(self) -> bool:
+        """The engine is alive and rejecting OUR credentials (key drift)."""
+        return self.status in (401, 403)
+
+
 @dataclass
 class Transcript:
     text: str
@@ -38,7 +65,7 @@ class AsrBackend(Protocol):
 
     def serve(self, spec: ServeSpec, *, stdout, stderr) -> subprocess.Popen: ...
 
-    def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> bool: ...
+    def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> Health: ...
 
     def transcribe(
         self,

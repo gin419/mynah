@@ -60,8 +60,13 @@ def test_health(mock_server):
     from mynah.backends.qwen3_mlx import Qwen3MlxBackend
 
     be = Qwen3MlxBackend()
-    assert be.health(mock_server, "testkey") is True
-    assert be.health(mock_server, "wrongkey") is False
+    # health() returns a bool-ish Health, so truthiness keeps its old meaning…
+    ok = be.health(mock_server, "testkey")
+    assert ok and ok.status == 200 and not ok.auth_failed
+    # …while a rejected key is now distinguishable from "no answer": the
+    # supervisor must not restart an engine that is up and refusing our key.
+    bad = be.health(mock_server, "wrongkey")
+    assert not bad and bad.status == 401 and bad.auth_failed
 
 
 def test_transcribe(mock_server, tmp_path):
@@ -122,6 +127,8 @@ def test_mlxlm_health_appends_single_v1(mock_llm_server):
 
     be = MlxLmBackend()
     # Correct: base(/v1) + /models = /v1/models → 200.
-    assert be.health(mock_llm_server, "") is True
+    assert be.health(mock_llm_server, "")
     # Proof of the bug's shape: an extra /v1 in the base yields /v1/v1/models → 404.
-    assert be.health(mock_llm_server.rstrip("/") + "/v1", "") is False
+    doubled = be.health(mock_llm_server.rstrip("/") + "/v1", "")
+    assert not doubled and doubled.status == 404
+    assert not doubled.auth_failed  # a 404 IS restartable — don't confuse the two

@@ -30,10 +30,37 @@ def _err(msg: str) -> None:
 
 
 def _require_config() -> config_mod.Config:
+    """The config, or a clean error + exit(2). Never a traceback.
+
+    A truncated config.toml is a routine failure (see the 2026-08-18 incident),
+    not a programming error — every command that needs the config must tell the
+    user what is wrong and how to fix it, not dump a stack trace at them.
+    """
     if not config_mod.exists():
         _err("no config found — run `mynah init` first")
         raise SystemExit(2)
-    return config_mod.load()
+    try:
+        return config_mod.load()
+    except config_mod.ConfigError as exc:
+        _err(str(exc))
+        raise SystemExit(2) from None
+    except Exception as exc:  # noqa: BLE001 — incl. tomllib.TOMLDecodeError
+        _err(f"config at {paths.config_path()} does not load: {exc}")
+        raise SystemExit(2) from None
+
+
+def _optional_config() -> config_mod.Config | None:
+    """The config for commands that only want HINTS from it (hf_home, ports).
+
+    Absent or unusable degrades to None instead of failing the command: deleting
+    models or rendering a plist must still work with a broken config.toml.
+    """
+    if not config_mod.exists():
+        return None
+    try:
+        return config_mod.load()
+    except Exception:  # noqa: BLE001 — a corrupt config must not break these commands
+        return None
 
 
 def _supervisor_running() -> tuple[bool, int | None]:
@@ -46,7 +73,14 @@ def _supervisor_running() -> tuple[bool, int | None]:
 # ----------------------------------------------------------------------------- commands
 def cmd_init(args) -> int:
     existed = config_mod.exists()
-    cfg = config_mod.init(force=args.force)
+    try:
+        cfg = config_mod.init(force=args.force)
+    except config_mod.ConfigError as exc:
+        # Plain `init` on an EXISTING config re-reads it rather than clobbering
+        # it — so a truncated file lands here. Say so (the message already names
+        # `init --force`) instead of tracebacking or silently minting a new key.
+        _err(str(exc))
+        return 2
     where = paths.config_path()
     print(f"{DISPLAY_NAME} initialised.")
     print(f"  config: {where}" + ("  (already existed)" if existed and not args.force else ""))
@@ -136,19 +170,84 @@ def cmd_restart(args) -> int:
     return cmd_up(args)
 
 
+def print_config_fault(ce) -> None:
+    """Render the supervisor's own account of why its config.toml is unusable.
+
+    Read from run/supervisor.json, not from our own `config.load()`: the two can
+    legitimately disagree (the user may have just fixed the file, and the
+    supervisor's next tick is up to 5s away) and the service's version is what
+    explains why nothing is serving right now. `doctor` reports the same facts
+    as a check row (`doctor._service_config_fault_checks`).
+    """
+    when = time.strftime("%H:%M:%S", time.localtime(ce.since)) if ce.since else "?"
+    head = ("running with NO engines — config unusable" if ce.degraded else
+            "config file on disk is unusable; engines still on the last good copy")
+    print(f"  ! {head}   (since {when})")
+    print(f"    {ce.message}")
+    print(f"    file: {ce.path}")
+    print("    the service re-reads it every ~5s — fix the file and the engines "
+          "come back on their own; no restart needed")
+
+
+def print_standby(sb, running: bool) -> None:
+    """Render "the config enables nothing" — a statement, never a warning.
+
+    No `!`, no "error": the user switched the engines off on purpose, and a
+    surface that scolds them for their own setting is how a health report earns
+    being ignored (`doctor`'s house rule, applied here). It still has to be
+    SAID, though — with nothing enabled there is not a single endpoint row to
+    print, and a status page that just goes blank reads as "broken", which is
+    the one thing this state is not.
+
+    `running` only changes the label: "standing by" describes a live process
+    holding the fort, and printing it two lines under "supervisor: not running"
+    would contradict the line above it.
+    """
+    when = time.strftime("%H:%M:%S", time.localtime(sb.since)) if sb.since else ""
+    head = "standing by: no engines" if running else "no engines enabled"
+    print(f"  {head}" + (f"   (since {when})" if when else ""))
+    print(f"    {sb.message}")
+
+
 def cmd_status(args) -> int:
-    cfg = _require_config()
     st = sstate.read()
+    fault = st.config_error if st else None
+    # A running-but-degraded supervisor is the one case where `status` must
+    # survive an unloadable config: its whole job right then is to explain that
+    # config. `_require_config` would exit(2) before printing a single line.
+    cfg = _optional_config() if fault is not None else _require_config()
     running, pid = _supervisor_running()
     print(f"{DISPLAY_NAME} {__version__}")
     print(f"  supervisor: {'running pid ' + str(pid) if running else 'not running'}"
           f"   launchd: {'installed' if launchd.is_installed() else 'not installed'}")
+    if fault is not None:
+        print_config_fault(fault)
+    if cfg is None:
+        print()
+        return 2
     print(f"  api key:    {cfg.server.api_key}")
     print()
+    # The service's own words when it is running (it may be up to 5s behind a
+    # config the user just edited — say what the service believes, exactly as
+    # the config-fault path does), and our own reading of the config when there
+    # is no supervisor to ask.
+    enabled = cfg.enabled_instances()
+    standby = st.standby if st else None
+    if standby is None and not enabled:
+        standby = sstate.standby_for_config(str(paths.config_path()))
+    if standby is not None:
+        print_standby(standby, running)
+        print()
+    if not enabled:
+        # Nothing to probe, and no endpoints to hand out: printing the "Point
+        # your apps here" header with nothing under it would be worse than
+        # silence. Exit 0 — this is a working service in the shape asked for.
+        return 0
     from .backends import get_backend
-    for inst in cfg.enabled_instances():
+    for inst in enabled:
         base = cfg.base_url(inst)
-        healthy = get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0)
+        probe = get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0)
+        healthy = bool(probe)
         # merge live health with recorded state
         recorded = ""
         if st:
@@ -157,8 +256,15 @@ def cmd_status(args) -> int:
                     recorded = f" state={i.status} restarts={i.restarts}"
                     if i.last_error:
                         recorded += f" note='{i.last_error}'"
-        mark = "UP  " if healthy else "DOWN"
+        # An engine that answers 401/403 is UP and refusing the key printed
+        # above — a completely different problem from "DOWN", and the one that
+        # took 39 hours to spot on 2026-08-18. Say which.
+        mark = "UP  " if healthy else ("AUTH" if getattr(probe, "auth_failed", False) else "DOWN")
         print(f"  [{mark}] {inst.role:9s} {inst.model:20s} {base}{recorded}")
+        if mark == "AUTH":
+            print(f"         ^ engine is running but rejected the api key above "
+                  f"(HTTP {probe.status}) — it was started with a different key; "
+                  f"`mynah restart` re-reads config.toml")
     print()
     _print_client_hints(cfg)
     return 0
@@ -258,7 +364,7 @@ def cmd_models(args) -> int:
     from .models import (registry, status as model_status, download, GatedModelError,
                          resolve_token, download_from_mirror, cleanup_staging,
                          resolve_source, MirrorError)
-    cfg = config_mod.load() if config_mod.exists() else None
+    cfg = _optional_config()
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
     if args.models_cmd in (None, "list", "status"):
@@ -624,11 +730,14 @@ def cmd_instance(args) -> int:
     except Exception:  # noqa: BLE001
         ok = False
     if not ok:
-        p.write_text(original, encoding="utf-8")
-        _err("edit produced an invalid config; original restored")
+        # No rollback: nothing has been written yet — the edit lives entirely in
+        # `new_text`. The old "restore the original" line was pure risk with no
+        # upside, because rewriting the file was itself another truncate+write
+        # (a window in which a concurrent reader sees an empty config — the very
+        # failure mode of the 2026-08-18 incident).
+        _err("edit produced an invalid config; nothing was written")
         return 1
-    p.write_text(new_text, encoding="utf-8")
-    p.chmod(0o600)
+    paths.atomic_write_text(p, new_text, mode=0o600)
     print(f"instance '{args.role}': enabled = {value}")
     return 0
 
@@ -753,7 +862,7 @@ def cmd_uninstall(args) -> int:
     # 2. optionally delete downloaded models from the HF cache
     if args.models:
         from .models import registry, status as model_status
-        cfg = config_mod.load() if config_mod.exists() else None
+        cfg = _optional_config()
         hf = cfg.hf_home() if cfg else paths.default_hf_home()
         for spec in registry.all_models():
             st = model_status(spec, hf)
@@ -824,7 +933,13 @@ def cmd_uninstall_launchd(args) -> int:
 
 
 def cmd_rotate_key(args) -> int:
-    cfg = _require_config()
+    # Deliberately does NOT go through _require_config(): a blank/missing
+    # [server].api_key is exactly the state this command REPAIRS, and load()
+    # now (correctly) refuses to return such a config. Only the file's
+    # existence and its api_key line matter here.
+    if not config_mod.exists():
+        _err("no config found — run `mynah init` first")
+        return 2
     from .keygen import new_api_key
     key = new_api_key()
     # rewrite config preserving everything else: simplest safe path is regenerate default
@@ -836,8 +951,7 @@ def cmd_rotate_key(args) -> int:
     if n == 0:
         _err("could not find api_key line to rotate; edit config.toml manually")
         return 1
-    p.write_text(new_text, encoding="utf-8")
-    p.chmod(0o600)
+    paths.atomic_write_text(p, new_text, mode=0o600)
     print(f"new api key: {key}")
     print("Update VoiceInk / MacWhisper, then `mynah restart`.")
     return 0
@@ -845,7 +959,19 @@ def cmd_rotate_key(args) -> int:
 
 def cmd_supervise(args) -> int:
     from .supervisor import supervise
-    return supervise()
+    try:
+        return supervise()
+    except (config_mod.ConfigError, FileNotFoundError) as exc:
+        # Belt and braces — as of 2026-08-20 `supervise()` handles an unusable
+        # config itself, by coming up DEGRADED: zero engines, the reason written
+        # to run/supervisor.json, self-healing on the next tick. Exiting here is
+        # what used to happen, and it was wrong: launchd respawned us every ~10s
+        # while we died before ever writing the state file the app reads, so the
+        # user got an endless spinner and no reason at all (DECISIONS §18).
+        # If a config error still reaches this line it is a bug in that path;
+        # say so plainly rather than tracebacking at the user.
+        _err(str(exc))
+        return 1
 
 
 # ----------------------------------------------------------------------------- parser
@@ -924,7 +1050,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("instance", help="enable/disable a configured instance")
     isub = s.add_subparsers(dest="instance_cmd", required=True)
     for name, want in (("enable", True), ("disable", False)):
-        i = isub.add_parser(name, help=f"{name} an instance (takes effect on `mynah restart`)")
+        # Not "takes effect on `mynah restart`" any more: since the supervisor
+        # re-reads config.toml every ~5s (DECISIONS §17/§19) a running service
+        # picks this up by itself — including from a service standing by with
+        # zero engines because everything was disabled.
+        i = isub.add_parser(name, help=f"{name} an instance (a running service picks it up in ~5s)")
         i.add_argument("role", help="instance role, e.g. dictation | meeting | enhance")
         i.set_defaults(func=cmd_instance, enable=want)
 
