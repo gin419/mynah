@@ -3,7 +3,7 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.2.7] - 2026-08-20
 
 Empty-config outage (2026-08-18 → 08-20). One truncated `~/.mynah/config.toml`
 read at the wrong millisecond silenced dictation for 39 hours, and every layer
