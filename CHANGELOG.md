@@ -7,7 +7,8 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 Empty-config outage (2026-08-18 → 08-20). One truncated `~/.mynah/config.toml`
 read at the wrong millisecond silenced dictation for 39 hours, and every layer
-that should have caught it instead helped hide it. All six links are closed.
+that should have caught it instead helped hide it. All six links are closed —
+plus the last remaining self-exit the audit turned up on the way out.
 
 ### Fixed
 - **A bad config killed the supervisor before it could say so** — `_supervise`
@@ -24,9 +25,25 @@ that should have caught it instead helped hide it. All six links are closed.
   enabled instance boots on the next monitor tick (~5s), with no restart of
   anything and no new start/stop code path. A permanently broken config neither
   busy-loops nor floods the log (one line per distinct reason); a config that
-  is merely *absent* is not even parsed until it appears. A config that loads
-  and simply enables nothing keeps its long-standing `return 1` — that is a
-  user decision, not a fault.
+  is merely *absent* is not even parsed until it appears.
+- **A config that enabled nothing killed the supervisor too** — the same
+  `run_foreground` also ended in `return 1` when the config loaded fine but
+  every `[[instances]]` block was `enabled = false`. Switching all the engines
+  off is a perfectly legitimate choice, and it produced the identical launchd
+  respawn loop and the identical spinner: dead before `run/supervisor.json` was
+  written, so the app could not tell "deliberately idle" from "never started".
+  The service now **stands by** instead — alive, zero engines, and re-enabling
+  an instance boots it on the next tick with no restart. Because this is a
+  setting and not a fault, it is published as a **separate** top-level
+  `standby` record (`reason` / `path` / `message` / `since`) rather than as a
+  `config_error`: writing a user's own choice into a field named "error" would
+  make every reader report it as a breakage. `standby` and a *degraded*
+  `config_error` are mutually exclusive by construction (a config we could not
+  read says nothing about what the user wanted), and `standby` is derived on
+  every snapshot so it can never go stale. The runtime unload channel
+  (`run/control.json`,
+  `mynah models unload`, the app's stop button) is deliberately NOT this path —
+  those roles stay configured and simply read `status: "stopped"`.
 - **`config.toml` was written non-atomically** — `init`, `instance
   enable/disable` and `rotate-key` all used `Path.write_text`, i.e. truncate to
   zero bytes and only then write. At login the app and the launchd supervisor
@@ -82,12 +99,21 @@ that should have caught it instead helped hide it. All six links are closed.
   while the file on disk is broken (i.e. the *next* restart would come up
   empty). Both read `run/supervisor.json`, so they describe the service rather
   than re-deriving from a config the service may not have read yet.
-- **`run/supervisor.json` gains a top-level `config_error`** (null when the
-  config is fine). Verified read-only against the app's Swift decoder: it is a
-  bare `JSONDecoder` whose custom `init(from:)` reads named keys and ignores
-  unknown ones, and nothing in the app re-serializes the file — so adding a
-  field is safe. **Nothing in the app reads it yet**; today an app-side ticket
-  is needed before this reaches the menu bar (see DECISIONS §18).
+- **`mynah status` and `mynah doctor` state a standing-by service plainly** —
+  `status` prints the reason and the one command that undoes it instead of an
+  empty endpoint list under a "Point your apps here" header, and exits 0.
+  `doctor` gains an `engines` row at **PASS** level: with nothing enabled, the
+  port and model checks emit no rows at all, so without it the report comes
+  back all-green never mentioning that nothing is serving — but amber is
+  reserved for things that need attention, and a user who switched every engine
+  off needs nothing (see DECISIONS §19).
+- **`run/supervisor.json` gains two top-level records: `config_error` and
+  `standby`** (both null in normal operation). Verified read-only against the
+  app's Swift decoder: it is a bare `JSONDecoder` whose custom `init(from:)`
+  reads named keys and ignores unknown ones, and nothing in the app
+  re-serializes the file — so adding a field is safe. **Nothing in the app
+  reads either one yet**; an app-side ticket is needed before this reaches the
+  menu bar (see DECISIONS §18 and §19).
 - **`mynah status` distinguishes `AUTH` from `DOWN`**, and `mynah doctor`'s port
   row says "engine running but rejects the config's api_key" instead of
   mislabelling it "in use by another process".

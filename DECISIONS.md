@@ -373,10 +373,13 @@
 - **`degraded` 是派生的,不是存的**。`SupervisorState.config_error.degraded` 在
   `_snapshot()` 里从 `self._degraded` 现算。因为实例集会变(配置修好、control.json
   卸载模型),存一个可能过期的 flag 恰好就是本分支在反对的那种"安静的谎"。
-- **边界:配置**能**读、但一个实例都没 enable,仍然 `return 1`(维持原状)**。
-  "我把模型全关了"是用户的决定,不是故障;把它和"我根本读不到配置"混成一种状态,
-  会让一个刻意的 opt-out 看起来像坏了。(顺带记下:这条路径今天同样会被 launchd
-  每 10s 拉起一次 —— 同一类空转,但语义不同,要不要一起改由 Gin 定。)
+- ~~**边界:配置**能**读、但一个实例都没 enable,仍然 `return 1`(维持原状)**~~
+  **`return 1` 部分已于当天由 §19 推翻;"两种零引擎不能混为一谈"这一条保留且加强。**
+  当时的判断是对的一半:"我把模型全关了"是用户的决定,不是故障,把它和"我根本读不到
+  配置"混成一种状态,会让一个刻意的 opt-out 看起来像坏了。错的一半是括号里那句
+  "同一类空转,但语义不同" —— 语义不同不代表**退出**这个动作可以留着:退出的代价
+  (死在写 supervisor.json 之前 → app 只能显示转圈)与语义无关,两条路径吃的是同一份。
+  详见 §19。
 - **降级只包住 `load()`,不包住别的**。`supervise()` 里捕获的是明确的
   `(ConfigError, OSError, ValueError)` 三元组(空/缺 key、文件不存在或没权限、TOML 语法
   错),其余异常照旧向上抛。`_supervise` 在真正致命的错误上仍可非零退出 ——
@@ -404,3 +407,75 @@
   失败的组件,和一个安静地用默认值兜底的组件,对用户是同一件事** —— 都是沉默。所以
   失败路径必须先保证"能出声"(状态文件、CLI、日志),再谈退不退出;能出声之后,退出
   这个选项往往就不再需要了。
+
+## 19. 用户主动关光引擎,是设置不是故障 —— supervisor 空壳待命 + `standby` 独立字段(2026-08-20)
+
+- **§18 收尾时留下的最后一条自杀路径**。`run_foreground()` 里还有一句:配置**读得出来**、
+  但每个 `[[instances]]` 都是 `enabled = false` 时,`print(..., file=sys.stderr)` + `return 1`。
+  病灶与 §18 一模一样:launchd(`KeepAlive={SuccessfulExit:False}`,默认 10 秒)拉起 →
+  又退 → 又拉起,而**进程每次都死在写 `run/supervisor.json` 之前**,app 读不到任何东西,
+  于是显示"引擎启动中"转圈。而这一种更冤:用户是**故意**把引擎全关掉的,那是合法选择,
+  转圈却把它演成了故障。**退出的代价与语义无关** —— §18 里"语义不同所以先不改"的那个
+  判断,只看了语义没看代价。
+- **决定:不退出、零引擎待命、如实登记原因**,配置一改回来自动引导,不需要重启。
+- **表示法:新开一个顶层 `standby`,不复用 `config_error`**(本条最重要的设计取舍)。
+  两种状态在**现象**上一模一样(supervisor 活着、`instances` 为空),但在**语义**上正相反:
+  一个要修,一个是设置。
+  * 备选 A(否决):`ConfigErrorState(kind="NoEnabledInstances", degraded=True)`。
+    改动最小,但那个字段名字就叫 `config_error`,而这里配置**一点毛病都没有** ——
+    等于让 app、doctor、status、诊断包**每一个**读者都把用户自己的选择报成"配置错误"。
+    §18 的 `degraded` 文档写的是"完全没有可用配置,所以零引擎";拿它表达"用户主动关光"
+    是在撒谎,而这条分支从头到尾反对的就是"安静的谎"。
+  * 备选 B(否决):在 `config_error` 上加一个 `is_fault: bool`。等于让每个读者都得先
+    读一个 bool 才知道该不该报警;忘了读的那个读者就会报错。默认值该是什么都尴尬。
+  * 选定:`SupervisorState.standby: StandbyState | None`,字段
+    `reason`(机器判别,今天只有 `"no_enabled_instances"`)/ `path` / `message` / `since`。
+    读者不必解析英文句子就能分流;将来若有第二种"合法的零引擎",加 `reason` 取值即可。
+  * **两者互斥是构造保证的**:`_standby_state()` 第一句就是 `if self._degraded or
+    self.instances: return None`。降级态意味着我们根本没读到配置,也就**无从得知用户
+    enable 了什么** —— 那时候声称"这是用户的选择"是在编造同意。
+- **`standby` 和 `degraded` 一样是派生的,不是存的**。每次 `_snapshot()` 现算,只有
+  `since` 被记住,且实例一回来立刻清零。存一个 flag 就会出现"文件说着待命、引擎正在加载"
+  的过期谎言 —— 与 §18 同一条规矩。
+- **两条通道必须钉死区分(已写成测试)**:`self.instances` 是按 config 的 `enabled` 建的;
+  app 的"关闭"按钮 / `mynah models unload` 走的是 `run/control.json` 这条**运行时**通道,
+  实例仍然在 `instances` 里、只是 `status="stopped"`。所以"全部 unload"是**零运行引擎**、
+  但**不是零配置引擎**,`standby` 必须为 null —— 否则 app 会突然失去它赖以渲染的 per-role
+  行,而"重新加载"本该走 `_tick`、不该走配置重载。反向也测了:待命态下一条陈旧的
+  control.json 记录不产生任何影响。
+- **自愈仍然零新增机制**。待命态持有的是**真实的** `_cfg_stamp`(不同于降级态的 `None`,
+  见 §18 的不变量:`None` ⟺ 手上没有可信配置)—— 这里配置是可信的,所以沿用既有 mtime
+  重读:`mynah instance enable <role>` 原子写产生新 inode → stamp 变 → `_apply_config`
+  走"config 新增 role"分支 → 同一个 `_tick` 本轮启动。不空转:没变化时一个 tick 只做一次
+  `stat`,连 `load()` 都不调。
+- **不刷屏**:开机时打一行 banner;运行中"最后一个实例被 disable"这条路径由
+  `_log_standby_transition()` 打一行,并用 `_standby_since`(0 ⟺ 尚未进入待命)当"已说过"
+  的标记 —— 不额外再养一个 flag,免得两个状态位不同步。
+- **语气 = 契约的一部分**。`message` 只陈述**配置**说了什么,**不提**服务在不在跑 ——
+  因为 `mynah status` 在服务停着时也要打印它,那时一句"服务正在以零引擎运行"就是假话。
+  各个界面自己补活性上下文:supervisor 日志说 `Supervisor standing by — …`;
+  `status` 服务活着时打 `standing by: no engines`、不活着时打 `no engines enabled`;
+  `doctor` 活着时前缀 `supervisor up (pid N) and standing by — …`。
+- **doctor 用 PASS,不是 WARN**(照 doctor.py 顶部那条家规):零 enable 时 `check_ports` /
+  `check_models` 遍历空集合、一行都不出,报告会通篇绿灯却只字不提"什么都没在服务" ——
+  所以**必须出这一行**;但"黄色 = 需要你处理",而把引擎全关掉的用户不需要处理任何事 ——
+  所以**这一行是 PASS**。这与 §15、以及 07-27/08-01 两次"把用户的选择报成警告"的教训一致。
+  `status` 同理:退出码 0,不打 `!`,并且**不**再打那个下面空无一物的
+  "Point your apps here" 抬头。
+- **跨仓契约:又一个顶层字段,app 仍然没人读**。规则同 §18(实测复核过):Swift 的
+  `SupervisorState.init(from:)` 只按名解码 `pid` / `started_at` / `instances`,多余顶层字段
+  被安静忽略(铁证:后端一直写 `child_pid`,`CodingKeys` 里从来没有它),所以**加字段安全,
+  改名/删字段致命**(除 `started_at` 外全是非可选解码,少一个键整份文件解码失败)。
+  但今天 app 既不读 `config_error` 也不读 `standby`:一个待命中的后端在 Settings 里仍显示
+  绿灯"运行中 · pid N",引擎行显示"离线"。
+  → **待办(app 仓,需 Gin 排期,与 §18 那条合并做)**:读这两个顶层记录 ——
+  `config_error.degraded` 为真 → 服务行显示故障 + `message` + "重新检测";
+  `standby` 非空 → 服务行显示"待命 · 未启用任何引擎"这类**中性**文案 + 一个开引擎的入口。
+  两者绝不可以共用同一套红色 UI,否则后端这次的区分在最后一米又被抹平了。
+- **需要 Gin 拍板的**:上面那条 app 侧工单的文案与优先级;以及要不要把
+  `mynah down` 的语义与"待命"在 UI 上区分开(今天 `down` 是真停进程,待命是活着但零引擎,
+  后端已经分得清,app 还没有)。
+- **教训**:同一个动作(退出)在两种语义下有两套理由,但只有**一套代价**。评估"要不要保留
+  这个 return"时,先算代价、再谈语义 —— §18 里那句"语义不同,要不要一起改由 Gin 定"
+  之所以拖了一版,正是因为顺序反了。另外:**给状态起名字要按它对读者的意思起,不是按它在
+  代码里恰好复用了哪个结构**;`config_error` 装不下"一切正常,只是关着"。

@@ -189,6 +189,26 @@ def print_config_fault(ce) -> None:
           "come back on their own; no restart needed")
 
 
+def print_standby(sb, running: bool) -> None:
+    """Render "the config enables nothing" — a statement, never a warning.
+
+    No `!`, no "error": the user switched the engines off on purpose, and a
+    surface that scolds them for their own setting is how a health report earns
+    being ignored (`doctor`'s house rule, applied here). It still has to be
+    SAID, though — with nothing enabled there is not a single endpoint row to
+    print, and a status page that just goes blank reads as "broken", which is
+    the one thing this state is not.
+
+    `running` only changes the label: "standing by" describes a live process
+    holding the fort, and printing it two lines under "supervisor: not running"
+    would contradict the line above it.
+    """
+    when = time.strftime("%H:%M:%S", time.localtime(sb.since)) if sb.since else ""
+    head = "standing by: no engines" if running else "no engines enabled"
+    print(f"  {head}" + (f"   (since {when})" if when else ""))
+    print(f"    {sb.message}")
+
+
 def cmd_status(args) -> int:
     st = sstate.read()
     fault = st.config_error if st else None
@@ -207,8 +227,24 @@ def cmd_status(args) -> int:
         return 2
     print(f"  api key:    {cfg.server.api_key}")
     print()
+    # The service's own words when it is running (it may be up to 5s behind a
+    # config the user just edited — say what the service believes, exactly as
+    # the config-fault path does), and our own reading of the config when there
+    # is no supervisor to ask.
+    enabled = cfg.enabled_instances()
+    standby = st.standby if st else None
+    if standby is None and not enabled:
+        standby = sstate.standby_for_config(str(paths.config_path()))
+    if standby is not None:
+        print_standby(standby, running)
+        print()
+    if not enabled:
+        # Nothing to probe, and no endpoints to hand out: printing the "Point
+        # your apps here" header with nothing under it would be worse than
+        # silence. Exit 0 — this is a working service in the shape asked for.
+        return 0
     from .backends import get_backend
-    for inst in cfg.enabled_instances():
+    for inst in enabled:
         base = cfg.base_url(inst)
         probe = get_backend(inst.engine).health(base, cfg.server.api_key, timeout=2.0)
         healthy = bool(probe)
@@ -1014,7 +1050,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("instance", help="enable/disable a configured instance")
     isub = s.add_subparsers(dest="instance_cmd", required=True)
     for name, want in (("enable", True), ("disable", False)):
-        i = isub.add_parser(name, help=f"{name} an instance (takes effect on `mynah restart`)")
+        # Not "takes effect on `mynah restart`" any more: since the supervisor
+        # re-reads config.toml every ~5s (DECISIONS §17/§19) a running service
+        # picks this up by itself — including from a service standing by with
+        # zero engines because everything was disabled.
+        i = isub.add_parser(name, help=f"{name} an instance (a running service picks it up in ~5s)")
         i.add_argument("role", help="instance role, e.g. dictation | meeting | enhance")
         i.set_defaults(func=cmd_instance, enable=want)
 

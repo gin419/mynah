@@ -22,7 +22,7 @@ from .. import paths
 from .instance import ServeInstance, listener_pids
 from . import control
 from . import state as state_mod
-from .state import ConfigErrorState, SupervisorState
+from .state import ConfigErrorState, StandbyState, SupervisorState
 
 _BACKOFF = [1, 2, 4, 8, 15, 30]  # seconds, capped
 _MAX_RESTARTS = 5   # consecutive failed restarts before the breaker trips (then give up)
@@ -255,6 +255,7 @@ class Supervisor:
         # key (see _record_config_fault) and is published in supervisor.json.
         self._config_error: ConfigErrorState | None = None
         self._degraded = False   # True = we hold NO usable config, hence no engines
+        self._standby_since = 0.0  # when the "config enables nothing" state began (0 = not in it)
         self._started_at = 0.0   # real value set by run_foreground; safe to snapshot before
         self._stop = False
         self._backoff_idx: dict[str, int] = {}
@@ -313,6 +314,52 @@ class Supervisor:
         )
         return True
 
+    # -- standby: zero engines because the user asked for zero engines ---------
+    def _standby_state(self) -> StandbyState | None:
+        """"Every instance is switched off" — reported as a fact, not a fault.
+
+        The second way to end up with no engines, and the honest half of the
+        pair (DECISIONS §19): the config read perfectly, it just enables
+        nothing. Two zero-engine states, two records, deliberately never one —
+        `config_error` means "fix this", `standby` means "you chose this", and a
+        surface that cannot tell them apart will either alarm a user who is
+        fine or reassure one who is broken.
+
+        Mutually exclusive with a degraded bootstrap BY CONSTRUCTION: degraded
+        means we could not read the config at all, so we do not know what the
+        user enabled and have no standing to call anything a choice.
+
+        Derived on every snapshot exactly like `config_error.degraded`, so it
+        can never be a stale lie. `since` is the one thing remembered, and only
+        for as long as the state holds.
+
+        This is NOT the runtime unload channel — see StandbyState's docstring
+        and `_tick`: a role unloaded through run/control.json stays in
+        `self.instances`, so we never reach here for it.
+        """
+        if self._degraded or self.instances:
+            self._standby_since = 0.0
+            return None
+        if not self._standby_since:
+            self._standby_since = time.time()
+        return state_mod.standby_for_config(str(paths.config_path()), self._standby_since)
+
+    def _log_standby_transition(self) -> None:
+        """Say it once, the tick on which the last enabled instance goes away.
+
+        Disabling the final instance in a RUNNING service is the same state the
+        boot banner announces, reached by a different door, and the supervisor
+        log must not silently go quiet on it.
+
+        `_standby_since` doubles as the "already said" marker — it is 0 until
+        `_standby_state()` stamps it (which happens right here, and again in the
+        `_persist()` that follows) and is reset to 0 the moment an instance
+        comes back. One flag, no second one to keep in sync.
+        """
+        if self._degraded or self.instances or self._standby_since:
+            return
+        print(f"  [config] {self._standby_state().message}", flush=True)
+
     # -- state bookkeeping --
     def _snapshot(self) -> SupervisorState:
         ce = self._config_error
@@ -325,6 +372,7 @@ class Supervisor:
             started_at=self._started_at,
             instances=[si.state for si in self.instances],
             config_error=ce,
+            standby=self._standby_state(),
         )
 
     def _persist(self) -> None:
@@ -617,26 +665,33 @@ class Supervisor:
             # Exit 0: under launchd, KeepAlive={SuccessfulExit: False} must not
             # respawn the loser of the lock race into an endless duel.
             return 0
-        if not self.instances and not self._degraded:
-            # A config that loads fine and enables nothing is a user decision,
-            # and exiting is the long-standing behaviour for it. Degraded is the
-            # opposite case — we could not read the config AT ALL — and there
-            # exiting is what hid the reason from everyone (DECISIONS §18).
-            print("No enabled instances in config. Nothing to supervise.", file=sys.stderr)
-            return 1
         if self._degraded:
             ce = self._config_error
             print(f"Supervisor up with NO engines — {ce.kind}: {ce.message}", flush=True)
             print(f"  Not exiting: re-reading {ce.path} every 5s; every enabled instance "
                   f"starts by itself the moment it loads. `mynah status` and "
                   f"`mynah doctor` print this same reason.", flush=True)
+        elif not self.instances:
+            # The OTHER zero-engine case, and the opposite kind of news: the
+            # config read fine and enables nothing. Until 2026-08-20 this
+            # printed to stderr and `return 1`-ed — which handed launchd
+            # (KeepAlive={SuccessfulExit:False}, ~10s) the same respawn loop as
+            # the broken-config path, and for the same reason left the app with
+            # no run/supervisor.json at all: an eternal spinner in the one state
+            # where the truthful answer ("you turned everything off") is both
+            # short and reassuring. Stay up, publish the reason, self-heal
+            # (DECISIONS §19). Note the tone: a statement, on stdout, no
+            # "error" — the user meant to do this.
+            sb = self._standby_state()
+            print(f"Supervisor standing by — {sb.message}", flush=True)
 
         reaped = _reap_orphan_engines(self.cfg)
         if reaped:
             print(f"Reaped {reaped} orphaned engine process(es) from a prior crash.", flush=True)
             time.sleep(1.0)  # let the OS release the ports
 
-        print(f"Supervisor starting {len(self.instances)} instance(s)...", flush=True)
+        if self.instances:
+            print(f"Supervisor starting {len(self.instances)} instance(s)...", flush=True)
         disabled = control.read_disabled()
         for si in self.instances:
             self._reset_health(si.inst.role)
@@ -670,6 +725,7 @@ class Supervisor:
                 if self._tick(si, disabled, retry):
                     changed = True
             if changed:
+                self._log_standby_transition()
                 self._persist()
 
         self._shutdown()
