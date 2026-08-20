@@ -244,6 +244,17 @@ async def transcriptions(request: Request):
     })
 
 
+_NO_KEY_ERROR = (
+    "refusing to start without an --api-key.\n"
+    "An engine with an empty key set does not mean 'auth disabled' — it rejects\n"
+    "EVERY request (401 without a header, 403 with any key) while still binding\n"
+    "its port and answering health checks, so its supervisor sees a 'started'\n"
+    "engine that is 100% unusable. That is exactly how 2026-08-18 stayed broken\n"
+    "for 39 hours. Fix [server].api_key in ~/.mynah/config.toml (or run\n"
+    "`mynah rotate-key`) and restart the service."
+)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="mynah.diarize_serve")
     p.add_argument("--host", default="127.0.0.1")
@@ -253,9 +264,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dtype", default="float16")
     args = p.parse_args(argv)
 
+    # Same class of defect as _engine_serve, with the failure mode INVERTED and
+    # therefore worse: `_check_auth` returns early on an empty key set, so a
+    # keyless meeting engine served every request to anyone who could reach the
+    # port. Either way an empty key is never what the operator meant.
+    if not args.api_key.strip():
+        raise SystemExit(f"mynah.diarize_serve: {_NO_KEY_ERROR}")
+
     STATE["model"] = args.model
     STATE["dtype"] = args.dtype
-    STATE["api_keys"] = {args.api_key} if args.api_key else set()
+    STATE["api_keys"] = {args.api_key}
 
     import uvicorn
     threading.Thread(target=_watch_parent, daemon=True).start()

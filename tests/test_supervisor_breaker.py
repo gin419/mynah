@@ -63,6 +63,7 @@ def _make_supervisor(instances):
     sup._broken = set()
     sup._awaiting_model = set()
     sup._port_conflict = set()
+    sup._auth_drift = set()
     sup.instances = list(instances)
     sup._persist = lambda: None   # no on-disk state during the test
     sup._boot = lambda si: None   # boot is a no-op; engine stays not-ready

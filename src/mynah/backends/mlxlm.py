@@ -11,10 +11,11 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 from .. import netutil
-from .base import ServeSpec, Transcript
+from .base import Health, ServeSpec, Transcript
 
 
 class MlxLmBackend:
@@ -44,7 +45,7 @@ class MlxLmBackend:
         return subprocess.Popen(cmd, stdout=stdout, stderr=stderr,
                                 env=env, start_new_session=True)
 
-    def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> bool:
+    def health(self, base_url: str, api_key: str, *, timeout: float = 3.0) -> Health:
         try:
             # base_url already ends in /v1 (Config.base_url), so append only
             # "/models" — appending "/v1/models" hit /v1/v1/models → 404, which
@@ -54,9 +55,12 @@ class MlxLmBackend:
             # a non-loopback base_url keeps stock urlopen behavior.
             req = urllib.request.Request(base_url.rstrip("/") + "/models")
             with netutil.urlopen(req, timeout=timeout) as resp:
-                return resp.status == 200
-        except Exception:
-            return False
+                return Health(ok=resp.status == 200, status=resp.status)
+        except urllib.error.HTTPError as exc:
+            # urllib raises on any non-2xx, so the status only reaches us here.
+            return Health(ok=False, status=exc.code)
+        except Exception as exc:  # noqa: BLE001 — no answer at all
+            return Health(ok=False, detail=f"{type(exc).__name__}: {exc}"[:200])
 
     def transcribe(self, *args, **kwargs) -> Transcript:  # not an ASR engine
         raise NotImplementedError("mlxlm is an LLM backend, not ASR")

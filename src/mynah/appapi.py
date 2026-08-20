@@ -96,7 +96,13 @@ def models_report() -> dict[str, Any]:
     from . import config as config_mod
     from .models import registry, status as model_status, free_disk_bytes
 
-    cfg = config_mod.load() if config_mod.exists() else None
+    # A broken config must not take down the models report: the app's first-run
+    # wizard greys out its Download button when this JSON fails to parse, and
+    # "which models are on disk" does not actually depend on the config.
+    try:
+        cfg = config_mod.load() if config_mod.exists() else None
+    except Exception:  # noqa: BLE001 — incl. ConfigError on an empty config.toml
+        cfg = None
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
     # Which registry ids are referenced by an enabled instance (i.e. needed to run).
