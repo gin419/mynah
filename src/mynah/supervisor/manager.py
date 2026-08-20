@@ -106,6 +106,51 @@ def _pid_command(pid: int) -> str:
         return ""
 
 
+def _pid_environ(pid: int) -> str:
+    """`ps -E` dump (argv followed by the environment) for a pid, "" when
+    unreadable.
+
+    macOS shows the environment of processes owned by the SAME user, which is
+    exactly our case (supervisor and engines share Gin's uid); anything else —
+    another user's process, a vanished pid, no ps — yields "" and therefore no
+    evidence either way. `-ww` disables ps's terminal-width truncation, which
+    would otherwise cut the environment short and turn a present stamp into an
+    absent one. Kept separate from `_pid_command` on purpose: port parsing must
+    see argv ONLY, or an env var whose value contains "--port 8765" would forge
+    an ownership proof.
+    """
+    try:
+        out = subprocess.run(["ps", "-Eww", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True, timeout=5)
+        return out.stdout.strip()
+    except Exception:  # noqa: BLE001 — identification is best-effort
+        return ""
+
+
+def _home_stamp(pid: int, home: str) -> str:
+    """Whose Mynah instance does this pid say it belongs to?
+
+    Returns "ours" | "other" | "unknown". "unknown" covers both an unreadable
+    environment AND a child of a version that predates the stamp — the two are
+    indistinguishable from outside, and both must stay killable through other
+    evidence, or upgrading would leave every pre-upgrade orphan immortal and
+    permanently wedge the port it holds.
+
+    Matching is anchored on OUR exact value rather than parsed into a token,
+    because a home path may contain spaces; the value must then be followed by
+    the start of another `VAR=` (or the end of the dump) so a longer foreign
+    home cannot masquerade as a prefix match of ours.
+    """
+    dump = _pid_environ(pid)
+    var = paths.home_env_var()
+    if not dump or f"{var}=" not in dump:
+        return "unknown"
+    if re.search(rf"(?:^|\s){re.escape(var)}={re.escape(home)}"
+                 rf"(?=\s+[A-Za-z_][A-Za-z0-9_]*=|\s*$)", dump):
+        return "ours"
+    return "other"
+
+
 def _port_bound(port: int, host: str = "127.0.0.1") -> bool:
     """Would the supervised child's bind of (host, port) fail right now?
 
@@ -222,13 +267,22 @@ def _reap_orphan_engines(cfg: Config | None = None) -> int:
 
     Ownership (B) is the UNION of independent proofs, never one gate:
       1. recorded — the pid is a child_pid in OUR run/supervisor.json;
-      2. port     — the pid's argv binds a port OUR config owns.
-    A union is required in both directions: dropping (1) would strand children
-    whose command line no pattern matches, and dropping (2) would strand
-    orphans on ports we must reclaim. Everything else is left alone — sparing
-    an orphan costs a port conflict, which the pre-spawn gate already reports
-    in plain words, while killing a stranger costs silent data loss, so every
-    unknown resolves towards NOT killing.
+      2. port     — the pid's argv binds a port OUR config owns;
+      3. stamp    — the pid's environment carries OUR $MYNAH_HOME.
+    A union is required in every direction. Dropping (1) strands children whose
+    command line no pattern matches. Dropping (2) strands the orphans of a
+    version that predates the stamp: they carry no $MYNAH_HOME, so a
+    stamp-only gate would make every pre-upgrade orphan immortal and wedge the
+    port it holds forever. Dropping (3) strands a child of ours on a port we
+    have since edited out of the config.
+
+    On top of the union sits one VETO: a stamp naming a DIFFERENT home is
+    positive proof the process belongs to another instance, so it is spared
+    even when its ports collide with ours. That is the direction this whole
+    function leans — sparing an orphan costs a port conflict, which the
+    pre-spawn gate already reports in plain words (2026-08-09), while killing a
+    stranger costs silent data loss. So an unreadable environment grants no
+    proof AND casts no veto: it simply is not evidence.
     """
     # Pass 1: the recorded child_pids of the previous supervisor generation —
     # the only proof that survives a child whose command line matches nothing.
@@ -257,6 +311,7 @@ def _reap_orphan_engines(cfg: Config | None = None) -> int:
         legacy |= _pgrep(rf"mlx_lm server.*--port {inst.engine_port}([^0-9]|$)")
 
     our_ports = _our_ports(cfg)
+    home = str(paths.home())
     candidates = (recorded | swept | legacy) - {os.getpid()}
 
     killed = 0
@@ -264,15 +319,20 @@ def _reap_orphan_engines(cfg: Config | None = None) -> int:
         cmd = _pid_command(pid)
         if not _is_engine_command(cmd):
             continue
-        if pid in recorded or pid in legacy or (our_ports & _argv_ports(cmd)):
+        stamp = _home_stamp(pid, home)
+        if stamp == "other":
+            reason = "stamped for another MYNAH_HOME"
+        elif (pid in recorded or pid in legacy or stamp == "ours"
+                or (our_ports & _argv_ports(cmd))):
             if _kill_pid(pid):
                 killed += 1
             continue
-        # A Mynah engine that is provably not ours to kill. Say so: silence
+        else:
+            reason = (f"argv ports {sorted(_argv_ports(cmd)) or 'unknown'} "
+                      f"are not ours {sorted(our_ports) or 'unknown'}, no stamp")
+        # A Mynah engine that is not provably ours to kill. Say so: silence
         # here is what made the 2026-08-20 cross-instance kill invisible.
-        print(f"  leaving engine pid {pid} alone — not this instance's "
-              f"(argv ports {sorted(_argv_ports(cmd)) or 'unknown'}, "
-              f"ours {sorted(our_ports) or 'unknown'})", flush=True)
+        print(f"  leaving engine pid {pid} alone — {reason}", flush=True)
     return killed
 
 

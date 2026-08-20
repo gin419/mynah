@@ -23,15 +23,30 @@ either one alone breaks a direction that matters — see
 """
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
 
 import pytest
 
+from mynah import paths
 from mynah.config import Config, InstanceCfg
+from mynah.supervisor import instance as instance_mod
 from mynah.supervisor import manager
+from mynah.supervisor.instance import ServeInstance
 from mynah.supervisor.state import InstanceState, SupervisorState
 
 PY = "/Users/dev/.venv/bin/python"
+
+# Captured before any fixture can stub them out, for the one test that is
+# allowed to run the real thing (read-only `ps` on our own pid — see its
+# docstring). `manager.subprocess` and this module's `subprocess` are the SAME
+# module object, so the fixture's guard replaces `subprocess.run` for everyone;
+# only a reference taken at import time still points at the real function.
+_REAL_PID_ENVIRON = manager._pid_environ
+_REAL_SUBPROCESS_RUN = subprocess.run
+_REAL_POPEN = subprocess.Popen  # subprocess.run() is built on it, so both must return
 
 
 def _engine_cmd(port: int, module: str = "mynah._engine_serve") -> str:
@@ -62,8 +77,14 @@ def _never_touch_real_processes(monkeypatch):
         raise AssertionError(f"test reached a real subprocess: {args!r}")
 
     monkeypatch.setattr(manager.subprocess, "run", _forbidden)
+    monkeypatch.setattr(instance_mod.subprocess, "Popen", _forbidden)
     monkeypatch.setattr(manager, "_pgrep", lambda pattern: set())
     monkeypatch.setattr(manager, "_pid_command", lambda pid: "")
+    # No stamp by default — i.e. every candidate looks like a child of a
+    # version that predates the stamp. `_pid_environ` needs its OWN stub: it
+    # swallows exceptions by design, so the `subprocess.run` guard above would
+    # be caught and silently degrade to "no stamp" instead of failing the test.
+    monkeypatch.setattr(manager, "_pid_environ", lambda pid: "")
     monkeypatch.setattr(manager, "_kill_pid",
                         lambda pid: pytest.fail(f"unmocked _kill_pid({pid})"))
     monkeypatch.setattr(manager.state_mod, "read", lambda: None)
@@ -72,7 +93,8 @@ def _never_touch_real_processes(monkeypatch):
 
 
 def _reap(monkeypatch, procs: dict[int, str], cfg: Config | None = None,
-          prior: SupervisorState | None = None) -> tuple[int, list[int]]:
+          prior: SupervisorState | None = None,
+          envs: dict[int, str] | None = None) -> tuple[int, list[int]]:
     """Run the reaper against a fake process table. Returns (count, killed pids).
 
     `_pgrep` is faked by applying the REAL sweep patterns to the fake table, so
@@ -85,6 +107,8 @@ def _reap(monkeypatch, procs: dict[int, str], cfg: Config | None = None,
         manager, "_pgrep",
         lambda pattern: {pid for pid, cmd in procs.items() if re.search(pattern, cmd)})
     monkeypatch.setattr(manager, "_kill_pid", lambda pid: killed.append(pid) or True)
+    if envs is not None:
+        monkeypatch.setattr(manager, "_pid_environ", lambda pid: envs.get(pid, ""))
     if prior is not None:
         monkeypatch.setattr(manager.state_mod, "read", lambda: prior)
         monkeypatch.setattr(manager.state_mod, "pid_alive", lambda pid: pid in procs)
@@ -209,3 +233,166 @@ def test_engine_whose_port_is_unreadable_is_spared(monkeypatch):
 def test_our_ports_covers_public_and_internal_ports():
     assert manager._our_ports(_cfg(8765, relay_ports=(8766,))) == {8765, 8766, 18766}
     assert manager._our_ports(None) == set()
+
+
+# --- layer 2: the $MYNAH_HOME ownership stamp -------------------------------
+
+def _env_dump(cmd: str, home: str | None, tail: str = "LANG=en_US.UTF-8") -> str:
+    """What `ps -Eww -o command=` prints: argv, then the environment."""
+    stamp = f"{paths.home_env_var()}={home} " if home is not None else ""
+    return f"{cmd} HF_HOME=/Users/dev/.cache/huggingface {stamp}{tail}".strip()
+
+
+def test_engine_stamped_for_another_home_is_spared_on_our_own_ports(monkeypatch):
+    """The veto. Two instances sharing a port set is a config collision, not a
+    licence to kill: a stamp naming another home is positive proof of whose
+    process this is, and outranks every port coincidence."""
+    procs = {29848: _engine_cmd(8765), 29850: _engine_cmd(8767, "mynah._llm_serve")}
+    envs = {pid: _env_dump(cmd, "/Users/dev/checkout/.mynah-test")
+            for pid, cmd in procs.items()}
+    count, killed = _reap(monkeypatch, procs, _cfg(8765, 8767), envs=envs)
+    assert (count, killed) == (0, [])
+
+
+def test_recorded_child_pid_stamped_elsewhere_is_spared(monkeypatch):
+    """The veto outranks our own supervisor.json too — a recorded pid that now
+    answers for another home is a recycled pid, not our child."""
+    procs = {4242: _engine_cmd(8765)}
+    envs = {4242: _env_dump(procs[4242], "/Users/dev/checkout/.mynah-test")}
+    prior = SupervisorState(pid=1, instances=[
+        InstanceState(role="dictation", port=8765, model="m", child_pid=4242)])
+    count, killed = _reap(monkeypatch, procs, _cfg(8765), prior=prior, envs=envs)
+    assert (count, killed) == (0, [])
+
+
+def test_our_stamp_authorises_the_kill_without_port_evidence(monkeypatch, tmp_path):
+    """A child of ours on a port since edited out of the config is still ours."""
+    monkeypatch.setenv("MYNAH_HOME", str(tmp_path / "home"))
+    procs = {4242: _engine_cmd(19765)}
+    envs = {4242: _env_dump(procs[4242], str(tmp_path / "home"))}
+    _, killed = _reap(monkeypatch, procs, _cfg(8765), envs=envs)
+    assert killed == [4242]
+
+
+def test_unstamped_child_of_an_older_version_still_dies_by_port(monkeypatch):
+    """The upgrade path: orphans spawned before the stamp existed carry no
+    stamp at all. If "has a stamp" were the only gate they would be immortal
+    and would wedge our port forever."""
+    procs = {4242: _engine_cmd(8765), 4243: _legacy_cmd(8767)}
+    envs = {pid: _env_dump(cmd, None) for pid, cmd in procs.items()}
+    count, killed = _reap(monkeypatch, procs, _cfg(8765, 8767), envs=envs)
+    assert sorted(killed) == [4242, 4243]
+    assert count == 2
+
+
+def test_unreadable_environment_grants_no_proof(monkeypatch):
+    """`ps -E` blocked/failed: no stamp, and the ports are not ours — spare."""
+    procs = {4242: _engine_cmd(19765)}
+    count, killed = _reap(monkeypatch, procs, _cfg(8765), envs={4242: ""})
+    assert (count, killed) == (0, [])
+
+
+def test_unreadable_environment_casts_no_veto(monkeypatch):
+    """...but it must not block a kill the port evidence already justifies, or
+    a machine where `ps -E` is unavailable could never reclaim its own port."""
+    procs = {4242: _engine_cmd(8765)}
+    _, killed = _reap(monkeypatch, procs, _cfg(8765), envs={4242: ""})
+    assert killed == [4242]
+
+
+# --- _home_stamp parsing ----------------------------------------------------
+
+@pytest.mark.parametrize("home, dump, expected", [
+    ("/Users/dev/.mynah", _env_dump("cmd", "/Users/dev/.mynah"), "ours"),
+    ("/Users/dev/.mynah", _env_dump("cmd", "/Users/dev/.mynah-test"), "other"),
+    # a longer foreign home must not match ours as a prefix, nor ours theirs
+    ("/Users/dev/.mynah-test", _env_dump("cmd", "/Users/dev/.mynah"), "other"),
+    # homes may contain spaces: anchoring on our exact value survives them
+    ("/Users/dev/My Home/.mynah", _env_dump("cmd", "/Users/dev/My Home/.mynah"), "ours"),
+    ("/Users/dev/My", _env_dump("cmd", "/Users/dev/My Home/.mynah"), "other"),
+    # last variable in the dump: end-of-string is a valid boundary
+    ("/Users/dev/.mynah", _env_dump("cmd", "/Users/dev/.mynah", tail=""), "ours"),
+    # no stamp at all (pre-upgrade child) and no dump at all (ps unreadable)
+    ("/Users/dev/.mynah", _env_dump("cmd", None), "unknown"),
+    ("/Users/dev/.mynah", "", "unknown"),
+])
+def test_home_stamp(monkeypatch, home, dump, expected):
+    monkeypatch.setattr(manager, "_pid_environ", lambda pid: dump)
+    assert manager._home_stamp(4242, home) == expected
+
+
+def test_home_stamp_never_raises_on_a_regex_hostile_home(monkeypatch):
+    """Home paths are user data, not patterns."""
+    home = "/Users/dev/.mynah (backup) [+]"
+    monkeypatch.setattr(manager, "_pid_environ", lambda pid: _env_dump("cmd", home))
+    assert manager._home_stamp(4242, home) == "ours"
+
+
+# --- the other half: children are actually born with the stamp --------------
+
+class _FakeProc:
+    pid = 4242
+
+    def poll(self):
+        return 0
+
+
+def test_engine_child_is_born_with_the_home_stamp(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    monkeypatch.setenv("MYNAH_HOME", str(home))
+    cfg = Config(instances=[InstanceCfg(role="dictation", port=8765)])
+    si = ServeInstance(cfg, cfg.instances[0])
+    captured = {}
+
+    def fake_serve(spec, *, stdout, stderr):
+        captured["env"] = dict(spec.env)
+        return _FakeProc()
+
+    monkeypatch.setattr(si.backend, "serve", fake_serve)
+    si.start()
+    si._log_fh.close()
+    assert captured["env"][paths.home_env_var()] == str(home)
+    assert "HF_HOME" in captured["env"]  # the pre-existing pin is untouched
+
+
+def test_relay_child_is_born_with_the_home_stamp(monkeypatch, tmp_path):
+    """The relay holds the PUBLIC port, so it is the process an orphan sweep
+    most needs to attribute — it must carry the stamp too."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("MYNAH_HOME", str(home))
+    cfg = Config(instances=[InstanceCfg(role="meeting", port=8766, relay=True)])
+    si = ServeInstance(cfg, cfg.instances[0])
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        return _FakeProc()
+
+    monkeypatch.setattr(si.backend, "serve", lambda spec, **kw: _FakeProc())
+    monkeypatch.setattr(instance_mod.subprocess, "Popen", fake_popen)
+    si.start()
+    si._relay_log_fh.close()
+    assert captured["env"][paths.home_env_var()] == str(home)
+    assert "PATH" in captured["env"]  # inherits the ambient env, plus the stamp
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="ps -E semantics are macOS's")
+def test_ps_really_exposes_our_own_environment(monkeypatch):
+    """The one platform assumption the stamp rests on, checked for real.
+
+    Safe despite the SAFETY NOTE, and the ONLY test here allowed to spawn
+    anything: it restores the subprocess seams and the real `_pid_environ` but
+    never `_kill_pid` (which stays fatal), and the single command it runs is a
+    read-only `ps` against THIS pytest process's own pid.
+
+    Worth the exception because the failure it catches is silent: if macOS ever
+    stops exposing a same-user process's environment, every stamp degrades to
+    "unknown", the reaper quietly falls back to port evidence alone, and
+    nothing else in this file would notice.
+    """
+    monkeypatch.setattr(manager.subprocess, "run", _REAL_SUBPROCESS_RUN)
+    monkeypatch.setattr(manager.subprocess, "Popen", _REAL_POPEN)
+    dump = _REAL_PID_ENVIRON(os.getpid())
+    assert dump, "ps -Eww returned nothing for our own pid"
+    assert "PATH=" in dump, f"no environment in the ps dump: {dump[:200]!r}"
