@@ -1,6 +1,7 @@
 """A single engine instance: one `mlx-qwen3-asr serve` subprocess on one port."""
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import sys
@@ -69,7 +70,18 @@ class ServeInstance:
             # supervisor's model-presence gate checks cfg.hf_home(), so the
             # engine must resolve the SAME cache no matter how the supervisor
             # was launched (launchd plist, foreground `mynah up`, stale env).
-            env={"HF_HOME": str(self.cfg.hf_home())},
+            env={
+                "HF_HOME": str(self.cfg.hf_home()),
+                # Ownership stamp: which Mynah instance this child belongs to.
+                # A machine can run several (a dev checkout, a test run, a
+                # second MYNAH_HOME), and their engines are indistinguishable
+                # by command line alone — which is how the orphan reaper came
+                # to SIGKILL a live instance's engines on 2026-08-20. Stamped
+                # explicitly rather than inherited so it is present and
+                # RESOLVED no matter how the supervisor was launched (launchd
+                # plist, foreground `mynah up`, a shell with no MYNAH_HOME).
+                paths.home_env_var(): str(paths.home()),
+            },
         )
         self.proc = self.backend.serve(spec, stdout=self._log_fh, stderr=self._log_fh)
         self.state.child_pid = self.proc.pid
@@ -89,6 +101,10 @@ class ServeInstance:
                 "--upstream", str(self.inst.engine_port),
             ],
             stdout=self._relay_log_fh, stderr=self._relay_log_fh,
+            # Same ownership stamp as the engine child (see start()) — the
+            # relay holds the PUBLIC port, so it is the one an orphan sweep
+            # most needs to attribute correctly.
+            env={**os.environ, paths.home_env_var(): str(paths.home())},
             start_new_session=True,
         )
 
