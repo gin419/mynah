@@ -10,6 +10,9 @@ read at the wrong millisecond silenced dictation for 39 hours, and every layer
 that should have caught it instead helped hide it. All six links are closed —
 plus the last remaining self-exit the audit turned up on the way out.
 
+The same audit turned up a seventh way engines died, unrelated to the config:
+the orphan reaper could not tell its own children from another instance's.
+
 ### Fixed
 - **A bad config killed the supervisor before it could say so** — `_supervise`
   caught `ConfigError` and exited 1; launchd's `KeepAlive={SuccessfulExit:
@@ -90,6 +93,23 @@ plus the last remaining self-exit the audit turned up on the way out.
   restart, no backoff, no crash-loop budget and no breaker. Ordinary
   unhealthiness (no answer, 404, 5xx) still force-restarts exactly as before.
 
+- **The orphan reaper could kill ANOTHER Mynah instance's engines** — at
+  startup the supervisor sweeps the machine for leftover engine processes
+  (`pgrep -f "mynah\.(_engine_serve|diarize_serve|relay|_llm_serve)"`) and
+  SIGKILLs the matches. The identity check before each kill only proved "this
+  is *a* Mynah engine", never "this is *mine*", so a second instance on the
+  same machine — a dev checkout, a test run, another `MYNAH_HOME` — reaped the
+  live one. On 2026-08-20 that killed a working desktop session's dictation,
+  meeting and Enhance engines (exit code `-9`).
+  A kill now also requires **proof of ownership**, as the union of independent
+  proofs: the pid is a `child_pid` in *our* `run/supervisor.json`, **or** its
+  argv binds a port *our* config owns (`--port` / relay `--listen` /
+  `--upstream`), **or** its environment carries *our* `$MYNAH_HOME`. A stamp
+  naming a *different* home vetoes the kill outright, even when the ports
+  collide. Everything else is left alone and logged: sparing an orphan costs a
+  port conflict, which the pre-spawn gate already reports in plain words, while
+  killing a stranger costs silent data loss.
+
 ### Changed
 - **`mynah status` and `mynah doctor` report a degraded service** — `status` no
   longer exits before printing a line when the config is unusable; it names the
@@ -126,6 +146,15 @@ plus the last remaining self-exit the audit turned up on the way out.
 - **`AsrBackend.health()` returns `Health`, not `bool`** (internal API). It is
   bool-ish, so `if backend.health(...)` is unchanged; identity checks
   (`is True` / `is False`) are not.
+
+### Added
+- **Engine children are born with an instance stamp** — `$MYNAH_HOME` is now
+  written into every engine and relay subprocess's environment (previously only
+  `HF_HOME` was), so the reaper can tell its own children from another
+  instance's. The union above keeps upgrades safe: orphans spawned by earlier
+  versions carry no stamp and are still reclaimable by their port, so an
+  upgrade never strands an unkillable process on a port the new supervisor
+  needs.
 
 ## [0.1.1] - 2026-07-19
 

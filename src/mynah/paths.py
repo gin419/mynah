@@ -21,6 +21,16 @@ def home() -> Path:
     return base
 
 
+def home_env_var() -> str:
+    """Name of the env var that pins the runtime home ("MYNAH_HOME").
+
+    Public because it is also the ownership stamp every engine child is born
+    with: the supervisor writes it into the child's environment and the orphan
+    reaper reads it back to tell its own children from another instance's.
+    """
+    return _ENV_HOME
+
+
 def config_path() -> Path:
     return home() / "config.toml"
 
