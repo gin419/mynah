@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ..config import Config, ConfigError, InstanceCfg
 from .. import paths
-from .instance import ServeInstance, listener_pids
+from .instance import ServeInstance, fire_extra_args, listener_pids
 from . import control
 from . import state as state_mod
 from .state import ConfigErrorState, StandbyState, SupervisorState
@@ -366,7 +366,8 @@ def _spawn_signature(cfg: Config, inst: InstanceCfg) -> tuple:
     """
     return (cfg.server.host, cfg.server.api_key, str(cfg.hf_home()),
             inst.engine, inst.model, inst.port, inst.engine_port,
-            inst.dtype, inst.relay, inst.diarize, inst.warmup, inst.tidy_effective)
+            inst.dtype, inst.relay, inst.diarize, inst.warmup, inst.tidy_effective,
+            fire_extra_args(cfg, inst))
 
 
 def _warmup_wav() -> Path | None:

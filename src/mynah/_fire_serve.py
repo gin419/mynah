@@ -49,6 +49,12 @@ FALLBACK_HF_REPO = "Qwen/Qwen3-ASR-0.6B"
 PRIMARY_NAME = "fireredasr2-aed"
 PRIMARY_NAME_MLX = "fireredasr2-aed-mlx"
 FALLBACK_NAME = "qwen3-asr-0.6b"
+FALLBACK_NAME_17B = "qwen3-asr-1.7b"
+FALLBACK_TARGETS = (FALLBACK_NAME, FALLBACK_NAME_17B, "off")
+
+
+class FireEngineError(RuntimeError):
+    """The primary engine raised and no fallback produced an answer."""
 
 # Anything longer than this is refused rather than chunked for minutes on a
 # dictation endpoint (a runaway upload must not pin the engine thread).
@@ -70,7 +76,13 @@ class FireService:
 
     def __init__(self, primary: Engine, fallback_factory: Callable[[], Engine] | None,
                  *, log: Callable[[str], None] = _log, primary_name: str = PRIMARY_NAME,
-                 tidy: Callable[[str], str] | None = None):
+                 tidy: Callable[[str], str] | None = None,
+                 fallback: str = FALLBACK_NAME,
+                 forward: Callable[[np.ndarray], str] | None = None):
+        if fallback not in FALLBACK_TARGETS:
+            raise ValueError(f"unknown fallback {fallback!r}")
+        self.fallback = fallback
+        self._forward = forward  # 1.7B: ask the already-running meeting instance
         self.primary_name = primary_name
         self._tidy = tidy  # applied to FireRed's own output only; the Qwen fallback is untouched
         self._primary = primary
@@ -132,11 +144,19 @@ class FireService:
         if audio_norm.peak_of(samples) <= audio_norm.SILENCE_PEAK:
             return "", self.primary_name
 
+        if self.fallback == "off":
+            if reason != "empty result":
+                raise FireEngineError(reason)
+            return "", self.primary_name  # honest (possibly empty) result
+
+        if self.fallback == FALLBACK_NAME_17B:
+            return self._fallback_17b(x, samples, gain, reason)
+
         fb = self._get_fallback()
         if fb is None:
             return "", self.primary_name
         self.fallback_count += 1
-        self._log(f"FALLBACK to {FALLBACK_NAME}: {self.primary_name} gave {reason} "
+        self._log(f"FALLBACK to {FALLBACK_NAME} (in-process): {self.primary_name} gave {reason} "
                   f"(peak={audio_norm.peak_of(samples):.4f}, gain={gain:.1f}x, "
                   f"fallbacks so far={self.fallback_count})")
         try:
@@ -144,6 +164,22 @@ class FireService:
         except Exception as exc:  # noqa: BLE001
             self._log(f"fallback engine error: {type(exc).__name__}: {exc}")
             return "", FALLBACK_NAME
+
+    def _fallback_17b(self, x, samples, gain, reason) -> tuple[str, str]:
+        """Forward to the meeting instance's 1.7B; never loads a second copy."""
+        self.fallback_count += 1
+        self._log(f"FALLBACK to {FALLBACK_NAME_17B} (meeting instance): {self.primary_name} gave "
+                  f"{reason} (peak={audio_norm.peak_of(samples):.4f}, gain={gain:.1f}x, "
+                  f"fallbacks so far={self.fallback_count})")
+        try:
+            if self._forward is None:
+                raise RuntimeError("no meeting instance configured")
+            return (self._forward(x) or "").strip(), FALLBACK_NAME_17B
+        except Exception as exc:  # noqa: BLE001 — forward failure falls through
+            self._log(f"fallback forward failed: {type(exc).__name__}: {exc}")
+            if reason != "empty result":
+                raise FireEngineError(reason) from exc
+            return "", self.primary_name
 
 
 # ---------------------------------------------------------------- real engines
@@ -203,6 +239,39 @@ def build_mlx_engine(model_dir: Path, dtype: str = "float16", beam_size: int = 3
         return _SPECIAL.sub("", getattr(out, "text", "") or "").strip()
 
     run(np.full(16000, 1e-3, np.float32))  # compile / warm on this thread
+    return run
+
+
+_DIARIZE_LABEL = re.compile(r"〔[^〕]{0,24}〕\s*")
+
+
+def build_meeting_forward(base_url: str, api_key: str, *, timeout: float = 60.0) -> Engine:
+    """POST the audio (16 kHz mono wav) to the running meeting instance.
+
+    The meeting instance serves diarized text; the `〔发言人N〕` labels are
+    stripped so a dictation answer is plain text.
+    """
+    import io
+    import wave
+
+    import httpx
+
+    url = base_url.rstrip("/") + "/v1/audio/transcriptions"
+
+    def run(samples: np.ndarray) -> str:
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(audio_norm.SAMPLE_RATE)
+            w.writeframes(pcm.tobytes())
+        r = httpx.post(url, headers={"Authorization": f"Bearer {api_key}"},
+                       files={"file": ("fallback.wav", buf.getvalue(), "audio/wav")},
+                       data={"response_format": "json"}, timeout=timeout)
+        r.raise_for_status()
+        return _DIARIZE_LABEL.sub("", str(r.json().get("text", ""))).strip()
+
     return run
 
 
@@ -328,8 +397,11 @@ def create_app(service_factory: Callable[[], FireService], *, api_keys: set[str]
             raise HTTPException(status_code=413, detail="audio too long")
 
         async with holder["lock"]:
-            text, used = await asyncio.get_running_loop().run_in_executor(
-                primary_pool, service.transcribe, samples)
+            try:
+                text, used = await asyncio.get_running_loop().run_in_executor(
+                    primary_pool, service.transcribe, samples)
+            except FireEngineError as exc:
+                raise HTTPException(status_code=502, detail=f"engine error: {exc}")
         if fmt == "text":
             return PlainTextResponse(text)
         return JSONResponse({"text": text, "engine": used})
@@ -354,6 +426,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dtype", default="float16")  # mlx runtime only; sherpa ignores it
     p.add_argument("--tidy", choices=("on", "off"), default="on")  # casing + punctuation
     p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--fallback", choices=FALLBACK_TARGETS, default=FALLBACK_NAME)
+    p.add_argument("--fallback-url", default="")  # meeting instance, for qwen3-asr-1.7b
     args = p.parse_args(argv)
     if not args.api_key.strip():
         raise SystemExit(f"mynah._fire_serve: {_NO_KEY_ERROR}")
@@ -373,7 +447,11 @@ def main(argv: list[str] | None = None) -> int:
             from . import tidy as tidy_mod
             terms = tidy_mod.load_terms()
             tidy_fn = lambda t: tidy_mod.tidy(t, terms)  # noqa: E731
-        return FireService(engine, build_qwen_fallback, primary_name=name, tidy=tidy_fn)
+        fwd = None
+        if args.fallback == FALLBACK_NAME_17B and args.fallback_url:
+            fwd = build_meeting_forward(args.fallback_url, args.api_key)
+        return FireService(engine, build_qwen_fallback, primary_name=name, tidy=tidy_fn,
+                           fallback=args.fallback, forward=fwd)
 
     import uvicorn
     threading.Thread(target=_watch_parent, daemon=True).start()
