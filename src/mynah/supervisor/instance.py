@@ -29,6 +29,22 @@ def listener_pids(port: int) -> list[int]:
     return sorted({int(t) for t in out.stdout.split() if t.isdigit()})
 
 
+def fire_extra_args(cfg: Config, inst: InstanceCfg) -> tuple[str, ...]:
+    """Engine CLI flags derived from config for the FireRed engines (else ())."""
+    if not inst.engine.startswith("fireredasr"):
+        return ()
+    args: list[str] = []
+    if not inst.tidy_effective:
+        args += ["--tidy", "off"]
+    fb = inst.fallback_effective
+    args += ["--fallback", fb]
+    if fb == "qwen3-asr-1.7b":
+        meeting = cfg.instance_by_role("meeting")
+        if meeting is not None:
+            args += ["--fallback-url", f"http://127.0.0.1:{meeting.port}"]
+    return tuple(args)
+
+
 class ServeInstance:
     def __init__(self, cfg: Config, inst: InstanceCfg):
         self.cfg = cfg
@@ -66,9 +82,7 @@ class ServeInstance:
             dtype=self.inst.dtype,
             host="127.0.0.1" if self.inst.relay else self.cfg.server.host,
             diarize=self.inst.diarize,
-            extra_args=(("--tidy", "off")
-                        if self.inst.engine.startswith("fireredasr") and not self.inst.tidy_effective
-                        else ()),
+            extra_args=fire_extra_args(self.cfg, self.inst),
             # Pin the child's HF cache to the config-resolved path: the
             # supervisor's model-presence gate checks cfg.hf_home(), so the
             # engine must resolve the SAME cache no matter how the supervisor

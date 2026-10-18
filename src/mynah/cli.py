@@ -422,6 +422,9 @@ def cmd_models(args) -> int:
     if args.models_cmd == "tidy":
         return _models_tidy(args, cfg)
 
+    if args.models_cmd == "fallback":
+        return _models_fallback(args, cfg, hf)
+
     if args.models_cmd == "download":
         specs = _select_download_specs(args, cfg)
         if not specs:
@@ -712,6 +715,55 @@ def _models_tidy(args, cfg) -> int:
     else:
         note = "" if inst.engine.startswith("fireredasr") else " (only FireRed engines use it)"
         print(f"text tidy {'on' if want else 'off'}{note}")
+    return 0
+
+
+def _models_fallback(args, cfg, hf) -> int:
+    """`mynah models fallback <qwen3-asr-0.6b|qwen3-asr-1.7b|off>`.
+
+    Same atomic config edit as `models tidy`. The 1.7B target is served by the
+    already-running meeting instance (no second copy is loaded), so it is
+    refused unless that model is downloaded and the meeting instance enabled.
+    Exit codes: 0 ok, 3 refused (1.7B prerequisites), 1 config trouble.
+    """
+    from .models import registry, status as model_status
+
+    json_mode = getattr(args, "json", False)
+    target = args.target
+
+    def fail(code: int, error: str, detail: str) -> int:
+        if json_mode:
+            print(json.dumps({"error": error, "detail": detail}))
+        else:
+            _err(detail)
+        return code
+
+    if cfg is None:
+        return fail(1, "config", f"no usable config at {paths.config_path()} — run `mynah init`")
+    inst = cfg.instance_by_role("dictation")
+    if inst is None:
+        return fail(1, "config", "config has no 'dictation' instance")
+    if target == "qwen3-asr-1.7b":
+        if not model_status(registry.get("qwen3-asr-1.7b"), hf).present:
+            return fail(3, "not_downloaded",
+                        "qwen3-asr-1.7b is not downloaded — run `mynah models download qwen3-asr-1.7b` first")
+        meeting = cfg.instance_by_role("meeting")
+        if meeting is None or not meeting.enabled:
+            return fail(3, "meeting_disabled",
+                        "the 1.7B fallback is answered by the meeting instance, which is not enabled — "
+                        "run `mynah instance enable meeting` first")
+    changed = inst.fallback_effective != target or inst.fallback != target
+    if changed:
+        try:
+            config_mod.set_instance_fields("dictation", {"fallback": target})
+        except (config_mod.ConfigError, OSError) as exc:
+            return fail(1, "config", str(exc))
+    applies = inst.engine.startswith("fireredasr")
+    if json_mode:
+        print(json.dumps({"dictation_fallback": target, "changed": changed, "applies_to": applies}))
+    else:
+        note = "" if applies else " (only FireRed engines use it)"
+        print(f"fallback -> {target}{note}")
     return 0
 
 
@@ -1151,6 +1203,10 @@ def build_parser() -> argparse.ArgumentParser:
     td = msub.add_parser("tidy", help="turn FireRed casing/punctuation tidy (整理大小写与标点) on or off")
     td.add_argument("state", choices=("on", "off"))
     td.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                    help="machine-readable output")
+    fb = msub.add_parser("fallback", help="choose who answers when FireRed returns empty/errors")
+    fb.add_argument("target", choices=("qwen3-asr-0.6b", "qwen3-asr-1.7b", "off"))
+    fb.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                     help="machine-readable output")
     pr = msub.add_parser("probe-hf", help="probe HuggingFace reachability from THIS process's env")
     pr.add_argument("--repo", default=None, help="repo to probe (default: the enhance model)")

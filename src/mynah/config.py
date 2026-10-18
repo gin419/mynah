@@ -59,6 +59,9 @@ class ServerCfg:
     api_key: str = ""
 
 
+FALLBACK_CHOICES = ("qwen3-asr-0.6b", "qwen3-asr-1.7b", "off")
+
+
 @dataclass
 class InstanceCfg:
     role: str  # "dictation" | "meeting" (free-form; unique per instance)
@@ -73,6 +76,14 @@ class InstanceCfg:
     # Casing/punctuation tidy of FireRed output. None = default: ON for the
     # FireRed engines, irrelevant (and never applied) for everything else.
     tidy_text: bool | None = None
+    # FireRed engines only: who answers when FireRed returns empty / raises.
+    # "qwen3-asr-0.6b" (in-process, default) | "qwen3-asr-1.7b" (forwarded to the
+    # running meeting instance) | "off".
+    fallback: str = "qwen3-asr-0.6b"
+
+    @property
+    def fallback_effective(self) -> str:
+        return self.fallback if self.fallback in FALLBACK_CHOICES else "qwen3-asr-0.6b"
 
     @property
     def tidy_effective(self) -> bool:
