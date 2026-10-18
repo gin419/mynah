@@ -416,6 +416,9 @@ def cmd_models(args) -> int:
     if args.models_cmd == "remove":
         return _models_remove(args, cfg, hf)
 
+    if args.models_cmd == "use":
+        return _models_use(args, cfg, hf)
+
     if args.models_cmd == "download":
         specs = _select_download_specs(args, cfg)
         if not specs:
@@ -598,6 +601,76 @@ def _models_remove(args, cfg, hf) -> int:
     return 0
 
 
+def _runtime_missing(spec) -> str | None:
+    """Why `spec`'s engine cannot run in THIS interpreter — or None."""
+    if spec.engine == "fireredasr-sherpa":
+        import importlib.util
+        if importlib.util.find_spec("sherpa_onnx") is None:
+            return ("the sherpa-onnx runtime is not installed in this Mynah "
+                    "(pip install 'mynah[fire]' / sherpa-onnx)")
+    return None
+
+
+def _models_use(args, cfg, hf) -> int:
+    """`mynah models use <id>` — choose the dictation engine/model.
+
+    Writes engine + model of the `dictation` instance into config.toml
+    atomically (config.set_instance_fields); the running supervisor reloads the
+    file by itself, exactly like `instance enable|disable`. Refuses a model that
+    is not downloaded (the instance would just park on "model not downloaded").
+
+    Exit codes: 0 ok (or already active), 2 unknown / not selectable, 3 refused
+    (not downloaded / runtime missing), 1 config trouble.
+    """
+    from .models import registry, status as model_status
+
+    json_mode = getattr(args, "json", False)
+
+    def fail(code: int, error: str, detail: str, **extra) -> int:
+        if json_mode:
+            print(json.dumps({"error": error, "detail": detail, **extra}))
+        else:
+            _err(detail)
+        return code
+
+    try:
+        spec = registry.get(args.id)
+    except KeyError:
+        known = [m.id for m in registry.all_models() if registry.is_selectable(m)]
+        return fail(2, "unknown_model",
+                    f"unknown model id '{args.id}' — selectable ids: {', '.join(known)}",
+                    known=known)
+    if not registry.is_selectable(spec):
+        return fail(2, "not_selectable",
+                    f"'{spec.id}' ({spec.role}) cannot be used as the dictation engine")
+    if not model_status(spec, hf).present:
+        return fail(3, "not_downloaded",
+                    f"'{spec.id}' is not downloaded — run `mynah models download {spec.id}` first")
+    missing = _runtime_missing(spec)
+    if missing:
+        return fail(3, "runtime_missing", missing)
+    if cfg is None:
+        return fail(1, "config", f"no usable config at {paths.config_path()} — run `mynah init`")
+    inst = cfg.instance_by_role("dictation")
+    if inst is None:
+        return fail(1, "config", "config has no 'dictation' instance")
+
+    changed = not (inst.model == spec.id and inst.engine == spec.engine)
+    if changed:
+        try:
+            config_mod.set_instance_fields("dictation", {"engine": spec.engine, "model": spec.id})
+        except (config_mod.ConfigError, OSError) as exc:
+            return fail(1, "config", str(exc))
+    if json_mode:
+        print(json.dumps({"active_dictation_model": spec.id, "engine": spec.engine,
+                          "changed": changed}))
+    elif changed:
+        print(f"dictation engine -> {spec.id} ({spec.engine}); the running service reloads the config by itself")
+    else:
+        print(f"dictation engine already {spec.id}")
+    return 0
+
+
 def _human_bytes(n: int) -> str:
     # Deleting a half-finished download is a normal reason to run this, and
     # "freed 0.00 GB" reads like nothing happened. Scale to the number's size.
@@ -612,7 +685,8 @@ def _select_download_specs(args, cfg):
     if args.all:
         # skip gated by default unless explicitly named / diarization enabled
         want_gated = bool(cfg and cfg.diarization.enabled)
-        return [s for s in registry.all_models() if want_gated or not s.gated]
+        return [s for s in registry.all_models()
+                if not s.advanced and (want_gated or not s.gated)]
     if args.role:
         return registry.by_role(args.role)
     if args.id:
@@ -1026,6 +1100,10 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--force", action="store_true",
                     help="delete even if an enabled instance still references the model, "
                          "or its engine is still running (that role will fail to start)")
+    us = msub.add_parser("use", help="choose the dictation engine/model (must be downloaded)")
+    us.add_argument("id", help="a selectable registry id (see `mynah models list --json`)")
+    us.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                    help="machine-readable output")
     pr = msub.add_parser("probe-hf", help="probe HuggingFace reachability from THIS process's env")
     pr.add_argument("--repo", default=None, help="repo to probe (default: the enhance model)")
     pr.add_argument("--json", action="store_true", help="machine-readable output")

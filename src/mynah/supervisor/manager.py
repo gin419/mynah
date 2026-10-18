@@ -33,7 +33,7 @@ _RECOVER_TICKS = 2  # monitor ticks (~10s) of sustained health needed to declare
 # "stale mynah engine we may kill to reclaim a port" from "someone else's app
 # we must never touch". `mlx_lm server` covers orphans from versions that
 # spawned the Enhance LLM without the `mynah._llm_serve` wrapper.
-_OWN_CMD_MARKERS = ("mynah._engine_serve", "mynah.diarize_serve",
+_OWN_CMD_MARKERS = ("mynah._engine_serve", "mynah.diarize_serve", "mynah._fire_serve",
                     "mynah.relay", "mynah._llm_serve", "mlx_lm server")
 
 
@@ -298,7 +298,7 @@ def _reap_orphan_engines(cfg: Config | None = None) -> int:
     # Pass 2: every Mynah serve module ANYWHERE on this machine. Machine-wide
     # by necessity (an orphan's parent is long gone, so there is no process
     # tree to walk); ownership is decided per-pid below, never by this sweep.
-    swept = _pgrep(r"mynah\.(_engine_serve|diarize_serve|relay|_llm_serve)")
+    swept = _pgrep(r"mynah\.(_engine_serve|diarize_serve|_fire_serve|relay|_llm_serve)")
 
     # Pass 3: legacy raw `mlx_lm server` orphans on OUR configured ports
     # (spawned by versions predating the `mynah._llm_serve` wrapper, so pass 2
