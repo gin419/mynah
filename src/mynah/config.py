@@ -70,6 +70,15 @@ class InstanceCfg:
     enabled: bool = True
     relay: bool = False  # front the engine with a TCP relay (fixes MacWhisper/CFNetwork)
     diarize: bool = False  # serve the diarizing meeting endpoint (Qwen3-ASR + pyannote)
+    # Casing/punctuation tidy of FireRed output. None = default: ON for the
+    # FireRed engines, irrelevant (and never applied) for everything else.
+    tidy_text: bool | None = None
+
+    @property
+    def tidy_effective(self) -> bool:
+        if self.tidy_text is not None:
+            return bool(self.tidy_text)
+        return self.engine.startswith("fireredasr")
 
     @property
     def engine_port(self) -> int:
@@ -306,7 +315,7 @@ hf_home = ""                       # blank -> reuse ~/.cache/huggingface
 # ---- targeted, atomic instance edit -------------------------------------------
 
 
-def set_instance_fields(role: str, fields: dict[str, str]) -> None:
+def set_instance_fields(role: str, fields: "dict[str, str | bool]") -> None:
     """Set string keys (e.g. engine, model) inside ONE `[[instances]]` block.
 
     Same discipline as `mynah instance enable|disable`: the file carries
@@ -343,21 +352,24 @@ def set_instance_fields(role: str, fields: dict[str, str]) -> None:
             break
 
     for key, value in fields.items():
-        if not re.fullmatch(r"[a-z_]+", key) or '"' in value or "\\" in value or "\n" in value:
+        is_bool = isinstance(value, bool)
+        if not re.fullmatch(r"[a-z_]+", key) or (not is_bool and (
+                '"' in value or "\\" in value or "\n" in value)):
             raise ConfigError(f"refusing to write unsafe config field {key!r}")
-        key_re = re.compile(rf"^(\s*{key}\s*=\s*)\"[^\"]*\"")
+        literal = ("true" if value else "false") if is_bool else f'"{value}"'
+        key_re = re.compile(rf"^(\s*{key}\s*=\s*)(?:\"[^\"]*\"|true|false)")
         for i in range(start + 1, end):
             if key_re.match(lines[i]):
                 # Keep any trailing inline comment on the line.
                 tail = lines[i][key_re.match(lines[i]).end():]
                 lead = key_re.match(lines[i]).group(1)
-                lines[i] = f'{lead}"{value}"{tail}'
+                lines[i] = f'{lead}{literal}{tail}'
                 break
         else:
             j = end
             while j > start + 1 and lines[j - 1].strip() == "":
                 j -= 1
-            lines.insert(j, f'{key} = "{value}"\n')
+            lines.insert(j, f'{key} = {literal}\n')
             end += 1
     new_text = "".join(lines)
     try:
