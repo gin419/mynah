@@ -45,6 +45,8 @@ CCBY4 = "CC-BY-4.0"
 CCBY4_URL = "https://creativecommons.org/licenses/by/4.0/"
 QWEN_CREDIT = "Qwen · Alibaba"
 FIRERED_CREDIT = "FireRedASR2 · Xiaohongshu FireRedTeam (ONNX int8 conversion by k2-fsa / sherpa-onnx)"
+FIRERED_MLX_CREDIT = ("FireRedASR2 · Xiaohongshu FireRedTeam (MLX conversion by mlx-community; "
+                      "runtime mlx-audio, MIT)")
 
 REGISTRY: list[ModelSpec] = [
     ModelSpec(
@@ -60,7 +62,7 @@ REGISTRY: list[ModelSpec] = [
     ),
     ModelSpec(
         id="fireredasr2-aed",
-        display_name="FireRed ASR 2",
+        display_name="FireRed ASR 2 (ONNX)",
         engine="fireredasr-sherpa",
         # Official k2-fsa sherpa-onnx conversion (same files as the
         # sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26 release asset).
@@ -77,6 +79,26 @@ REGISTRY: list[ModelSpec] = [
               "only on request. Quiet clips are level-normalised and an empty "
               "result falls back to Qwen3-ASR-0.6B.",
         license=APACHE2, license_url=APACHE2_URL, attribution=FIRERED_CREDIT,
+    ),
+    ModelSpec(
+        id="fireredasr2-aed-mlx",
+        display_name="FireRed ASR 2 (MLX)",
+        engine="fireredasr-mlx",
+        hf_repo="mlx-community/FireRedASR2-AED-mlx",
+        role="dictation",
+        # Measured 2026-10-18: model.safetensors = 4,565,783,672 bytes (float32,
+        # 1.14 B params) + ~335 KB of tokenizer/cmvn/config. Keep >= real.
+        approx_bytes=int(4.6 * GB),
+        quant="fp32",
+        advanced=True,
+        notes="ADVANCED, optional: the same FireRedASR2-AED model as 'FireRed ASR 2 "
+              "(ONNX)', run natively on Apple Silicon via MLX (mlx-audio, MIT). "
+              "Much larger download (float32 weights). Never the default; "
+              "downloaded only on request. Same level-normalisation, text tidy and "
+              "Qwen3-ASR-0.6B empty-result fallback as the ONNX build.",
+        # The mlx-community repo has no model card / license metadata of its own;
+        # it is a mechanical conversion of FireRedTeam/FireRedASR2-AED (Apache-2.0).
+        license=APACHE2, license_url=APACHE2_URL, attribution=FIRERED_MLX_CREDIT,
     ),
     ModelSpec(
         id="qwen3-asr-1.7b",

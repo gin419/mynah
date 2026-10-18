@@ -66,6 +66,9 @@ class ServeInstance:
             dtype=self.inst.dtype,
             host="127.0.0.1" if self.inst.relay else self.cfg.server.host,
             diarize=self.inst.diarize,
+            extra_args=(("--tidy", "off")
+                        if self.inst.engine.startswith("fireredasr") and not self.inst.tidy_effective
+                        else ()),
             # Pin the child's HF cache to the config-resolved path: the
             # supervisor's model-presence gate checks cfg.hf_home(), so the
             # engine must resolve the SAME cache no matter how the supervisor
