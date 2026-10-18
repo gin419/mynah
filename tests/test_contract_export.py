@@ -45,3 +45,18 @@ def test_write_fixture_bundle_for_app(tmp_path, monkeypatch):
     # doctor may need more deps; only assert version+models always export
     assert (out / "version.json").stat().st_size > 20
     assert json.loads((out / "models_report.json").read_text())["models"]
+
+
+def test_models_report_hides_engine_without_runtime(tmp_path, monkeypatch):
+    """A model whose runtime is not installed must not be offered for download."""
+    monkeypatch.setenv("MYNAH_HOME", str(tmp_path / "home"))
+    import importlib.util
+    from mynah import appapi, config
+
+    config.init()
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda n, *a, **k: None if n == "mlx_audio" else real(n, *a, **k))
+    ids = {m["id"] for m in appapi.models_report()["models"]}
+    assert "fireredasr2-aed-mlx" not in ids
+    assert "qwen3-asr-0.6b" in ids
