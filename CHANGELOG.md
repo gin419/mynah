@@ -3,6 +3,13 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [0.3.1] - 2026-10-18
+
+### Added
+- `fireredasr2-aed-mlx` advanced engine (MLX build, 4.6 GB download, optional).
+- Rule-based text tidy for FireRed output (casing and final punctuation);
+  `mynah models tidy on|off`, `tidy_text` in `models list --json`.
+
 ## [0.3.0] - 2026-10-18
 
 Engine choice (task-162). Dictation can now use FireRedASR2-AED as an optional,
