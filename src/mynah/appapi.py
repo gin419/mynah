@@ -57,6 +57,7 @@ COMMANDS: tuple[str, ...] = (
     "models probe-hf",
     "models remove",
     "models status",
+    "models tidy",
     "models use",
     "restart",
     "rotate-key",
@@ -149,11 +150,15 @@ def models_report() -> dict[str, Any]:
         except OSError:
             free_gb = 0.0
     active = registry.DEFAULT_DICTATION_MODEL
+    tidy = False
     if cfg:
         inst = cfg.instance_by_role("dictation")
         if inst:
             active = inst.model
+            tidy = inst.tidy_effective
     return {
+        # Effective "整理大小写与标点" setting of the dictation instance (additive key).
+        "tidy_text": tidy,
         "hf_home": str(hf),
         "free_gb": free_gb,
         "models": models,
