@@ -558,3 +558,29 @@
   FireRed 输出英文为全大写、无标点,是已知特性,需要标点时靠 Enhance。
 - **未做**:镜像包(`scripts/pack_mirror.py` 需把该模型打包上传到 R2 才能走镜像下载);
   FireRed 的 task-160 空输出 44 s 原始 wav 未复测(无该文件)。
+
+## 22. FireRedASR2 第二个引擎(MLX 版)+ 文本整理 + 实测对比(2026-10-18,TASK-162 续)
+
+完整数字见 `docs/fire-engines-comparison.md`。
+
+- **新增** 引擎 `fireredasr-mlx` / 注册表 `fireredasr2-aed-mlx`(高级、可选、不进 `--all`),
+  与 ONNX 版共用 `_fire_serve`(`--runtime mlx`):同一套音量归一、空结果回落 Qwen、HTTP 面。
+  显示名改为 "FireRed ASR 2 (ONNX)" / "FireRed ASR 2 (MLX)"(id 不变)。
+- **事实**:`mlx-community/FireRedASR2-AED-mlx` = 单个 float32 `model.safetensors` 4,565,783,672 字节
+  (sha256 已核对),无模型卡/无许可证元数据——是 Apache-2.0 上游 FireRedTeam/FireRedASR2-AED
+  的机械转换,注册表按 Apache-2.0 并署名 FireRedTeam + mlx-community。运行时是 `mlx-audio`
+  (MIT,模型代码 `stt/models/fireredasr2`),新 extra `fire-mlx`。mlx-audio 要求 `transformers>=5.14`,
+  所以单一 uv.lock 里 transformers 5.13.1→5.17.0、tokenizers 0.22.2→0.23.3(另增 miniaudio、mlx-audio);
+  手工并入 4 个包块 + mynah 块(+76/-20 行),`uv lock --check`/`uv export --locked` 通过。**没有**
+  重打 pkg;pkg 脚本仍只带 `[diarize,fire]`,但锁文件的 transformers 版本已随之变。
+- **线程**:MLX 的 GPU stream 绑线程,所以 `create_app` 现在在**同一个 worker 线程**里构建引擎并推理。
+- **实测结论**:23 段(17 段 Gin 历史录音 + 6 段官方 wav)。0 个空输出(带归一)。MLX 比 ONNX 快约
+  1.5×(0.12 vs 0.18 s/s),但下载 4.6 GB(ONNX 1.2 GB)、常驻约 5 GB。**MLX 原始(未归一)喂 20 s、
+  峰值 0.039 的片段会返回空**——task-160 的故障在 MLX 版复现;归一后正常。两个 FireRed 版都把英文术语音译成汉字
+  ("beta"→"贝塔"),与 Qwen 1.7B 的分歧约 4–6%,并不比 Qwen 0.6B 离 1.7B 更近(2.9%)。
+- **建议**:ONNX 留作高级引擎;MLX 代码保留但不主推(不进 pkg extras、不在 UI 上突出)。
+- **文本整理**(`tidy.py`,规则、确定性、无模型):仅对 FireRed 输出(Qwen 回落不动),补英文大小写
+  与句末标点,不改汉字/数字,已干净文本原样通过且幂等。配置 `tidy_text`(缺省:FireRed 引擎开);
+  `mynah models tidy on|off [--json]` 原子写配置;`models list --json` 顶层加 `tidy_text`;
+  用户词表 `~/.mynah/tidy_terms.txt`。局限:中文内部逗号不猜;长英文串内断句是启发式;未知专有名词小写。
+  若规则不够,备选是 sherpa-onnx 的 CT-Transformer 中英标点模型(70–280 MB),需另行决定。

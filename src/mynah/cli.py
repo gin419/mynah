@@ -419,6 +419,9 @@ def cmd_models(args) -> int:
     if args.models_cmd == "use":
         return _models_use(args, cfg, hf)
 
+    if args.models_cmd == "tidy":
+        return _models_tidy(args, cfg)
+
     if args.models_cmd == "download":
         specs = _select_download_specs(args, cfg)
         if not specs:
@@ -608,6 +611,11 @@ def _runtime_missing(spec) -> str | None:
         if importlib.util.find_spec("sherpa_onnx") is None:
             return ("the sherpa-onnx runtime is not installed in this Mynah "
                     "(pip install 'mynah[fire]' / sherpa-onnx)")
+    if spec.engine == "fireredasr-mlx":
+        import importlib.util
+        if importlib.util.find_spec("mlx_audio") is None:
+            return ("the mlx-audio runtime is not installed in this Mynah "
+                    "(pip install 'mynah[fire-mlx]' / mlx-audio)")
     return None
 
 
@@ -668,6 +676,42 @@ def _models_use(args, cfg, hf) -> int:
         print(f"dictation engine -> {spec.id} ({spec.engine}); the running service reloads the config by itself")
     else:
         print(f"dictation engine already {spec.id}")
+    return 0
+
+
+def _models_tidy(args, cfg) -> int:
+    """`mynah models tidy on|off` — casing/punctuation tidy of the dictation instance.
+
+    Same atomic, validated, line-level config edit as `models use`; the running
+    supervisor sees the changed spawn signature and restarts that engine.
+    """
+    json_mode = getattr(args, "json", False)
+    want = args.state == "on"
+
+    def fail(error: str, detail: str) -> int:
+        if json_mode:
+            print(json.dumps({"error": error, "detail": detail}))
+        else:
+            _err(detail)
+        return 1
+
+    if cfg is None:
+        return fail("config", f"no usable config at {paths.config_path()} — run `mynah init`")
+    inst = cfg.instance_by_role("dictation")
+    if inst is None:
+        return fail("config", "config has no 'dictation' instance")
+    changed = inst.tidy_effective != want or inst.tidy_text is None
+    if changed:
+        try:
+            config_mod.set_instance_fields("dictation", {"tidy_text": want})
+        except (config_mod.ConfigError, OSError) as exc:
+            return fail("config", str(exc))
+    if json_mode:
+        print(json.dumps({"tidy_text": want, "changed": changed,
+                          "applies_to": inst.engine.startswith("fireredasr")}))
+    else:
+        note = "" if inst.engine.startswith("fireredasr") else " (only FireRed engines use it)"
+        print(f"text tidy {'on' if want else 'off'}{note}")
     return 0
 
 
@@ -1103,6 +1147,10 @@ def build_parser() -> argparse.ArgumentParser:
     us = msub.add_parser("use", help="choose the dictation engine/model (must be downloaded)")
     us.add_argument("id", help="a selectable registry id (see `mynah models list --json`)")
     us.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                    help="machine-readable output")
+    td = msub.add_parser("tidy", help="turn FireRed casing/punctuation tidy (整理大小写与标点) on or off")
+    td.add_argument("state", choices=("on", "off"))
+    td.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                     help="machine-readable output")
     pr = msub.add_parser("probe-hf", help="probe HuggingFace reachability from THIS process's env")
     pr.add_argument("--repo", default=None, help="repo to probe (default: the enhance model)")

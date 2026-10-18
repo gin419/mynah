@@ -357,7 +357,7 @@ def test_models_report_new_keys_and_contract_unchanged(env):
     assert by_id["qwen3-asr-0.6b"]["selectable"] and not by_id["qwen3-asr-0.6b"]["advanced"]
     assert by_id["qwen3-asr-1.7b"]["selectable"]  # meeting-role ASR can still be chosen
     assert not by_id["qwen3.5-4b"]["selectable"] and not by_id["qwen3-aligner"]["selectable"]
-    assert by_id["fireredasr2-aed"]["display_name"] == "FireRed ASR 2"
+    assert by_id["fireredasr2-aed"]["display_name"] == "FireRed ASR 2 (ONNX)"
     assert all(m["display_name"] for m in rep["models"])
     assert appapi.BACKEND_API == 1
 

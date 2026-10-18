@@ -1,4 +1,8 @@
-"""FireRedASR2-AED engine server (sherpa-onnx runtime).
+"""FireRedASR2-AED engine server (two runtimes: sherpa-onnx ONNX, or MLX).
+
+`--runtime sherpa` (default) loads the k2-fsa int8 ONNX conversion;
+`--runtime mlx` loads `mlx-community/FireRedASR2-AED-mlx` through mlx-audio.
+Everything else (normalisation, empty -> Qwen fallback, HTTP surface) is shared.
 
 Serves the same OpenAI-compatible surface as the Qwen engine —
 `POST /v1/audio/transcriptions`, `GET /v1/models` (the supervisor's health
@@ -43,6 +47,7 @@ from . import audio_norm
 
 FALLBACK_HF_REPO = "Qwen/Qwen3-ASR-0.6B"
 PRIMARY_NAME = "fireredasr2-aed"
+PRIMARY_NAME_MLX = "fireredasr2-aed-mlx"
 FALLBACK_NAME = "qwen3-asr-0.6b"
 
 # Anything longer than this is refused rather than chunked for minutes on a
@@ -64,7 +69,10 @@ class FireService:
     """Normalise -> primary -> (empty|error ? lazy fallback). No I/O, no HTTP."""
 
     def __init__(self, primary: Engine, fallback_factory: Callable[[], Engine] | None,
-                 *, log: Callable[[str], None] = _log):
+                 *, log: Callable[[str], None] = _log, primary_name: str = PRIMARY_NAME,
+                 tidy: Callable[[str], str] | None = None):
+        self.primary_name = primary_name
+        self._tidy = tidy  # applied to FireRed's own output only; the Qwen fallback is untouched
         self._primary = primary
         self._fallback_factory = fallback_factory
         self._fallback: Engine | None = None
@@ -96,10 +104,19 @@ class FireService:
             return None
         return self._fallback
 
+    def _apply_tidy(self, text: str) -> str:
+        if self._tidy is None:
+            return text
+        try:
+            return self._tidy(text) or text
+        except Exception as exc:  # noqa: BLE001 — tidy must never lose a transcript
+            self._log(f"tidy failed ({type(exc).__name__}); returning raw text")
+            return text
+
     def transcribe(self, samples: np.ndarray) -> tuple[str, str]:
         """Return (text, engine_used). Never raises on engine trouble."""
         if samples is None or samples.size == 0:
-            return "", PRIMARY_NAME
+            return "", self.primary_name
         x, gain = audio_norm.normalise_level(samples)
         text = ""
         reason = "empty result"
@@ -109,17 +126,17 @@ class FireService:
             reason = f"{type(exc).__name__}: {exc}"
             self._log(f"primary engine error: {reason}")
         if text.strip():
-            return text.strip(), PRIMARY_NAME
+            return self._apply_tidy(text.strip()), self.primary_name
 
         # Pure silence is an honest empty answer: don't spend a model load on it.
         if audio_norm.peak_of(samples) <= audio_norm.SILENCE_PEAK:
-            return "", PRIMARY_NAME
+            return "", self.primary_name
 
         fb = self._get_fallback()
         if fb is None:
-            return "", PRIMARY_NAME
+            return "", self.primary_name
         self.fallback_count += 1
-        self._log(f"FALLBACK to {FALLBACK_NAME}: {PRIMARY_NAME} gave {reason} "
+        self._log(f"FALLBACK to {FALLBACK_NAME}: {self.primary_name} gave {reason} "
                   f"(peak={audio_norm.peak_of(samples):.4f}, gain={gain:.1f}x, "
                   f"fallbacks so far={self.fallback_count})")
         try:
@@ -156,6 +173,36 @@ def build_sherpa_engine(model_dir: Path, num_threads: int = 4) -> Engine:
         rec.decode_stream(s)
         return _SPECIAL.sub("", s.result.text or "").strip()
 
+    return run
+
+
+def build_mlx_engine(model_dir: Path, dtype: str = "float16", beam_size: int = 3) -> Engine:
+    """FireRedASR2-AED through mlx-audio (MIT) from the MLX weights directory.
+
+    The published weights are float32 (4.57 GB); `dtype="float16"` halves the
+    resident size. The model must be built AND run on the same thread (MLX binds
+    GPU streams per thread) — `create_app` runs the whole factory on the worker.
+    """
+    import mlx.core as mx
+    from mlx.utils import tree_map
+    from mlx_audio.stt.utils import load_model
+
+    for name in ("model.safetensors", "config.json", "dict.txt", "cmvn.json"):
+        if not (model_dir / name).exists():
+            raise FileNotFoundError(f"FireRed MLX file missing: {name} (in {model_dir})")
+    model = load_model(str(model_dir))
+    if dtype in ("float16", "bfloat16"):
+        target = getattr(mx, dtype)
+        model.update(tree_map(
+            lambda p: p.astype(target) if isinstance(p, mx.array) and p.dtype == mx.float32 else p,
+            model.parameters()))
+        mx.eval(model.parameters())
+
+    def run(samples: np.ndarray) -> str:
+        out = model.generate(mx.array(samples.astype(np.float32)), beam_size=beam_size)
+        return _SPECIAL.sub("", getattr(out, "text", "") or "").strip()
+
+    run(np.full(16000, 1e-3, np.float32))  # compile / warm on this thread
     return run
 
 
@@ -218,7 +265,9 @@ def create_app(service_factory: Callable[[], FireService], *, api_keys: set[str]
     @asynccontextmanager
     async def lifespan(app_):
         _log(f"loading {model_name} ...")
-        holder["service"] = service_factory()
+        # Build on the SAME worker thread that will run inference (MLX streams).
+        holder["service"] = await asyncio.get_running_loop().run_in_executor(
+            primary_pool, service_factory)
         holder["lock"] = asyncio.Lock()
         _log("engine ready")
         yield
@@ -300,20 +349,35 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--api-key", dest="api_key", default="")
-    p.add_argument("--model", default="csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26")
-    p.add_argument("--dtype", default="float16")  # accepted for spec parity, unused
+    p.add_argument("--runtime", choices=("sherpa", "mlx"), default="sherpa")
+    p.add_argument("--model", default="")
+    p.add_argument("--dtype", default="float16")  # mlx runtime only; sherpa ignores it
+    p.add_argument("--tidy", choices=("on", "off"), default="on")  # casing + punctuation
     p.add_argument("--threads", type=int, default=4)
     args = p.parse_args(argv)
     if not args.api_key.strip():
         raise SystemExit(f"mynah._fire_serve: {_NO_KEY_ERROR}")
 
+    runtime = args.runtime
+    name = PRIMARY_NAME_MLX if runtime == "mlx" else PRIMARY_NAME
+    repo = args.model or ("mlx-community/FireRedASR2-AED-mlx" if runtime == "mlx" else
+                          "csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26")
+
     def factory() -> FireService:
-        engine = build_sherpa_engine(find_model_dir(args.model), args.threads)
-        return FireService(engine, build_qwen_fallback)
+        if runtime == "mlx":
+            engine = build_mlx_engine(find_model_dir(repo), args.dtype)
+        else:
+            engine = build_sherpa_engine(find_model_dir(repo), args.threads)
+        tidy_fn = None
+        if args.tidy == "on":
+            from . import tidy as tidy_mod
+            terms = tidy_mod.load_terms()
+            tidy_fn = lambda t: tidy_mod.tidy(t, terms)  # noqa: E731
+        return FireService(engine, build_qwen_fallback, primary_name=name, tidy=tidy_fn)
 
     import uvicorn
     threading.Thread(target=_watch_parent, daemon=True).start()
-    app = create_app(factory, api_keys={args.api_key})
+    app = create_app(factory, api_keys={args.api_key}, model_name=name)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0
 
