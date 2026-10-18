@@ -3,6 +3,19 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [0.3.0] - 2026-10-18
+
+Engine choice (task-162). Dictation can now use FireRedASR2-AED as an optional,
+advanced engine; Qwen stays the default and nothing new downloads by itself.
+
+### Added
+- `fireredasr2-aed` model (Apache-2.0, ~1.2 GB int8 ONNX via sherpa-onnx), flagged
+  advanced: skipped by every default download, fetched only when named.
+- `mynah models use <id>` switches the dictation engine atomically.
+- Quiet audio is peak-normalised before FireRed; an empty result falls back to
+  Qwen3-ASR-0.6B in-process.
+- `models list --json`: `advanced`, `selectable`, `display_name`, `active_dictation_model`.
+
 ## [0.2.7] - 2026-08-20
 
 Empty-config outage (2026-08-18 → 08-20). One truncated `~/.mynah/config.toml`
