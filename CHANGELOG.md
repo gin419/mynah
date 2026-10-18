@@ -3,6 +3,15 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [0.3.2] - 2026-10-19
+
+### Added
+- FireRed fallback is choosable: `mynah models fallback <qwen3-asr-0.6b|qwen3-asr-1.7b|off>`;
+  `dictation_fallback` in `models list --json`. 1.7B forwards to the meeting instance.
+
+### Fixed
+- Models without an installed runtime are no longer offered for download.
+
 ## [0.3.1] - 2026-10-18
 
 ### Added
