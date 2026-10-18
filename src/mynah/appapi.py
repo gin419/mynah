@@ -52,6 +52,7 @@ COMMANDS: tuple[str, ...] = (
     "licenses thirdparty",
     "logs",
     "models download",
+    "models fallback",
     "models list",
     "models notices",
     "models probe-hf",
@@ -156,12 +157,16 @@ def models_report() -> dict[str, Any]:
             free_gb = 0.0
     active = registry.DEFAULT_DICTATION_MODEL
     tidy = False
+    fallback = "qwen3-asr-0.6b"
     if cfg:
         inst = cfg.instance_by_role("dictation")
         if inst:
             active = inst.model
             tidy = inst.tidy_effective
+            fallback = inst.fallback_effective
     return {
+        # FireRed empty/error fallback target of the dictation instance (additive key).
+        "dictation_fallback": fallback,
         # Effective "整理大小写与标点" setting of the dictation instance (additive key).
         "tidy_text": tidy,
         "hf_home": str(hf),
