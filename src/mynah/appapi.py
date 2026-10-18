@@ -57,6 +57,7 @@ COMMANDS: tuple[str, ...] = (
     "models probe-hf",
     "models remove",
     "models status",
+    "models use",
     "restart",
     "rotate-key",
     "status",
@@ -130,6 +131,12 @@ def models_report() -> dict[str, Any]:
             "license": spec.license,
             "license_url": spec.license_url,
             "attribution": spec.attribution,
+            # Additive keys (no BACKEND_API bump): `advanced` = optional engine,
+            # never downloaded by default; `selectable` = can be chosen as the
+            # dictation engine via `mynah models use <id>`.
+            "display_name": spec.display_name or spec.id,
+            "advanced": spec.advanced,
+            "selectable": registry.is_selectable(spec),
         })
     # free_gb must never take down the whole report (the app's first-run wizard
     # dies with the greyed-out Download button if this JSON fails to parse).
@@ -141,8 +148,14 @@ def models_report() -> dict[str, Any]:
             free_gb = round(free_disk_bytes(Path.home()) / 1e9, 1)
         except OSError:
             free_gb = 0.0
+    active = registry.DEFAULT_DICTATION_MODEL
+    if cfg:
+        inst = cfg.instance_by_role("dictation")
+        if inst:
+            active = inst.model
     return {
         "hf_home": str(hf),
         "free_gb": free_gb,
         "models": models,
+        "active_dictation_model": active,
     }

@@ -523,3 +523,38 @@
   `_reap_orphan_engines()` 或 `run_foreground()`** —— 这条纪律本身就是事故的一部分。
 - **教训**:进程身份有两个层次 ——「是什么」和「是谁的」。只校验前者,等于让每一个
   同类进程都成为合法目标;而 SIGKILL 是不可撤销的,所以证明责任必须落在**要杀的那一方**。
+
+
+## 21. 听写引擎可选:FireRedASR2-AED 作为高级、用户自下载的引擎(2026-10-18,TASK-162)
+
+- **决定**:用户可以选听写引擎(`mynah models use <id>`);FireRedASR2-AED 是**可选、高级**
+  的下载项,**永远不默认、不随 `--all` / `--role` / 首次运行下载**(`ModelSpec.advanced`)。
+- **事实(2026-10-18 逐项核实)**:
+  - 无需研究版 PyTorch(4.7 GB):官方 k2-fsa sherpa-onnx 有 FireRedASR2-AED 的 int8 ONNX
+    转换,`csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26`(HF 仓库实测
+    1,236,616,153 字节 = encoder 817 MB + decoder 417 MB + tokens + 测试 wav);
+    同一份也是 sherpa-onnx `asr-models` release 里的 838 MB tar.bz2。`approx_bytes` 取 1.3 GB(≥ 实际)。
+  - 授权:上游 FireRedTeam/FireRedASR2S LICENSE 与 HF 模型卡均为 Apache-2.0;
+    注册表署名 FireRedTeam · Xiaohongshu(ONNX 转换 k2-fsa / sherpa-onnx)。sherpa-onnx 本身 Apache-2.0。
+  - 运行时:PyPI `sherpa-onnx` 1.13.8,有 cp312 `macosx_11_0_arm64` wheel
+    (2 MB + `sherpa-onnx-core` 9.5 MB),已在 Apple Silicon / py3.12 实跑通过
+    (`OfflineRecognizer.from_fire_red_asr`)。放进 `fire` extra(uv.lock 已手工追加两条,
+    未用新版 uv 重写整个锁文件),pkg 打包带 `[diarize,fire]`:只多约 12 MB,权重不进 pkg。
+  - 另:HF 上已出现 `mlx-community/FireRedASR2-AED-mlx`(236 下载),本次未评估,走 sherpa-onnx 路线。
+- **引擎** `fireredasr-sherpa`(`mynah._fire_serve`),与 Qwen 引擎同一 OpenAI 兼容面。三道保险:
+  1. **音量归一**:安静片段 peak 归一到 0.9,增益上限 32×,纯静音(peak ≤ 1e-3)不放大;
+     超过 45 s 在最安静处切块(模型单次上限约 60 s)。
+  2. **空结果回落**:FireRed 返回空/仅空白/抛异常 → 同进程**懒加载** Qwen3-ASR-0.6B 重跑
+     (首次回落才加载,日志打 `FALLBACK`,响应仍合法并带 `engine` 字段);纯静音直接返回空。
+     sherpa 对静音会吐 `<sil>` 标签,已剥离。
+  3. **不因怪输入崩溃**:解码失败 400、空文件 400、超长 413。
+- **选择机制**:`models use` 只接受已下载的、能当听写引擎的模型(角色 dictation/meeting 的
+  ASR),并要求运行时可用;用 `config.set_instance_fields` 行级编辑 + tomllib 校验 + 原子写,
+  supervisor 的配置重读自动接手。回切 `models use qwen3-asr-0.6b` 同一路径。
+  `models list --json` 追加 `advanced` / `selectable` / `display_name` 与顶层
+  `active_dictation_model`(只加不改,**不升 BACKEND_API**)。
+- **实测(真 wav,本机 Apple Silicon)**:官方 test_wavs 与压到峰值 0.02 的安静副本给出
+  相同文本(中英混说正确);Qwen 回落路径用真模型验证(同线程加载+推理,二次复用)。
+  FireRed 输出英文为全大写、无标点,是已知特性,需要标点时靠 Enhance。
+- **未做**:镜像包(`scripts/pack_mirror.py` 需把该模型打包上传到 R2 才能走镜像下载);
+  FireRed 的 task-160 空输出 44 s 原始 wav 未复测(无该文件)。
