@@ -1,0 +1,322 @@
+"""FireRedASR2-AED engine server (sherpa-onnx runtime).
+
+Serves the same OpenAI-compatible surface as the Qwen engine —
+`POST /v1/audio/transcriptions`, `GET /v1/models` (the supervisor's health
+probe), `GET /health`, `GET /mynah/env` — so VoiceInk / Mynah.app need no change
+to talk to it.
+
+Three guarantees that the raw engine does NOT give (task-160 / task-162):
+
+1. LEVEL NORMALISATION. FireRedASR2-AED can return "" with no error on a quiet
+   clip. Input is peak-normalised first (see `audio_norm.normalise_level`).
+2. EMPTY -> FALLBACK. If FireRed still yields nothing (or raises), the clip is
+   re-run through the default Qwen3-ASR-0.6B, loaded lazily IN THIS PROCESS the
+   first time it is needed (never at boot — most users never hit it). The
+   fallback is logged, and the response is still a normal, valid one.
+3. NEVER CRASH ON ODD INPUT. Undecodable / empty / absurd audio gets a clean
+   4xx; an engine exception becomes the fallback path; nothing here takes the
+   process down.
+
+The decision logic lives in `FireService`, which takes engines as plain
+callables, so it is unit-tested with fakes and no model weights.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
+
+from . import audio_norm
+
+FALLBACK_HF_REPO = "Qwen/Qwen3-ASR-0.6B"
+PRIMARY_NAME = "fireredasr2-aed"
+FALLBACK_NAME = "qwen3-asr-0.6b"
+
+# Anything longer than this is refused rather than chunked for minutes on a
+# dictation endpoint (a runaway upload must not pin the engine thread).
+MAX_AUDIO_SECONDS = 30 * 60
+
+Engine = Callable[[np.ndarray], str]
+
+# sherpa-onnx emits tag tokens such as "<sil>" for silence; they are not text.
+_SPECIAL = re.compile(r"<[A-Za-z_|]{1,16}>")
+
+
+def _log(msg: str) -> None:
+    print(f"[mynah.fire] {msg}", flush=True)
+
+
+# --------------------------------------------------------------------- service
+class FireService:
+    """Normalise -> primary -> (empty|error ? lazy fallback). No I/O, no HTTP."""
+
+    def __init__(self, primary: Engine, fallback_factory: Callable[[], Engine] | None,
+                 *, log: Callable[[str], None] = _log):
+        self._primary = primary
+        self._fallback_factory = fallback_factory
+        self._fallback: Engine | None = None
+        self._fallback_failed = False
+        self._log = log
+        self.fallback_count = 0
+
+    @property
+    def fallback_loaded(self) -> bool:
+        return self._fallback is not None
+
+    def _run_primary(self, samples: np.ndarray) -> str:
+        parts = []
+        for piece in audio_norm.split_for_engine(samples):
+            parts.append((self._primary(piece) or "").strip())
+        return audio_norm.join_texts(parts)
+
+    def _get_fallback(self) -> Engine | None:
+        if self._fallback is not None:
+            return self._fallback
+        if self._fallback_factory is None or self._fallback_failed:
+            return None
+        try:
+            self._log(f"loading fallback engine {FALLBACK_NAME} (first use)")
+            self._fallback = self._fallback_factory()
+        except Exception as exc:  # noqa: BLE001 — a missing fallback must not crash the request
+            self._fallback_failed = True
+            self._log(f"fallback engine unavailable: {type(exc).__name__}: {exc}")
+            return None
+        return self._fallback
+
+    def transcribe(self, samples: np.ndarray) -> tuple[str, str]:
+        """Return (text, engine_used). Never raises on engine trouble."""
+        if samples is None or samples.size == 0:
+            return "", PRIMARY_NAME
+        x, gain = audio_norm.normalise_level(samples)
+        text = ""
+        reason = "empty result"
+        try:
+            text = self._run_primary(x)
+        except Exception as exc:  # noqa: BLE001
+            reason = f"{type(exc).__name__}: {exc}"
+            self._log(f"primary engine error: {reason}")
+        if text.strip():
+            return text.strip(), PRIMARY_NAME
+
+        # Pure silence is an honest empty answer: don't spend a model load on it.
+        if audio_norm.peak_of(samples) <= audio_norm.SILENCE_PEAK:
+            return "", PRIMARY_NAME
+
+        fb = self._get_fallback()
+        if fb is None:
+            return "", PRIMARY_NAME
+        self.fallback_count += 1
+        self._log(f"FALLBACK to {FALLBACK_NAME}: {PRIMARY_NAME} gave {reason} "
+                  f"(peak={audio_norm.peak_of(samples):.4f}, gain={gain:.1f}x, "
+                  f"fallbacks so far={self.fallback_count})")
+        try:
+            return (fb(x) or "").strip(), FALLBACK_NAME
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"fallback engine error: {type(exc).__name__}: {exc}")
+            return "", FALLBACK_NAME
+
+
+# ---------------------------------------------------------------- real engines
+def find_model_dir(model_repo: str) -> Path:
+    """Resolve the cached snapshot dir for `model_repo` (offline; HF_HOME pinned
+    by the supervisor)."""
+    from huggingface_hub import snapshot_download
+    return Path(snapshot_download(model_repo, local_files_only=True))
+
+
+def build_sherpa_engine(model_dir: Path, num_threads: int = 4) -> Engine:
+    import sherpa_onnx
+
+    enc = model_dir / "encoder.int8.onnx"
+    dec = model_dir / "decoder.int8.onnx"
+    tok = model_dir / "tokens.txt"
+    for f in (enc, dec, tok):
+        if not f.exists():
+            raise FileNotFoundError(f"FireRed model file missing: {f.name} (in {model_dir})")
+    rec = sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
+        encoder=str(enc), decoder=str(dec), tokens=str(tok),
+        num_threads=num_threads, decoding_method="greedy_search")
+
+    def run(samples: np.ndarray) -> str:
+        s = rec.create_stream()
+        s.accept_waveform(audio_norm.SAMPLE_RATE, samples.astype(np.float32))
+        rec.decode_stream(s)
+        return _SPECIAL.sub("", s.result.text or "").strip()
+
+    return run
+
+
+def build_qwen_fallback() -> Engine:
+    """Qwen3-ASR-0.6B in-process. Loaded from the local cache only: the serving
+    process never downloads (same rule as every other engine)."""
+    import mlx.core as mx
+    from mlx_qwen3_asr.session import Session
+
+    from huggingface_hub import snapshot_download
+    snapshot_download(FALLBACK_HF_REPO, local_files_only=True)  # raises if not cached
+    session = Session(FALLBACK_HF_REPO, dtype=mx.float16)
+
+    def run(samples: np.ndarray) -> str:
+        res = session.transcribe(samples.astype(np.float32))
+        return getattr(res, "text", "") or ""
+
+    return run
+
+
+def load_samples(path: str) -> np.ndarray:
+    """Decode any audio file to 16 kHz mono float32 (ffmpeg for non-wav)."""
+    try:
+        from mlx_qwen3_asr.audio import load_audio_np
+    except ImportError:
+        import wave
+        with wave.open(path, "rb") as w:
+            if w.getsampwidth() != 2 or w.getframerate() != audio_norm.SAMPLE_RATE:
+                raise ValueError("unsupported wav (need 16 kHz 16-bit without mlx_qwen3_asr)")
+            raw = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+            if w.getnchannels() > 1:
+                raw = raw.reshape(-1, w.getnchannels()).mean(axis=1)
+            return (raw.astype(np.float32) / 32768.0)
+    return load_audio_np(path)
+
+
+# ------------------------------------------------------------------------- app
+STATE: dict = {"api_keys": set(), "model": "", "service": None, "ready": False}
+
+
+def _watch_parent() -> None:
+    while True:
+        time.sleep(3)
+        if os.getppid() == 1:
+            os._exit(0)
+
+
+def create_app(service_factory: Callable[[], FireService], *, api_keys: set[str],
+               model_name: str = PRIMARY_NAME,
+               loader: Callable[[str], np.ndarray] = load_samples):
+
+    from ._engine_serve import _add_env_route
+
+    holder: dict = {"service": None}
+    # ONE worker thread runs every transcription: ONNX does not care, but MLX
+    # binds GPU streams per thread, so the lazily loaded Qwen fallback must load
+    # AND run on the same thread for its whole life.
+    primary_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fire")
+
+    @asynccontextmanager
+    async def lifespan(app_):
+        _log(f"loading {model_name} ...")
+        holder["service"] = service_factory()
+        holder["lock"] = asyncio.Lock()
+        _log("engine ready")
+        yield
+
+    app = FastAPI(title="mynah-fire", lifespan=lifespan)
+    _add_env_route(app)
+
+    def check_auth(authorization: str | None) -> None:
+        if not api_keys:
+            return
+        tok = (authorization or "").removeprefix("Bearer ").strip()
+        if tok not in api_keys:
+            raise HTTPException(status_code=401, detail="invalid api key")
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok", "ready": holder["service"] is not None}
+
+    @app.get("/v1/models")
+    async def models(request: Request):
+        check_auth(request.headers.get("authorization"))
+        return {"object": "list",
+                "data": [{"id": model_name, "object": "model", "owned_by": "mynah"}]}
+
+    @app.post("/v1/audio/transcriptions")
+    async def transcriptions(request: Request):
+        check_auth(request.headers.get("authorization"))
+        service: FireService = holder["service"]
+        try:
+            form = await request.form()
+        except Exception:  # noqa: BLE001 — malformed multipart
+            raise HTTPException(status_code=400, detail="could not parse form body")
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="missing 'file' field")
+        fmt = str(form.get("response_format") or "json").strip().lower()
+        data = await upload.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="empty audio file")
+        suffix = Path(getattr(upload, "filename", None) or "audio").suffix or ".wav"
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+        try:
+            tmp.write(data)
+            tmp.close()
+            try:
+                samples = await asyncio.to_thread(loader, tmp.name)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=400,
+                                    detail=f"could not decode audio: {type(exc).__name__}")
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+        if samples.size == 0:
+            raise HTTPException(status_code=400, detail="audio contains no samples")
+        if samples.size > MAX_AUDIO_SECONDS * audio_norm.SAMPLE_RATE:
+            raise HTTPException(status_code=413, detail="audio too long")
+
+        async with holder["lock"]:
+            text, used = await asyncio.get_running_loop().run_in_executor(
+                primary_pool, service.transcribe, samples)
+        if fmt == "text":
+            return PlainTextResponse(text)
+        return JSONResponse({"text": text, "engine": used})
+
+    return app
+
+
+_NO_KEY_ERROR = (
+    "refusing to start without an --api-key (an empty key set rejects or exposes "
+    "every request; see mynah._engine_serve). Fix [server].api_key in "
+    "~/.mynah/config.toml (or run `mynah rotate-key`) and restart."
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="mynah._fire_serve")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--api-key", dest="api_key", default="")
+    p.add_argument("--model", default="csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26")
+    p.add_argument("--dtype", default="float16")  # accepted for spec parity, unused
+    p.add_argument("--threads", type=int, default=4)
+    args = p.parse_args(argv)
+    if not args.api_key.strip():
+        raise SystemExit(f"mynah._fire_serve: {_NO_KEY_ERROR}")
+
+    def factory() -> FireService:
+        engine = build_sherpa_engine(find_model_dir(args.model), args.threads)
+        return FireService(engine, build_qwen_fallback)
+
+    import uvicorn
+    threading.Thread(target=_watch_parent, daemon=True).start()
+    app = create_app(factory, api_keys={args.api_key})
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

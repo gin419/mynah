@@ -301,3 +301,72 @@ mirror_base_url = "https://dl.mynah.ginslife.uk"  # dir with manifest.json + tar
 [paths]
 hf_home = ""                       # blank -> reuse ~/.cache/huggingface
 '''
+
+
+# ---- targeted, atomic instance edit -------------------------------------------
+
+
+def set_instance_fields(role: str, fields: dict[str, str]) -> None:
+    """Set string keys (e.g. engine, model) inside ONE `[[instances]]` block.
+
+    Same discipline as `mynah instance enable|disable`: the file carries
+    comments, the api key and multi-line prompts, so it is edited line by line
+    (touching only the named keys in the matching block), validated with
+    tomllib BEFORE anything is written, then replaced atomically
+    (`paths.atomic_write_text`). A failed edit leaves the file untouched.
+
+    Raises ConfigError when the role is absent or the edit would not parse.
+    """
+    import re
+
+    p = paths.config_path()
+    original = p.read_text(encoding="utf-8")
+    try:
+        data = tomllib.loads(original)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"config does not parse: {exc}") from exc
+    roles = [raw.get("role", "?") for raw in data.get("instances", [])]
+    if role not in roles:
+        raise ConfigError(f"no instance with role '{role}' (available: {', '.join(roles) or 'none'})")
+    idx = roles.index(role)
+
+    lines = original.splitlines(keepends=True)
+    header_re = re.compile(r"^\s*\[\[instances\]\]\s*(#.*)?$")
+    starts = [i for i, ln in enumerate(lines) if header_re.match(ln)]
+    if idx >= len(starts):
+        raise ConfigError("could not locate the [[instances]] block — edit config.toml manually")
+    start = starts[idx]
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^\s*\[", lines[i]):
+            end = i
+            break
+
+    for key, value in fields.items():
+        if not re.fullmatch(r"[a-z_]+", key) or '"' in value or "\\" in value or "\n" in value:
+            raise ConfigError(f"refusing to write unsafe config field {key!r}")
+        key_re = re.compile(rf"^(\s*{key}\s*=\s*)\"[^\"]*\"")
+        for i in range(start + 1, end):
+            if key_re.match(lines[i]):
+                # Keep any trailing inline comment on the line.
+                tail = lines[i][key_re.match(lines[i]).end():]
+                lead = key_re.match(lines[i]).group(1)
+                lines[i] = f'{lead}"{value}"{tail}'
+                break
+        else:
+            j = end
+            while j > start + 1 and lines[j - 1].strip() == "":
+                j -= 1
+            lines.insert(j, f'{key} = "{value}"\n')
+            end += 1
+    new_text = "".join(lines)
+    try:
+        check = tomllib.loads(new_text)
+        got = check["instances"][idx]
+        ok = (all(got.get(k) == v for k, v in fields.items())
+              and [r.get("role", "?") for r in check["instances"]] == roles)
+    except Exception:  # noqa: BLE001
+        ok = False
+    if not ok:
+        raise ConfigError("edit produced an invalid config; nothing was written")
+    paths.atomic_write_text(p, new_text, mode=0o600)

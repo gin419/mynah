@@ -70,6 +70,8 @@ stage() {
 
   log "installing mynah + deps into the bundled interpreter"
   "$PY" -m pip install --upgrade pip >/dev/null
+  # [fire] adds the sherpa-onnx runtime (~12 MB) for the OPTIONAL FireRedASR2 engine;
+  # its 1.3 GB weights stay an on-demand download, never shipped in the pkg.
   # [diarize] is required: the default config enables diarize=true on the
   # meeting engine, and pyannote/torch live only in that extra — a pkg built
   # without it ships the silent meeting-500 trap. Constraints come from
@@ -78,11 +80,11 @@ stage() {
   # --locked (not --frozen): assert uv.lock matches pyproject.toml, so a dep
   # added without re-locking fails the BUILD instead of sailing through
   # unconstrained into the pkg.
-  (cd "$ROOT" && uv export --locked --extra diarize --no-dev --no-emit-project --no-hashes \
+  (cd "$ROOT" && uv export --locked --extra diarize --extra fire --no-dev --no-emit-project --no-hashes \
       -o "$BUILD/constraints.txt")
-  "$PY" -m pip install "$ROOT[diarize]" -c "$BUILD/constraints.txt"
+  "$PY" -m pip install "$ROOT[diarize,fire]" -c "$BUILD/constraints.txt"
   log "smoke-testing the staged interpreter (mynah + torch + pyannote import)"
-  "$PY" -c "import mynah, torch, pyannote.audio" \
+  "$PY" -c "import mynah, torch, pyannote.audio, sherpa_onnx" \
     || { echo "staged interpreter failed the import smoke test" >&2; exit 1; }
 
   # Redistribution NOTICES + verbatim license texts for the bundled model weights
@@ -194,7 +196,7 @@ PLIST
   # full stack — a signature that breaks torch/mlx should fail the build here,
   # not on a user's machine.
   log "post-sign smoke test (hardened runtime live)"
-  "$STAGE$INSTALL_ROOT/python/bin/python3" -c "import mynah, torch, pyannote.audio" \
+  "$STAGE$INSTALL_ROOT/python/bin/python3" -c "import mynah, torch, pyannote.audio, sherpa_onnx" \
     || { echo "signed interpreter failed the import smoke test" >&2; exit 1; }
   log "stage deep-signed"
 }
