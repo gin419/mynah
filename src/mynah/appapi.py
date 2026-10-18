@@ -114,7 +114,12 @@ def models_report() -> dict[str, Any]:
             required.add(inst.model)
 
     models = []
+    from .cli import _runtime_missing
     for spec in registry.all_models():
+        # An engine whose runtime is not shipped in this install must not be
+        # offered: the user would download GBs of weights that can never run.
+        if _runtime_missing(spec):
+            continue
         st = model_status(spec, hf)
         models.append({
             "id": spec.id,
