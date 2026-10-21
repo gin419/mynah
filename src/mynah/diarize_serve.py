@@ -159,6 +159,8 @@ async def lifespan(app: FastAPI):
     from mlx_qwen3_asr.session import Session
 
     _ensure_tokens()
+    from .diarize_device import install as _diarize_on_gpu
+    _diarize_on_gpu()  # pyannote on MPS (TASK-176); before the first diarize call
     dt = {"float16": mx.float16, "float32": mx.float32, "bfloat16": mx.bfloat16}.get(
         STATE["dtype"], mx.float16)
     print(f"[mynah.diarize] loading {STATE['model']} (dtype={STATE['dtype']})...", flush=True)
