@@ -3,6 +3,13 @@
 All notable changes to Mynah are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- Speaker diarization (pyannote) now runs on the Apple GPU (MPS) instead of the CPU, in both the
+  meeting service and `mynah transcribe --diarize`: a 66-min meeting went from ~45 min to ~13 min (pyannote itself: 33 min → 75 s)
+  end to end. `MYNAH_DIARIZE_DEVICE=auto|mps|cpu` overrides; any MPS failure falls back to CPU.
+
 ## [0.3.2] - 2026-10-19
 
 ### Added
