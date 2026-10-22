@@ -212,6 +212,21 @@ def _prompt_inputs(token_ids: list[int]):
     return input_ids, mx.stack([positions, positions, positions], axis=1)
 
 
+# The guard must never fail a transcription: any error in it means "no opinion"
+# and upstream's own result is used.
+def _assess_or_none(audio, sr: int = SAMPLE_RATE) -> ChunkAudio | None:
+    try:
+        return assess(np.asarray(audio), sr)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"could not assess chunk ({exc!r}); leaving it alone")
+        return None
+
+
+def _kind_or_none(audio, sr: int) -> str | None:
+    a = _assess_or_none(audio, sr)
+    return a.kind if a else None
+
+
 def _wrap_components(orig):
     @functools.wraps(orig)
     def _transcribe_loaded_components(**kwargs):
@@ -242,7 +257,7 @@ def _wrap_split(orig):
             return chunks
         sr = kwargs.get("sr", args[0] if args else SAMPLE_RATE)
         # Offsets travel with each chunk, so dropping one shifts nothing else.
-        kept = [(c, off) for c, off in chunks if assess(c, sr).kind != SILENT]
+        kept = [(c, off) for c, off in chunks if _kind_or_none(c, sr) != SILENT]
         state.skipped += len(chunks) - len(kept)
         return kept
 
@@ -255,7 +270,7 @@ def _wrap_features(orig):
     def compute_features(audio, *args, **kwargs):
         state = _STATE.get()
         if state is not None:
-            state.chunk = assess(np.asarray(audio))
+            state.chunk = _assess_or_none(audio)
             state.prompt = None
         return orig(audio, *args, **kwargs)
 
@@ -271,25 +286,34 @@ def _wrap_generate(orig):
         if (state is None or not state.terms or args or state.prompt is None
                 or state.chunk is None or state.chunk.kind == SPEECH):
             return out
-        tokens = _UP["coerce"](out, kwargs.get("config")).tokens
-        n_audio_tokens, language = state.prompt
-        _, text = _UP["parse"](state.tokenizer.decode(tokens), user_language=language)
-        if not mentions_term(text, state.terms):
+        try:
+            return _second_opinion(orig, out, state, kwargs)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"re-decode check failed ({exc!r}); keeping the hinted text")
             return out
-        # A hint term in audio without clear speech: ask again with no hint.
-        input_ids, position_ids = _prompt_inputs(state.tokenizer.build_prompt_tokens(
-            n_audio_tokens=n_audio_tokens, language=language, context=""))
-        state.redecoded += 1
-        plain = orig(**{**kwargs, "input_ids": input_ids, "position_ids": position_ids})
-        _, plain_text = _UP["parse"](
-            state.tokenizer.decode(_UP["coerce"](plain, kwargs.get("config")).tokens),
-            user_language=language)
-        # The unbiased reading backs the term up: it was spoken, so the hint's
-        # spelling stands. Otherwise the unbiased reading wins.
-        return out if term_was_heard(text, plain_text, state.terms) else plain
 
     generate._mynah_wrapped = True  # type: ignore[attr-defined]
     return generate
+
+
+def _second_opinion(orig, out, state: _CallState, kwargs: dict):
+    """``out`` unless it mentions a term the context-free decode does not back up."""
+    tokens = _UP["coerce"](out, kwargs.get("config")).tokens
+    n_audio_tokens, language = state.prompt
+    _, text = _UP["parse"](state.tokenizer.decode(tokens), user_language=language)
+    if not mentions_term(text, state.terms):
+        return out
+    # A hint term in audio without clear speech: ask again with no hint.
+    input_ids, position_ids = _prompt_inputs(state.tokenizer.build_prompt_tokens(
+        n_audio_tokens=n_audio_tokens, language=language, context=""))
+    state.redecoded += 1
+    plain = orig(**{**kwargs, "input_ids": input_ids, "position_ids": position_ids})
+    _, plain_text = _UP["parse"](
+        state.tokenizer.decode(_UP["coerce"](plain, kwargs.get("config")).tokens),
+        user_language=language)
+    # The unbiased reading backs the term up: it was spoken, so the hint's
+    # spelling stands. Otherwise the unbiased reading wins.
+    return out if term_was_heard(text, plain_text, state.terms) else plain
 
 
 def _patch(module: Any, name: str, wrapper) -> None:

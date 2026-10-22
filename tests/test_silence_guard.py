@@ -126,6 +126,7 @@ def test_terms_split_on_spaces_and_list_punctuation():
 
 # ---------------------------------------------------------------- fake upstream
 SPOKEN = "spoken words"
+_real_assess = g.assess  # the fake decoder's own ear, immune to monkeypatching g
 
 
 def _fake_decoder(prompt, audio):
@@ -134,7 +135,7 @@ def _fake_decoder(prompt, audio):
     heard = getattr(audio, "heard", None)  # (with context, without context)
     if heard:
         return heard[0] if context else heard[1]
-    if g.assess(audio).kind == g.SPEECH or getattr(audio, "says", None):
+    if _real_assess(audio).kind == g.SPEECH or getattr(audio, "says", None):
         return getattr(audio, "says", SPOKEN)
     return f"{context}。" if context else ""
 
@@ -378,3 +379,15 @@ def test_entry_points_install_the_guard():
 
     for fn in (cli.main, eng._build_app, ds.lifespan):
         assert "silence_guard" in inspect.getsource(fn)
+
+
+def test_guard_errors_never_fail_a_transcription(upstream, monkeypatch):
+    assert g.install()
+
+    def boom(*a, **k):
+        raise RuntimeError("guard bug")
+
+    monkeypatch.setattr(g, "term_was_heard", boom)
+    assert run(upstream, [(clicks(), 0.0)]) == ["塞尔网络。"]  # upstream's own result
+    monkeypatch.setattr(g, "assess", boom)
+    assert run(upstream, [(np.zeros(SR * 5, np.float32), 0.0)]) == ["塞尔网络。"]
