@@ -15,11 +15,12 @@ untouched) with a cheap energy check on every chunk's waveform:
   at all: no text, with or without context.
 * **no clear speech** — less than ``SPEECH_MIN_SEC`` of frames that are both
   louder than ``SPEECH_ABS_DB`` and ``SPEECH_REL_DB`` above the chunk's own
-  noise floor: if the decoded text is made of the context terms only, the
-  chunk is decoded again WITHOUT the context. If that unbiased reading still
-  resembles a term (赛尔网络 for 塞尔网络), the term was spoken and the hinted
-  text stands; otherwise the unbiased reading is used — empty for silence,
-  the real words for faint speech.
+  noise floor: if the decoded text contains a context term, the chunk is
+  decoded again WITHOUT the context. If that unbiased reading backs the term
+  up (it reads like the term, e.g. 赛尔网络 for 塞尔网络, or it has other words
+  at the term's spot), the term was spoken and the hinted text stands;
+  otherwise the unbiased reading is used — empty for silence, the real words
+  for faint speech.
 * **speech** — untouched. A context term that is actually spoken is kept.
 
 Why the silent level is so low: the model barely cares about level (its
@@ -29,8 +30,8 @@ word for word, so any "quiet = silence" level would drop real quiet
 recordings. Below ``SILENT_DB`` only digital silence remains. Everything
 audible is judged by the model itself: the re-decode without the hint.
 
-Text is only ever dropped on that evidence: a hint-only result from a chunk
-with clear speech is kept, and any other chunk is re-decoded, never blanked.
+Text is only ever dropped on that evidence: a result from a chunk with clear
+speech is kept as is, and any other chunk is re-decoded, never blanked.
 
 ``MYNAH_SILENCE_GUARD=0`` (or ``off``/``false``/``no``) disables all of it.
 """
@@ -59,7 +60,7 @@ SPEECH_ABS_DB = -50.0   # an "active" frame is louder than this...
 SPEECH_REL_DB = 12.0    # ...and this far above the chunk's noise floor
 FLOOR_PERCENTILE = 10   # noise floor = this percentile of the frame levels
 SPEECH_MIN_SEC = 0.5    # this much active audio = clear speech
-TERM_SIMILARITY = 0.5   # an unbiased re-decode this close to a term confirms it
+TERM_SIMILARITY = 0.5   # unbiased text this close to a term confirms it was spoken
 
 SILENT, QUIET, SPEECH = "silent", "quiet", "speech"
 
@@ -129,21 +130,41 @@ def _norm(text: str) -> str:
     return _NON_WORD.sub("", text or "").casefold()
 
 
-def is_hint_only(text: str, terms: list[str]) -> bool:
-    """True when ``text`` (ignoring punctuation/space/case) is nothing but context terms."""
-    rest = _norm(text)
-    if not rest or not terms:
-        return False
-    for t in terms:
-        rest = rest.replace(t, "")
-    return not rest
-
-
-def resembles_term(text: str, terms: list[str]) -> bool:
-    """True when ``text`` reads like one of the terms (e.g. 赛尔网络 for 塞尔网络)."""
+def mentions_term(text: str, terms: list[str]) -> bool:
+    """True when ``text`` (ignoring punctuation/space/case) contains a context term."""
     t = _norm(text)
-    return bool(t) and any(
-        difflib.SequenceMatcher(None, t, term).ratio() >= TERM_SIMILARITY for term in terms)
+    return bool(t) and any(term in t for term in terms)
+
+
+def term_was_heard(hinted: str, plain: str, terms: list[str]) -> bool:
+    """Does the context-free reading ``plain`` back up a term in ``hinted``?
+
+    Yes when ``plain`` contains something that reads like a term (赛尔网络 for
+    塞尔网络), or when it says *something else at the same spot*: the term's span
+    in ``hinted`` is replaced, between matching words, by other words in
+    ``plain`` (塞尔网络这些 → 三种东西). A term the hint merely added has nothing
+    under it in ``plain`` — it aligns to a deletion, or there are no matching
+    words around it at all.
+    """
+    p, h = _norm(plain), _norm(hinted)
+    terms = [t for t in terms if t in h]  # only the terms actually in question
+    if not p or not terms:
+        return False
+    for term in terms:
+        n = len(term)
+        for i in range(max(1, len(p) - n + 1)):
+            if difflib.SequenceMatcher(None, p[i:i + n], term).ratio() >= TERM_SIMILARITY:
+                return True
+    spans = [(m.start(), m.end()) for term in terms for m in re.finditer(re.escape(term), h)]
+    ops = difflib.SequenceMatcher(None, h, p, autojunk=False).get_opcodes()
+    for k, (tag, i1, i2, j1, j2) in enumerate(ops):
+        if tag != "replace" or j2 <= j1:
+            continue
+        anchored = any(0 <= x < len(ops) and ops[x][0] == "equal" and ops[x][2] - ops[x][1] >= 2
+                       for x in (k - 1, k + 1))
+        if anchored and any(min(i2, e) - max(i1, s) >= (e - s) / 2 for s, e in spans):
+            return True
+    return False
 
 
 # ---- the upstream patch -----------------------------------------------------------
@@ -206,7 +227,7 @@ def _wrap_components(orig):
             _STATE.reset(token)
             if state.skipped or state.redecoded:
                 _log(f"skipped {state.skipped} silent chunk(s); "
-                     f"re-decoded {state.redecoded} hint-only chunk(s) without context")
+                     f"re-decoded {state.redecoded} hint-term chunk(s) without context")
 
     _transcribe_loaded_components._mynah_wrapped = True  # type: ignore[attr-defined]
     return _transcribe_loaded_components
@@ -253,9 +274,9 @@ def _wrap_generate(orig):
         tokens = _UP["coerce"](out, kwargs.get("config")).tokens
         n_audio_tokens, language = state.prompt
         _, text = _UP["parse"](state.tokenizer.decode(tokens), user_language=language)
-        if not is_hint_only(text, state.terms):
+        if not mentions_term(text, state.terms):
             return out
-        # Hint-only text from audio without clear speech: ask again with no hint.
+        # A hint term in audio without clear speech: ask again with no hint.
         input_ids, position_ids = _prompt_inputs(state.tokenizer.build_prompt_tokens(
             n_audio_tokens=n_audio_tokens, language=language, context=""))
         state.redecoded += 1
@@ -263,9 +284,9 @@ def _wrap_generate(orig):
         _, plain_text = _UP["parse"](
             state.tokenizer.decode(_UP["coerce"](plain, kwargs.get("config")).tokens),
             user_language=language)
-        # Heard something like the term even without the hint: it was spoken,
-        # so the hint's spelling stands. Otherwise the unbiased reading wins.
-        return out if resembles_term(plain_text, state.terms) else plain
+        # The unbiased reading backs the term up: it was spoken, so the hint's
+        # spelling stands. Otherwise the unbiased reading wins.
+        return out if term_was_heard(text, plain_text, state.terms) else plain
 
     generate._mynah_wrapped = True  # type: ignore[attr-defined]
     return generate

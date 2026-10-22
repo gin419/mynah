@@ -105,21 +105,22 @@ def test_assess_is_cheap():
 
 
 # ---------------------------------------------------------------- text evidence
-@pytest.mark.parametrize("text", ["塞尔网络。", "塞尔网络，塞尔网络，塞尔网络，", " 塞尔网络 ! "])
-def test_hint_only(text):
-    assert g.is_hint_only(text, g.context_terms("塞尔网络"))
+@pytest.mark.parametrize("text", ["塞尔网络。", "啊，塞尔网络，塞尔网络，", " 塞尔网络 ! ",
+                                  "这也是塞尔网络二十多年来"])
+def test_mentions_term(text):
+    assert g.mentions_term(text, g.context_terms("塞尔网络"))
 
 
-@pytest.mark.parametrize("text", ["", "。", "这也是塞尔网络二十多年来", "嗯。", "赛尔网络。"])
-def test_not_hint_only(text):
-    assert not g.is_hint_only(text, g.context_terms("塞尔网络"))
+@pytest.mark.parametrize("text", ["", "。", "嗯。", "赛尔网络。", "我们做塞尔负责"])
+def test_does_not_mention_term(text):
+    assert not g.mentions_term(text, g.context_terms("塞尔网络"))
 
 
 def test_terms_split_on_spaces_and_list_punctuation():
     terms = g.context_terms("Mynah, 塞尔网络、MacWhisper  交易 停滞")
     assert set(terms) == {"mynah", "塞尔网络", "macwhisper", "交易", "停滞"}
-    assert g.is_hint_only("MacWhisper, mynah.", terms)
-    assert g.is_hint_only("交易停滞", terms)
+    assert g.mentions_term("MacWhisper, mynah.", terms)
+    assert g.mentions_term("交易停滞", terms)
     assert not g.context_terms("")
 
 
@@ -230,7 +231,7 @@ def test_silent_chunk_yields_nothing_and_is_not_decoded(upstream):
 
 
 @pytest.mark.parametrize("make", [clicks, lambda: silence(20, -75), lambda: silence(10, -35)])
-def test_hint_only_from_no_speech_is_redecoded_without_context(upstream, make):
+def test_hint_from_no_speech_is_redecoded_without_context(upstream, make):
     assert g.install()
     assert run(upstream, [(make(), 0.0)]) == [""]
     assert upstream.calls["generate"] == 2  # once with the hint, once without
@@ -259,11 +260,45 @@ def test_quiet_chunk_unrelated_unbiased_reading_wins(upstream):
     assert run(upstream, [(x, 0.0)]) == ["嗯。"]
 
 
-@pytest.mark.parametrize("text,expected", [
-    ("赛尔网络", True), ("塞尔网络。", True), ("网络", True), ("Myna", True),
-    ("嗯。", False), ("没事，AI。", False), ("", False), ("Ser network.", False)])
-def test_resembles_term(text, expected):
-    assert g.resembles_term(text, g.context_terms("塞尔网络 Mynah")) is expected
+@pytest.mark.parametrize("hinted,plain,expected", [
+    # the unbiased reading reads like the term
+    ("塞尔网络。", "赛尔网络。", True),
+    ("Mynah.", "Myna.", True),
+    ("这也是塞尔网络店二十多年来", "这也是我们塞尔顿这边二十多年来", True),
+    # other words at the term's spot, between matching words (Cernet meeting, 2981 s)
+    ("我觉得大概吧，塞尔网络这些，从网上看的", "我觉得大概吧，三种东西，从网上看的", True),
+    # nothing under the term: the hint added it (Cernet tail, 0.6B and 1.7B)
+    ("塞尔网络。", "", False),
+    ("塞尔网络。", "嗯。", False),
+    ("塞尔网络。", "没有啊，没有啊，没有啊。", False),
+    ("啊，塞尔网络，塞尔网络，塞尔网络，", "啊。", False),
+    ("塞尔网络。我都不肯耍，真是次。", "我都不肯耍，真是次。", False),
+    ("塞尔网络。嗯，是是。嗯，是是。", "嗯，是是。嗯，是是。", False),
+    ("Mynah.", "Ser network.", False),
+])
+def test_term_was_heard(hinted, plain, expected):
+    assert g.term_was_heard(hinted, plain, g.context_terms("塞尔网络 Mynah")) is expected
+
+
+def test_tacked_on_term_in_quiet_chunk_is_removed(upstream):
+    x = np.asarray(silence(10, -55)).view(_Audio)
+    x.heard = ("塞尔网络。嗯，是是。", "嗯，是是。")
+    assert g.install()
+    assert run(upstream, [(x, 0.0)]) == ["嗯，是是。"]
+
+
+def test_term_in_quiet_real_sentence_keeps_hint_spelling(upstream):
+    x = np.asarray(silence(10, -55)).view(_Audio)
+    x.heard = ("我觉得大概吧，塞尔网络这些，从网上看的", "我觉得大概吧，三种东西，从网上看的")
+    assert g.install()
+    assert run(upstream, [(x, 0.0)]) == ["我觉得大概吧，塞尔网络这些，从网上看的"]
+
+
+def test_term_in_clear_speech_is_never_redecoded(upstream):
+    x = says(pad(syllables(20, -40, floor_db=-65)), "塞尔网络。塞尔网络。")
+    assert g.install()
+    assert run(upstream, [(x, 0.0)]) == ["塞尔网络。塞尔网络。"]
+    assert upstream.calls["generate"] == 1
 
 
 def test_spoken_hint_word_survives(upstream):
