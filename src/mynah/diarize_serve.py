@@ -161,6 +161,8 @@ async def lifespan(app: FastAPI):
     _ensure_tokens()
     from .diarize_device import install as _diarize_on_gpu
     _diarize_on_gpu()  # pyannote on MPS (TASK-176); before the first diarize call
+    from .silence_guard import install as _silence_guard
+    _silence_guard()  # no context-hint text out of silent chunks (TASK-177)
     dt = {"float16": mx.float16, "float32": mx.float32, "bfloat16": mx.bfloat16}.get(
         STATE["dtype"], mx.float16)
     print(f"[mynah.diarize] loading {STATE['model']} (dtype={STATE['dtype']})...", flush=True)
