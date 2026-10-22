@@ -59,7 +59,13 @@ cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights 
    (a patch in the parent never reaches the child). `MYNAH_DIARIZE_DEVICE=auto|mps|cpu`; any MPS error
    falls back to CPU. End to end ≈ 0.2× realtime (66-min meeting: ~13 min, mostly ASR); very long
    meetings may still exceed MacWhisper's timeout — use the CLI for those. Labels are embedded into `segments[].text` because
-   MacWhisper rebuilds from segments. `--context` leaks into the diarize output (MacWhisper sends none).
+   MacWhisper rebuilds from segments.
+5. **Context hints leak out of silence** — Qwen3-ASR reads the context (system prompt) back on chunks
+   with no speech (113 "塞尔网络。" chunks in one meeting's silent tail; TASK-177). `silence_guard.install()`
+   (all three Qwen paths: `_engine_serve`, `diarize_serve`, `_diarize_cli`) skips silent chunks and
+   re-decodes hint-only text from chunks without clear speech with no context. Thresholds live at the top
+   of `silence_guard.py`; `MYNAH_SILENCE_GUARD=0` disables. A hint term inside a chunk of real speech
+   is never touched (that also means a term tacked onto real speech is not removed).
 
 ## File map (`src/mynah/`)
 
@@ -69,6 +75,8 @@ cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights 
 - `diarize_serve.py` — diarizing server (module-level FastAPI; `request.form()`, CJK de-spacing).
 - `relay.py` — TCP passthrough. `supervisor/` — manager + instance + state.
 - `models/` — registry + downloader. `cleanup/` — OpenAI-chat cleaner. `meetings/flow.py` — CLI diarize.
+- `diarize_device.py` (pyannote on MPS) / `silence_guard.py` (no hint text from silence) — in-place
+  patches of upstream `mlx_qwen3_asr`; site-packages is never edited.
 - `doctor.py`, `launchd/plist.py`, `data/warmup_1s.wav`.
 
 ## Current status & next phase

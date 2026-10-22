@@ -10,6 +10,14 @@ All notable changes to Mynah are documented here. Format loosely follows
   meeting service and `mynah transcribe --diarize`: a 66-min meeting went from ~45 min to ~13 min (pyannote itself: 33 min → 75 s)
   end to end. `MYNAH_DIARIZE_DEVICE=auto|mps|cpu` overrides; any MPS failure falls back to CPU.
 
+### Fixed
+- Vocabulary hints (`--context`, the HTTP `prompt`/`context` field) no longer come back as text
+  from silence. A 3.5 h meeting transcribed with one hint term produced 113 chunks reading only
+  that term, all in its silent tail. Silent chunks are now skipped (not decoded), and a chunk without
+  clear speech whose text is nothing but hint terms is decoded again without the hint. Spoken hint
+  terms are kept. Applies to dictation, the meeting service and `mynah transcribe --diarize`;
+  `MYNAH_SILENCE_GUARD=0` turns it off.
+
 ## [0.3.2] - 2026-10-19
 
 ### Added
