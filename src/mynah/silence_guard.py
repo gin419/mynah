@@ -10,9 +10,9 @@ all in its near-silent tail.
 ``install()`` wraps upstream's per-chunk pipeline in place (site-packages is
 untouched) with a cheap energy check on every chunk's waveform:
 
-* **silent** — nothing louder than ``SILENT_DB`` for more than
-  ``SILENT_MAX_SEC``: the chunk is not decoded at all (no text, with or without
-  context; also skips the encoder + decoder for it).
+* **silent** — digital silence: nothing louder than ``SILENT_DB`` for more
+  than ``SILENT_MAX_SEC`` (a muted mic, zero padding). The chunk is not decoded
+  at all: no text, with or without context.
 * **no clear speech** — less than ``SPEECH_MIN_SEC`` of frames that are both
   louder than ``SPEECH_ABS_DB`` and ``SPEECH_REL_DB`` above the chunk's own
   noise floor: if the decoded text is made of the context terms only, the
@@ -22,8 +22,15 @@ untouched) with a cheap energy check on every chunk's waveform:
   the real words for faint speech.
 * **speech** — untouched. A context term that is actually spoken is kept.
 
-Text is only ever dropped on audio evidence: a hint-only result from a chunk
-with clear speech is kept, and a quiet chunk is re-decoded, never blanked.
+Why the silent level is so low: the model barely cares about level (its
+log-mel features are clamped relative to each chunk's own peak). The Cernet meeting
+attenuated by 45 dB, speech peaking near -80 dBFS, still transcribes almost
+word for word, so any "quiet = silence" level would drop real quiet
+recordings. Below ``SILENT_DB`` only digital silence remains. Everything
+audible is judged by the model itself: the re-decode without the hint.
+
+Text is only ever dropped on that evidence: a hint-only result from a chunk
+with clear speech is kept, and any other chunk is re-decoded, never blanked.
 
 ``MYNAH_SILENCE_GUARD=0`` (or ``off``/``false``/``no``) disables all of it.
 """
@@ -46,7 +53,7 @@ SAMPLE_RATE = 16_000
 
 # ---- thresholds: the only place they live --------------------------------------
 FRAME_SEC = 0.03        # analysis frame (RMS per 30 ms)
-SILENT_DB = -60.0       # frame RMS (dBFS) below which there is nothing to hear...
+SILENT_DB = -90.0       # frame RMS (dBFS) below which there is nothing at all...
 SILENT_MAX_SEC = 0.1    # ...a chunk with no more than this above it is silent
 SPEECH_ABS_DB = -50.0   # an "active" frame is louder than this...
 SPEECH_REL_DB = 12.0    # ...and this far above the chunk's noise floor
