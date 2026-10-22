@@ -255,9 +255,13 @@ def _wrap_split(orig):
         state = _STATE.get()
         if state is None:
             return chunks
-        sr = kwargs.get("sr", args[0] if args else SAMPLE_RATE)
-        # Offsets travel with each chunk, so dropping one shifts nothing else.
-        kept = [(c, off) for c, off in chunks if _kind_or_none(c, sr) != SILENT]
+        try:
+            sr = kwargs.get("sr", args[0] if args else SAMPLE_RATE)
+            # Offsets travel with each chunk, so dropping one shifts nothing else.
+            kept = [(c, off) for c, off in chunks if _kind_or_none(c, sr) != SILENT]
+        except Exception as exc:  # noqa: BLE001 — e.g. upstream changed the chunk shape
+            _log(f"could not screen chunks ({exc!r}); decoding all of them")
+            return chunks
         state.skipped += len(chunks) - len(kept)
         return kept
 

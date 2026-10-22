@@ -391,3 +391,14 @@ def test_guard_errors_never_fail_a_transcription(upstream, monkeypatch):
     assert run(upstream, [(clicks(), 0.0)]) == ["塞尔网络。"]  # upstream's own result
     monkeypatch.setattr(g, "assess", boom)
     assert run(upstream, [(np.zeros(SR * 5, np.float32), 0.0)]) == ["塞尔网络。"]
+
+
+def test_split_screening_error_decodes_every_chunk():
+    """An unexpected chunk shape from upstream must not fail the transcription."""
+    odd = ["not-a-(chunk, offset)-pair", "another"]
+    wrapped = g._wrap_split(lambda audio, *a, **k: odd)
+    token = g._STATE.set(g._CallState(terms=["塞尔网络"], tokenizer=None))
+    try:
+        assert wrapped(np.zeros(16_000, dtype=np.float32)) == odd
+    finally:
+        g._STATE.reset(token)
