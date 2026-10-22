@@ -43,7 +43,17 @@ def pad(x, before=1.0, after=1.0, floor_db=-70.0):
 # ---------------------------------------------------------------- audio evidence
 def test_digital_silence_is_silent():
     assert g.assess(np.zeros(SR * 5, dtype=np.float32)).kind == g.SILENT
-    assert g.assess(silence(20, -75)).kind == g.SILENT
+    assert g.assess(silence(20, -110)).kind == g.SILENT
+
+
+def test_near_silence_is_not_skipped_only_doubted():
+    # a quiet room is not silence to a level-invariant model
+    assert g.assess(silence(20, -75)).kind == g.QUIET
+
+
+def test_heavily_attenuated_speech_is_never_silent():
+    # TASK-177 finding: the 1.7B transcribes a meeting 45 dB down (~-80 dBFS)
+    assert g.assess(pad(syllables(20, level_db=-80, floor_db=-105), floor_db=-105)).kind != g.SILENT
 
 
 def test_empty_and_tiny_inputs_do_not_crash():
@@ -208,19 +218,21 @@ def run(tr, chunks, context="塞尔网络", via_session=False):
 
 def test_bug_reproduces_without_guard(upstream):
     assert run(upstream, [(silence(20, -75), 0.0)]) == ["塞尔网络。"]
+    assert run(upstream, [(np.zeros(SR * 5, np.float32), 0.0)]) == ["塞尔网络。"]
 
 
 def test_silent_chunk_yields_nothing_and_is_not_decoded(upstream):
     assert g.install()
-    chunks = [(silence(20, -75), 0.0), (np.zeros(SR * 5, np.float32), 20.0)]
+    chunks = [(silence(20, -110), 0.0), (np.zeros(SR * 5, np.float32), 20.0)]
     assert run(upstream, chunks) == []
     assert run(upstream, chunks, context="") == []
     assert upstream.calls["generate"] == 0 and upstream.calls["features"] == 0
 
 
-def test_quiet_chunk_hint_only_is_redecoded_without_context(upstream):
+@pytest.mark.parametrize("make", [clicks, lambda: silence(20, -75), lambda: silence(10, -35)])
+def test_hint_only_from_no_speech_is_redecoded_without_context(upstream, make):
     assert g.install()
-    assert run(upstream, [(clicks(), 0.0)]) == [""]
+    assert run(upstream, [(make(), 0.0)]) == [""]
     assert upstream.calls["generate"] == 2  # once with the hint, once without
 
 
@@ -264,7 +276,7 @@ def test_spoken_hint_word_survives(upstream):
 
 def test_mixed_recording_keeps_offsets_of_kept_chunks(upstream):
     assert g.install()
-    chunks = [(says(pad(syllables(8)), "开会"), 0.0), (silence(30, -75), 4.0),
+    chunks = [(says(pad(syllables(8)), "开会"), 0.0), (np.zeros(SR * 30, np.float32), 4.0),
               (says(pad(syllables(8)), "散会"), 34.0)]
     fn = upstream._transcribe_loaded_components
     out = fn(audio_np=chunks, tokenizer=_Tokenizer(), context="塞尔网络")
@@ -273,7 +285,8 @@ def test_mixed_recording_keeps_offsets_of_kept_chunks(upstream):
 
 def test_session_binding_is_patched_too(upstream):
     assert g.install()
-    assert run(upstream, [(silence(20, -75), 0.0)], via_session=True) == []
+    assert run(upstream, [(np.zeros(SR * 5, np.float32), 0.0)], via_session=True) == []
+    assert run(upstream, [(silence(20, -75), 0.0)], via_session=True) == [""]
 
 
 def test_no_context_means_no_redecode(upstream):
@@ -287,6 +300,7 @@ def test_env_disables_guard(upstream, monkeypatch, value):
     assert g.install()
     monkeypatch.setenv(g.ENV_VAR, value)
     assert run(upstream, [(silence(20, -75), 0.0)]) == ["塞尔网络。"]
+    assert run(upstream, [(np.zeros(SR * 5, np.float32), 0.0)]) == ["塞尔网络。"]
 
 
 def test_install_is_idempotent(upstream):
@@ -294,7 +308,8 @@ def test_install_is_idempotent(upstream):
     first = upstream.generate
     assert g.install()
     assert upstream.generate is first
-    assert run(upstream, [(silence(20, -80), 0.0)]) == []
+    assert run(upstream, [(silence(20, -80), 0.0)]) == [""]
+    assert upstream.calls["generate"] == 2  # wrapped once, not twice
 
 
 def test_hooks_are_passthrough_outside_a_transcription(upstream):

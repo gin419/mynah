@@ -62,10 +62,12 @@ cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights 
    MacWhisper rebuilds from segments.
 5. **Context hints leak out of silence** — Qwen3-ASR reads the context (system prompt) back on chunks
    with no speech (113 "塞尔网络。" chunks in one meeting's silent tail; TASK-177). `silence_guard.install()`
-   (all three Qwen paths: `_engine_serve`, `diarize_serve`, `_diarize_cli`) skips silent chunks and
-   re-decodes hint-only text from chunks without clear speech with no context. Thresholds live at the top
-   of `silence_guard.py`; `MYNAH_SILENCE_GUARD=0` disables. A hint term inside a chunk of real speech
-   is never touched (that also means a term tacked onto real speech is not removed).
+   (all three Qwen paths: `_engine_serve`, `diarize_serve`, `_diarize_cli`) re-decodes hint-only text
+   from chunks without clear speech with no context, and skips digitally silent chunks. **Never gate on
+   loudness**: the model is nearly level-invariant (log-mel clamped to each chunk's peak) — the meeting 45 dB down still
+   transcribes nearly word for word, so a -60 dBFS "silence" cut dropped 5 of 6 real chunks at -25 dB.
+   Thresholds live at the top of `silence_guard.py`; `MYNAH_SILENCE_GUARD=0` disables. A hint term inside
+   a chunk of real speech is never touched (so a term tacked onto real speech is not removed either).
 
 ## File map (`src/mynah/`)
 
