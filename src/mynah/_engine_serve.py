@@ -102,6 +102,9 @@ def _add_env_route(app) -> None:
 def _build_app(config):
     from mlx_qwen3_asr.server import create_app
 
+    from .silence_guard import install as _silence_guard
+
+    _silence_guard()  # no context-hint text out of silent chunks (TASK-177)
     app = create_app(config)
     _add_env_route(app)
     original_lifespan = app.router.lifespan_context
