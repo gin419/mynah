@@ -5,6 +5,8 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-10-22
+
 ### Changed
 - Speaker diarization (pyannote) now runs on the Apple GPU (MPS) instead of the CPU, in both the
   meeting service and `mynah transcribe --diarize`: a 66-min meeting went from ~45 min to ~13 min (pyannote itself: 33 min → 75 s)

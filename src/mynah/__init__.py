@@ -11,4 +11,4 @@ The project name is intentionally a single constant so it is trivial to rename.
 # --- the rename constant: change this (+ the package dir + pyproject name) to rename ---
 PROJECT = "mynah"
 DISPLAY_NAME = "Mynah"
-__version__ = "0.3.2"
+__version__ = "0.3.3"
