@@ -53,8 +53,12 @@ cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights 
 3. **Supervisor robustness**: engines self-exit when orphaned (ppid==1); supervisor reaps stray
    `_engine_serve/diarize_serve/relay` on startup and force-restarts engines stuck "alive-but-unhealthy".
 4. **Diarization**: gated `pyannote/speaker-diarization-community-1` (CC-BY-4.0, needs HF terms accepted +
-   `mlx-qwen3-asr[diarize]`). Slower (~0.7× realtime → long meetings may exceed MacWhisper's timeout; use
-   `mynah transcribe --diarize` CLI for those). Labels are embedded into `segments[].text` because
+   `mlx-qwen3-asr[diarize]`). **pyannote runs on the GPU (MPS)** via `diarize_device.install()` — upstream
+   never calls `.to(device)`, so it ran on CPU (66-min meeting: 1958 s CPU vs 75 s MPS, identical turns; TASK-176). Applied in
+   `diarize_serve.py` and, for the `transcribe --diarize` subprocess, via `python -m mynah._diarize_cli`
+   (a patch in the parent never reaches the child). `MYNAH_DIARIZE_DEVICE=auto|mps|cpu`; any MPS error
+   falls back to CPU. End to end ≈ 0.2× realtime (66-min meeting: ~13 min, mostly ASR); very long
+   meetings may still exceed MacWhisper's timeout — use the CLI for those. Labels are embedded into `segments[].text` because
    MacWhisper rebuilds from segments. `--context` leaks into the diarize output (MacWhisper sends none).
 
 ## File map (`src/mynah/`)

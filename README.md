@@ -148,8 +148,8 @@ uv pip install "mlx-qwen3-asr[diarize]"     # pyannote.audio + torch
 mynah models download --role diarize
 ```
 
-> **Tradeoffs of diarization:** it's ~0.7× realtime (a 23-min meeting ≈ ~15 min in one request, which may
-> time out in MacWhisper — use the CLI for long files), and the labels are **text** (not MacWhisper's native
+> **Tradeoffs of diarization:** it's ~0.2× realtime on Apple Silicon (pyannote runs on the GPU; a 66-min
+> meeting ≈ ~13 min in one request, which may time out in MacWhisper — use the CLI for long files), and the labels are **text** (not MacWhisper's native
 > colored People chips, which only work with its local models). The plain path gives cleaner text; the
 > diarize path tells you who spoke.
 
