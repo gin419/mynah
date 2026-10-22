@@ -95,7 +95,9 @@ def _diarize_cli(cfg: Config, audio: Path, role: str, context: str | None,
 
     cli_fmt = "txt" if fmt in ("txt", "text", "md") else fmt
     cmd = [
-        sys.executable, "-m", "mlx_qwen3_asr", str(audio),
+        # Thin wrapper around `python -m mlx_qwen3_asr` that puts pyannote on MPS
+        # in the child process (TASK-176); args and outputs are unchanged.
+        sys.executable, "-m", "mynah._diarize_cli", str(audio),
         "--model", repo,
         "--diarize",
         "-f", cli_fmt,
