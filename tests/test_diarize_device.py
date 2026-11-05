@@ -166,6 +166,10 @@ def test_inference_failure_on_cpu_is_not_swallowed(monkeypatch, upstream):
 
 def test_install_without_upstream_is_a_noop(monkeypatch):
     monkeypatch.setitem(sys.modules, "mlx_qwen3_asr", None)  # import -> ImportError
+    # Also the submodules install() imports: once any test has imported them,
+    # sys.modules would hand them back past the masked package.
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr.diarization", None)
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr.transcribe", None)
     assert dd.install() is False
 
 
