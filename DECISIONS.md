@@ -652,3 +652,38 @@
 477/477);全形标点 ✔(1,803 全形 / 0 ASCII);耗时 ✔ —— 公平的第 2 对慢 −1.3%(比值 0.987);
 第 1 对的 1.164 超过 10%,但已证实是同机另一会话的构建负载造成的(同样的工作、更少的 CPU 时间),
 不是做法本身的代价。
+
+## 24. 录音管线正式模块 —— `recording_pipeline.py`(2026-11-05,TASK-182.04)
+
+- **做法**:沿用 §23 的回投法,做成 `src/mynah/recording_pipeline.py`(`RecordingPipeline.run`)。
+  一次 `Session.transcribe(return_timestamps=True, return_chunks=True, context="")`,**不让上游做
+  diarize**;ASR 跑完后管线自己调上游的 `infer_speaker_turns` + `diarize_word_segments`(字的说话人
+  与 `--diarize` 逐字相同),再回投、在句末切段、每句取多数说话人。
+  **为什么不用 `diarize=True`**:上游把 pyannote 放在 ASR 之后的同一个调用里,缺权重 / 推理失败时
+  抛出来,前面几十分钟的 ASR 结果一起丢掉。分开后,载入失败(ImportError / 缺权重的 RuntimeError)
+  和推理失败都只让 `speakers=false`(`speakers_note` 写明原因),时间与文字照常返回。耗时不变:
+  同样的 ASR + 对齐 + pyannote,各跑一次。
+- **字与分块的对应**:管线包一层对齐器,记下每次调用的文字、语言和字数,用它切上游的扁平字表 ——
+  不再像 spike 那样按时间窗口猜。对不上的分块(理论上不会发生)整块保留文字、保留每个字的时间与票。
+- **说话人人数**:直接调上游 `validate_diarization_config`(`Session.transcribe` 用的同一个),
+  只在错误信息后补「Got min_speakers=…, max_speakers=…」;在任何 ASR 之前就检查。
+- **日文 / 韩文**:对齐器包装层把 nagisa / soynlp 缺失的 RuntimeError 转成 `RecordingUnavailable`
+  (`.language` = Japanese / Korean),在第一块就停,不是整个文件跑完才失败。其他 RuntimeError 原样抛出。
+- **取消**:`on_progress` 收到 `chunk_completed` 时检查取消事件,抛 `Cancelled`;ASR 结束后与
+  pyannote 结束后各再查一次(pyannote 本身中途不能打断)。
+- **没有 context**:`run` / `load` / `__init__` / 命令行都没有 context、prompt、hint、vocab 参数,
+  每次 ASR 调用都传 `context=""`。
+- **对 spike 数据的回放**:把 §23 第 1 轮保存的上游结果(163 块、14,840 字)交给新模块的 `reproject`,
+  得到的 477 句与 spike **逐条相同**(时间、说话人、文字),14,840 字全部在文字里。
+- **换人处切段(可选,默认关)**:`split_on_speaker_change=True` / `--split-on-speaker-change`:
+  一句之中说话人换了,且前后两段都 ≥ 8 个计时字、≥ 2 s,就在换人处切。在 01.m4a 的数据上:
+  切 22 处,§23 核实过的 6 句真两人连说**全部命中**,但 10:34–12:43(pyannote 把同一人拆开)也切了 3 处,
+  其余 13 处没有对照稿核实过。门槛放宽到 4 字 / 1 s 切 40 处(该段 4 处);收紧到 10 字 / 3 s 切 14 处,
+  漏掉 1 句真的。**默认关**的理由:切出来的段不以句末标点结尾(不是整句),已知至少 3/22 是错切,
+  开不开是产品取舍,要拿修正稿核实剩下 13 处再定。
+- **命令行**(给后面的计时用,写 JSON:segments + `elapsed_sec` / `load_sec` / `run_sec` + 分段耗时):
+  `PYTHONPATH=src .venv/bin/python -m mynah.recording_pipeline AUDIO -o OUT.json`
+  (装好的 .pkg 里:`/usr/local/mynah/python/bin/python3 -m mynah.recording_pipeline AUDIO -o OUT.json`)。
+  30 s 冒烟(01.m4a 06:23 起):3 句、带说话人,`run_sec` 13.4,峰值 RSS 6.1 GB;同一段在
+  `HF_HUB_OFFLINE=1` + 不存在的 `PYANNOTE_MODEL_ID` 下 exit 0、3 句、speaker 全为 null、`speakers=false`。
+- **待测**(TASK-182.04 第 6 条,另一阶段在空闲机器上跑):01.m4a 全长与两小时文件的墙钟和记忆体峰值。
