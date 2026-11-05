@@ -20,12 +20,16 @@ here the text comes from the chunk text itself, so nothing can fall out.
 What it survives:
 
 * **No speaker weights / no pyannote.** A RuntimeError from pipeline init (the
-  gated weights missing under ``HF_HUB_OFFLINE``), an ImportError, or a failed
-  diarization all give the same segments with ``speaker=None`` and
-  ``speakers=False``. Never an exception (TASK-064 ①).
+  gated weights missing under ``HF_HUB_OFFLINE``), an ImportError, any other
+  error while loading the speaker model (a torch dylib that won't load, a
+  torchaudio API pyannote expects), or a failed diarization all give the same
+  segments with ``speaker=None`` and ``speakers=False``. Never an exception
+  (TASK-064 ①).
 * **Japanese / Korean.** Their timestamps need the ``[aligner]`` extra, which
-  the .pkg never ships (soynlp is GPL-3.0, DECISIONS §14). The aligner's
-  RuntimeError becomes :class:`RecordingUnavailable` naming the language.
+  the .pkg never ships (soynlp is GPL-3.0, DECISIONS §14). When the aligner's
+  RuntimeError comes from that missing tokenizer it becomes
+  :class:`RecordingUnavailable` naming the language; any other aligner error
+  (e.g. its weights failing to load) is raised as it is.
 * **Cancel.** Checked on every upstream ``chunk_completed`` progress event:
   :class:`Cancelled` at the next chunk boundary.
 * **No context.** There is no context / prompt / vocabulary parameter anywhere;
@@ -37,7 +41,13 @@ Speaker counts go through upstream's own ``validate_diarization_config`` (what
 
 Command line (writes JSON with the segments and the elapsed seconds)::
 
-    python -m mynah.recording_pipeline AUDIO -o OUT.json
+    python -m mynah.recording_pipeline AUDIO -o OUT.json [--require-speakers]
+
+Known limits: sentence ends are found from punctuation only. Text the ASR does not
+punctuate (Thai, music, noise) is cut at the first chunk boundary after
+``MAX_UNPUNCTUATED_SEC`` instead. English abbreviations outside ``_ABBREVIATIONS``
+and an ASCII quote right after a sentence end (``好的。"下一个"``) can still be
+cut wrongly.
 """
 from __future__ import annotations
 
@@ -55,6 +65,11 @@ DEFAULT_ALIGNER = "Qwen/Qwen3-ForcedAligner-0.6B"
 
 SENTENCE_END = frozenset("。！？!?…")
 CLOSERS = frozenset("”’」』）》】〕)\"'")
+_ASCII_QUOTES = frozenset("\"'")
+# English words whose full stop never ends a sentence (lower case). Dotted ones
+# ("U.S.", "e.g.") are caught by their inner dot.
+_ABBREVIATIONS = frozenset({"mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs",
+                            "fig", "approx"})
 _OPENERS = frozenset("“‘「『《【〔")
 CJK_LANGS = frozenset({"chinese", "zh", "zh-cn", "zh-tw", "cantonese", "yue",
                        "japanese", "ja", "jp", "korean", "ko", "kr"})
@@ -65,11 +80,15 @@ _EXTRA_ALIGNER_LANGS = {"japanese": "Japanese", "ja": "Japanese", "jp": "Japanes
 # Optional cut where the speaker changes mid-sentence: both runs at least this long.
 SPEAKER_CUT_MIN_TOKENS = 8
 SPEAKER_CUT_MIN_SEC = 2.0
+# Text without sentence punctuation is cut at the first chunk end past this length.
+MAX_UNPUNCTUATED_SEC = 30.0
 
 # Why ``speakers`` is False (``RecordingResult.speakers_note``).
 NOTE_NO_PYANNOTE = "pyannote_not_installed"
 NOTE_NO_WEIGHTS = "speaker_model_unavailable"
 NOTE_DIARIZE_FAILED = "diarization_failed"
+NOTE_MODEL_FAILED = "speaker_model_failed"  # loading it raised something else
+NOTE_NO_SPEECH = "no_speech"  # nothing was said, so pyannote never ran
 
 
 class RecordingUnavailable(Exception):
@@ -182,7 +201,7 @@ class _RecordingAligner:
             words = self._inner.align(audio, text, language)
         except RuntimeError as exc:
             name = _EXTRA_ALIGNER_LANGS.get(str(language or "").strip().lower())
-            if name:
+            if name and _tokenizer_missing(str(text), str(language)):
                 raise RecordingUnavailable(name, str(exc)) from exc
             raise
         self.calls.append((str(text), str(language), len(words)))
@@ -190,6 +209,16 @@ class _RecordingAligner:
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
+
+
+def _tokenizer_missing(text: str, language: str) -> bool:
+    """True when the aligner's tokenizer for ``language`` cannot run on this install
+    (nagisa / soynlp missing), as opposed to the aligner itself failing."""
+    try:
+        _tokenize(text or "x", language)
+    except (RuntimeError, ImportError):
+        return True
+    return False
 
 
 # --------------------------------------------------------------------------- re-projection
@@ -230,23 +259,34 @@ def _displays(text: str, spans: list[tuple[int, int]]) -> list[str]:
         last = i + 1 == len(spans)
         gap = text[e:] if last else text[e:spans[i + 1][0]]
         cut = len(gap)
-        while not last and cut > 0 and _is_opener(gap[cut - 1]):
+        while not last and cut > 0 and (
+                _is_opener(gap[cut - 1])
+                or (gap[cut - 1] in _ASCII_QUOTES and cut > 1 and gap[cut - 2].isspace())):
             cut -= 1
         out.append(carry + text[s:e] + gap[:cut])
         carry = gap[cut:]
     return out
 
 
-def ends_sentence(disp: str) -> bool:
+def ends_sentence(disp: str, next_disp: Optional[str] = None) -> bool:
+    """Does the token surface ``disp`` end a sentence? ``next_disp`` (the next
+    token's surface, if known) decides an English full stop after a number."""
     t = disp.rstrip()
     while t and t[-1] in CLOSERS:
-        t = t[:-1]
+        t = t[:-1].rstrip()
     if not t:
         return False
     if t[-1] in SENTENCE_END:
         return True
-    # English full stop: only when it closes a latin word ("ok." not "3.5").
-    return t[-1] == "." and len(t) > 1 and t[-2].isalpha() and t[-2].isascii()
+    if t[-1] != "." or len(t) < 2 or not t[-2].isascii():
+        return False
+    if t[-2].isalpha():  # English full stop after a word ("ok." not "Mr." / "e.g.")
+        word = t[:-1].split()[-1] if t[:-1].split() else ""
+        return "." not in word and word.lower() not in _ABBREVIATIONS
+    if t[-2].isdigit():  # "in 2020. Then" but not "3.5" or "No. 5"
+        nxt = (next_disp or "").lstrip()
+        return disp != disp.rstrip() and nxt[:1].isupper()
+    return False
 
 
 def chunk_words(chunks: list[dict], calls: list[tuple[str, str, int]],
@@ -290,7 +330,8 @@ def _chunk_items(ch: dict, lang: Optional[str], words: list[dict], default_lang:
     if not words:
         st["chunks_unaligned"] += 1
         return [{"disp": lead + text, "start": c0, "end": c1,
-                 "speaker": _speaker_for(c0, c1, turns), "timed": False}]
+                 "speaker": _speaker_for(c0, c1, turns), "timed": False,
+                 "chunk_end": True}]
     toks = _tokenize(text, lang)
     spans = _locate(text, toks) if toks else None
     prefix = (spans is not None and len(words) <= len(toks)
@@ -301,17 +342,22 @@ def _chunk_items(ch: dict, lang: Optional[str], words: list[dict], default_lang:
         st["chunks_unmatched"] += 1
         items = [word_item(w, "") for w in words]
         items[-1]["disp"] = lead + text
+        items[-1]["chunk_end"] = True
         return items
     disps = _displays(text, spans)
     disps[0] = lead + disps[0]
+    last_end = float(words[-1]["end"])
     items = []
     for k, disp in enumerate(disps):
         if k < len(words):
             items.append(word_item(words[k], disp))
-        else:  # upstream drops a tail when timestamps run out: text kept, untimed
+        else:  # upstream drops a tail when timestamps run out: text kept, untimed,
+            # placed after the last timed word (never back at the chunk start)
             st["tokens_untimed"] += 1
-            items.append({"disp": disp, "start": None, "end": None, "speaker": None,
-                          "timed": False, "c0": c0, "c1": c1})
+            items.append({"disp": disp, "start": None, "end": None,
+                          "speaker": _speaker_for(last_end, max(c1, last_end), turns),
+                          "timed": False, "c0": last_end, "c1": max(c1, last_end)})
+    items[-1]["chunk_end"] = True
     return items
 
 
@@ -380,10 +426,22 @@ def reproject(paired: list[tuple[dict, Optional[str], list[dict]]], *,
             if seg:
                 segments.append(seg)
 
+    def too_long(cur: list[dict]) -> bool:
+        starts = [x["start"] if x["start"] is not None else x.get("c0") for x in cur]
+        ends = [x["end"] if x["end"] is not None else x.get("c1") for x in cur]
+        starts = [v for v in starts if v is not None]
+        ends = [v for v in ends if v is not None]
+        return bool(starts and ends) and max(ends) - min(starts) > MAX_UNPUNCTUATED_SEC
+
     cur: list[dict] = []
-    for it in items:
+    for i, it in enumerate(items):
         cur.append(it)
-        if ends_sentence(it["disp"]):
+        nxt = items[i + 1]["disp"] if i + 1 < len(items) else None
+        if ends_sentence(it["disp"], nxt):
+            emit(cur)
+            cur = []
+        elif it.get("chunk_end") and too_long(cur):
+            st["length_cuts"] += 1
             emit(cur)
             cur = []
     if cur:
@@ -464,25 +522,29 @@ class RecordingPipeline:
             raise Cancelled("cancelled after listening")
 
         words = list(result.segments or [])
-        turns, note = self._speaker_turns(audio_np, config)
+        chunks = list(result.chunks or [])
+        if any(str(c.get("text") or "").strip() for c in chunks):
+            turns, note = self._speaker_turns(audio_np, config)
+        else:
+            turns, note = None, NOTE_NO_SPEECH
         clock["speakers"] = time.monotonic() - t0 - clock["asr"]
         if cancel.is_set():
             raise Cancelled("cancelled after speaker labels")
 
         t1 = time.monotonic()
         labeled = _label_words(words, config, turns)
-        paired = chunk_words(list(result.chunks or []), aligner.calls, labeled)
+        paired = chunk_words(chunks, aligner.calls, labeled)
         segments, st = reproject(paired, language=str(result.language or ""), turns=turns,
                                  split_on_speaker_change=split_on_speaker_change)
         clock["reprojection"] = time.monotonic() - t1
         if on_progress is not None:
             on_progress({"event": "recording_completed", "segment_count": len(segments),
-                         "speakers": turns is not None})
+                         "speakers": bool(turns)})
         return RecordingResult(
             segments=segments, language=str(result.language or ""),
-            speakers=turns is not None, speakers_note=note,
+            speakers=bool(turns), speakers_note=None if turns else (note or NOTE_NO_SPEECH),
             duration_sec=round(duration, 3),
-            stats={**st, "chunks": len(result.chunks or []),
+            stats={**st, "chunks": len(chunks),
                    "speaker_turns": len(turns or []),
                    "seconds": {k: round(v, 3) for k, v in clock.items()}})
 
@@ -496,6 +558,10 @@ class RecordingPipeline:
         except RuntimeError as exc:  # gated weights missing (HF_HUB_OFFLINE), no token
             _log(f"no speaker labels: {exc}")
             return None, NOTE_NO_WEIGHTS
+        except Exception as exc:  # noqa: BLE001 — OSError (torch dylib), AttributeError
+            # (torchaudio API pyannote expects): the ASR work is already done; keep it
+            _log(f"no speaker labels: speaker model failed to load ({exc!r})")
+            return None, NOTE_MODEL_FAILED
         try:
             return _infer_turns(audio_np, config, pipeline), None
         except Exception as exc:  # noqa: BLE001 — a recording never fails on speakers
@@ -543,10 +609,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--max-speakers", type=int, default=8)
     p.add_argument("--split-on-speaker-change", action="store_true",
                    help="also cut sentences where the speaker changes (off by default)")
+    p.add_argument("--require-speakers", action="store_true",
+                   help=("exit 4 (JSON still written) when no speaker labels came out, "
+                         "e.g. the speaker model is missing; for timing runs"))
     args = p.parse_args(argv)
 
-    _ensure_pyannote_token()
+    # Refuse bad input before loading any model.
+    try:
+        speaker_config(args.min_speakers, args.max_speakers)
+    except ValueError as exc:
+        p.error(str(exc))
     audio = str(Path(args.audio).expanduser())
+    if not Path(audio).is_file():
+        p.error(f"no such audio file: {audio}")
+
+    _ensure_pyannote_token()
     pipe = RecordingPipeline.load(args.model)
     t_loaded = time.monotonic()
     try:
@@ -567,8 +644,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     dst.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     print(json.dumps({"wrote": str(dst), "elapsed_sec": out["elapsed_sec"],
                       "run_sec": out["run_sec"], "segments": len(res.segments),
-                      "speakers": res.speakers, "duration_sec": res.duration_sec},
+                      "speakers": res.speakers, "speakers_note": res.speakers_note,
+                      "duration_sec": res.duration_sec},
                      ensure_ascii=False), file=sys.stderr)
+    if args.require_speakers and not res.speakers:
+        print(f"no speaker labels ({res.speakers_note}); --require-speakers",
+              file=sys.stderr)
+        return 4
     return 0
 
 
