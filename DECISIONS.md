@@ -682,8 +682,26 @@
   漏掉 1 句真的。**默认关**的理由:切出来的段不以句末标点结尾(不是整句),已知至少 3/22 是错切,
   开不开是产品取舍,要拿修正稿核实剩下 13 处再定。
 - **命令行**(给后面的计时用,写 JSON:segments + `elapsed_sec` / `load_sec` / `run_sec` + 分段耗时):
-  `PYTHONPATH=src .venv/bin/python -m mynah.recording_pipeline AUDIO -o OUT.json`
+  `PYTHONPATH=src .venv/bin/python -m mynah.recording_pipeline AUDIO -o OUT.json --require-speakers`
   (装好的 .pkg 里:`/usr/local/mynah/python/bin/python3 -m mynah.recording_pipeline AUDIO -o OUT.json`)。
   30 s 冒烟(01.m4a 06:23 起):3 句、带说话人,`run_sec` 13.4,峰值 RSS 6.1 GB;同一段在
   `HF_HUB_OFFLINE=1` + 不存在的 `PYANNOTE_MODEL_ID` 下 exit 0、3 句、speaker 全为 null、`speakers=false`。
+- **评审后补的(同日)**:
+  - 载入说话人模型时**任何**异常都降级(`speaker_model_failed`):上游 `_load_pyannote_pipeline`
+    只把 ImportError 包好,OSError(torch dylib 载不进)或 AttributeError(torchaudio 2.9 删了
+    `list_audio_backends`)原本会在 ASR 跑完后才抛出,把整段听写丢掉。
+  - 什么都没说(没有任何分块有文字,含零长度音频)就不跑 pyannote,`speakers=false`、`speakers_note=no_speech`。
+  - 日文 / 韩文只有在分词器真的缺(用同一段文字探一次 `tokenize_text`)时才转成 `RecordingUnavailable`;
+    对齐器权重载不进之类的错误原样抛出,不再被说成「这个语言不支持」。
+  - 一整句都没拿到时间戳时,这句从同块最后一个有时间的字结束处开始,说话人按那段时间的 pyannote 段取 ——
+    不再跳回块首(段的开始时间保持递增)。
+  - 没有句末标点的文字(泰文、音乐、噪声):一段超过 `MAX_UNPUNCTUATED_SEC`(30 s)后在下一个分块结尾切。
+    01.m4a 回放:0 处这种切,477 句仍与 spike 逐条相同。
+  - 英文句号:缩写(Mr./Dr./U.S./e.g.…)不切;数字后的句号在后面是空格 + 大写字母开头时切(`2020. Then`);
+    空格后的 ASCII 引号算开引号。已知仍会错的:`好的。"下一个"` 这种中文里的 ASCII 引号、`No. 5`。
+  - 命令行:说话人人数和音频文件在载入模型**之前**检查(错误 exit 2);新增 `--require-speakers`:
+    没有说话人标签时照样写 JSON 但 exit 4 —— 计时那一阶段要加上,否则缺权重时 pyannote 被跳过、
+    墙钟看起来比 §23 基线快却没有任何提示。
+  - 已知、不改(给 TASK-182.07):取消只在分块边界生效;pyannote 那一步中途不能打断,两小时文件上可能
+    要等几分钟才真正停下。计时时请记下 `stats.seconds.speakers`。
 - **待测**(TASK-182.04 第 6 条,另一阶段在空闲机器上跑):01.m4a 全长与两小时文件的墙钟和记忆体峰值。
