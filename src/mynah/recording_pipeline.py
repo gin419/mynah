@@ -1,0 +1,576 @@
+"""Recording pipeline: punctuated sentences with times and speakers (TASK-182.04).
+
+Built on TASK-182.01's GO spike (DECISIONS §23, ``scripts/spike_recording_pipeline.py``).
+
+One ASR pass over the whole file (``Session.transcribe`` with timestamps and the
+punctuated chunk texts), pyannote run separately on the same audio, then a pure
+Python re-projection:
+
+* The forced aligner's tokens are the chunk text's letters and numbers, in order
+  (``ForcedAlignTextProcessor.tokenize_text``), so each token is found again in
+  the punctuated chunk text and takes the punctuation that follows it back.
+* Segments are cut at sentence ends (。！？!?… and an English ". ").
+* Each sentence gets the majority speaker of its words; a word's speaker is the
+  pyannote turn it overlaps most (upstream ``diarize_word_segments``).
+
+Every aligned word is kept. Today's ``--diarize`` builds its text per pyannote
+turn and silently drops the words that fall between turns (9.8% of 01.m4a);
+here the text comes from the chunk text itself, so nothing can fall out.
+
+What it survives:
+
+* **No speaker weights / no pyannote.** A RuntimeError from pipeline init (the
+  gated weights missing under ``HF_HUB_OFFLINE``), an ImportError, or a failed
+  diarization all give the same segments with ``speaker=None`` and
+  ``speakers=False``. Never an exception (TASK-064 ①).
+* **Japanese / Korean.** Their timestamps need the ``[aligner]`` extra, which
+  the .pkg never ships (soynlp is GPL-3.0, DECISIONS §14). The aligner's
+  RuntimeError becomes :class:`RecordingUnavailable` naming the language.
+* **Cancel.** Checked on every upstream ``chunk_completed`` progress event:
+  :class:`Cancelled` at the next chunk boundary.
+* **No context.** There is no context / prompt / vocabulary parameter anywhere;
+  every ASR call is sent ``context=""`` (SPEC decision 2, the 29:42
+  hallucination).
+
+Speaker counts go through upstream's own ``validate_diarization_config`` (what
+``Session.transcribe`` uses); only the values are added to its messages.
+
+Command line (writes JSON with the segments and the elapsed seconds)::
+
+    python -m mynah.recording_pipeline AUDIO -o OUT.json
+"""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+import unicodedata
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Optional
+
+SAMPLE_RATE = 16_000
+DEFAULT_MODEL = "Qwen/Qwen3-ASR-1.7B"
+DEFAULT_ALIGNER = "Qwen/Qwen3-ForcedAligner-0.6B"
+
+SENTENCE_END = frozenset("。！？!?…")
+CLOSERS = frozenset("”’」』）》】〕)\"'")
+_OPENERS = frozenset("“‘「『《【〔")
+CJK_LANGS = frozenset({"chinese", "zh", "zh-cn", "zh-tw", "cantonese", "yue",
+                       "japanese", "ja", "jp", "korean", "ko", "kr"})
+# Languages whose aligner tokenizer lives in the [aligner] extra (never shipped).
+_EXTRA_ALIGNER_LANGS = {"japanese": "Japanese", "ja": "Japanese", "jp": "Japanese",
+                        "korean": "Korean", "ko": "Korean", "kr": "Korean"}
+
+# Optional cut where the speaker changes mid-sentence: both runs at least this long.
+SPEAKER_CUT_MIN_TOKENS = 8
+SPEAKER_CUT_MIN_SEC = 2.0
+
+# Why ``speakers`` is False (``RecordingResult.speakers_note``).
+NOTE_NO_PYANNOTE = "pyannote_not_installed"
+NOTE_NO_WEIGHTS = "speaker_model_unavailable"
+NOTE_DIARIZE_FAILED = "diarization_failed"
+
+
+class RecordingUnavailable(Exception):
+    """This recording cannot be transcribed on this install (e.g. Japanese)."""
+
+    def __init__(self, language: str, reason: str = ""):
+        self.language = language
+        msg = (f"Recordings in {language} aren't available: their word timings need "
+               "a tokenizer this install doesn't include.")
+        super().__init__(f"{msg} ({reason})" if reason else msg)
+
+
+class Cancelled(Exception):
+    """The run was stopped through its cancel event, at a chunk boundary."""
+
+
+@dataclass(frozen=True)
+class Segment:
+    start: float
+    end: float
+    text: str
+    speaker: Optional[str]
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class RecordingResult:
+    segments: list[Segment]
+    language: str
+    speakers: bool
+    speakers_note: Optional[str] = None
+    duration_sec: float = 0.0
+    stats: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "language": self.language,
+            "speakers": self.speakers,
+            "speakers_note": self.speakers_note,
+            "duration_sec": self.duration_sec,
+            "segments": [s.to_dict() for s in self.segments],
+            "stats": self.stats,
+        }
+
+
+def _log(msg: str) -> None:
+    print(f"[mynah.recording] {msg}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------- speakers
+def speaker_config(min_speakers: int = 1, max_speakers: int = 8):
+    """Upstream's own validation (as ``Session.transcribe`` runs it), with the values
+    added to its message. Returns the upstream ``DiarizationConfig``."""
+    from mlx_qwen3_asr.diarization import validate_diarization_config
+
+    try:
+        return validate_diarization_config(
+            num_speakers=None, min_speakers=min_speakers, max_speakers=max_speakers)
+    except ValueError as exc:
+        raise ValueError(
+            f"{exc} Got min_speakers={min_speakers}, max_speakers={max_speakers}.") from exc
+
+
+def _default_speaker_pipeline() -> object:
+    # Looked up at call time so diarize_device's MPS wrapper is the one used.
+    from mlx_qwen3_asr import diarization
+
+    return diarization._load_pyannote_pipeline()
+
+
+def _infer_turns(audio_np, config, pipeline) -> list[dict]:
+    from mlx_qwen3_asr import diarization
+
+    return diarization.infer_speaker_turns(
+        audio_np, sr=SAMPLE_RATE, config=config, _pipeline=pipeline)
+
+
+def _label_words(words: list[dict], config, turns: Optional[list[dict]]) -> list[dict]:
+    if not turns:
+        return [{**w, "speaker": None} for w in words]
+    from mlx_qwen3_asr.diarization import diarize_word_segments
+
+    labeled, _ = diarize_word_segments(words, config=config, speaker_turns=turns)
+    return labeled
+
+
+def _speaker_for(start: float, end: float, turns: Optional[list[dict]]) -> Optional[str]:
+    best, best_ov = None, 0.0
+    for t in turns or []:
+        ov = min(end, float(t["end"])) - max(start, float(t["start"]))
+        if ov > best_ov:
+            best, best_ov = str(t["speaker"]), ov
+    return best
+
+
+# --------------------------------------------------------------------------- aligner seam
+class _RecordingAligner:
+    """Wraps the forced aligner: remembers each call's text, language and word count
+    (so words map back to their chunk exactly), and turns the [aligner]-extra
+    RuntimeError for Japanese / Korean into RecordingUnavailable."""
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+        self.calls: list[tuple[str, str, int]] = []
+
+    def align(self, audio, text, language):
+        try:
+            words = self._inner.align(audio, text, language)
+        except RuntimeError as exc:
+            name = _EXTRA_ALIGNER_LANGS.get(str(language or "").strip().lower())
+            if name:
+                raise RecordingUnavailable(name, str(exc)) from exc
+            raise
+        self.calls.append((str(text), str(language), len(words)))
+        return words
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+# --------------------------------------------------------------------------- re-projection
+def _tokenize(text: str, language: str) -> list[str]:
+    from mlx_qwen3_asr.forced_aligner import ForcedAlignTextProcessor
+
+    return ForcedAlignTextProcessor.tokenize_text(text, language)
+
+
+def _locate(text: str, tokens: list[str]) -> Optional[list[tuple[int, int]]]:
+    """(start, end) of each token in ``text``. Tokens are the text's letters and
+    numbers in order, so a greedy left-to-right subsequence match is exact."""
+    spans, pos = [], 0
+    for tok in tokens:
+        start = None
+        for ch in tok:
+            idx = text.find(ch, pos)
+            if idx < 0:
+                return None
+            if start is None:
+                start = idx
+            pos = idx + 1
+        if start is None:
+            return None
+        spans.append((start, pos))
+    return spans
+
+
+def _is_opener(ch: str) -> bool:
+    return unicodedata.category(ch) in ("Ps", "Pi") or ch in _OPENERS
+
+
+def _displays(text: str, spans: list[tuple[int, int]]) -> list[str]:
+    """Each token's surface: the token plus the punctuation/space after it. Opening
+    brackets and quotes go to the NEXT token. ``"".join(result) == text``."""
+    out, carry = [], text[:spans[0][0]]
+    for i, (s, e) in enumerate(spans):
+        last = i + 1 == len(spans)
+        gap = text[e:] if last else text[e:spans[i + 1][0]]
+        cut = len(gap)
+        while not last and cut > 0 and _is_opener(gap[cut - 1]):
+            cut -= 1
+        out.append(carry + text[s:e] + gap[:cut])
+        carry = gap[cut:]
+    return out
+
+
+def ends_sentence(disp: str) -> bool:
+    t = disp.rstrip()
+    while t and t[-1] in CLOSERS:
+        t = t[:-1]
+    if not t:
+        return False
+    if t[-1] in SENTENCE_END:
+        return True
+    # English full stop: only when it closes a latin word ("ok." not "3.5").
+    return t[-1] == "." and len(t) > 1 and t[-2].isalpha() and t[-2].isascii()
+
+
+def chunk_words(chunks: list[dict], calls: list[tuple[str, str, int]],
+                words: list[dict]) -> list[tuple[dict, Optional[str], list[dict]]]:
+    """Pair each chunk with the aligner call (language) and the absolute-time words
+    it produced. Upstream aligns chunks in order and appends each call's words to
+    one flat list, so the per-call word counts slice that list exactly."""
+    out, ci, wi = [], 0, 0
+    for ch in chunks:
+        text = str(ch.get("text") or "")
+        if ci < len(calls) and calls[ci][0] == text:
+            _, lang, n = calls[ci]
+            out.append((ch, lang, words[wi:wi + n]))
+            ci += 1
+            wi += n
+        else:  # not aligned (empty text, language unknown)
+            out.append((ch, None, []))
+    if wi != len(words):  # cannot happen with upstream's loop; keep every word anyway
+        _log(f"{len(words) - wi} aligned word(s) did not map to a chunk; appended")
+        if out:
+            ch, lang, ws = out[-1]
+            out[-1] = (ch, lang, ws + words[wi:])
+    return out
+
+
+def _chunk_items(ch: dict, lang: Optional[str], words: list[dict], default_lang: str,
+                 turns: Optional[list[dict]], first: bool, st: Counter) -> list[dict]:
+    text = str(ch.get("text") or "")
+    c0 = float(ch.get("start", 0.0))
+    c1 = float(ch.get("end", c0))
+    if not text.strip():
+        return []
+    lang = lang or str(ch.get("language") or default_lang)
+    space_lang = lang.lower() not in CJK_LANGS
+    lead = "" if (first or not space_lang) else " "
+
+    def word_item(w: dict, disp: str) -> dict:
+        return {"disp": disp, "start": float(w["start"]), "end": float(w["end"]),
+                "speaker": w.get("speaker"), "timed": True}
+
+    if not words:
+        st["chunks_unaligned"] += 1
+        return [{"disp": lead + text, "start": c0, "end": c1,
+                 "speaker": _speaker_for(c0, c1, turns), "timed": False}]
+    toks = _tokenize(text, lang)
+    spans = _locate(text, toks) if toks else None
+    prefix = (spans is not None and len(words) <= len(toks)
+              and all(str(w.get("text")) == toks[k] for k, w in enumerate(words)))
+    if not prefix:
+        # Words that don't match the text's tokens: keep every word's time and
+        # speaker vote, and the chunk text whole (cut only after the chunk).
+        st["chunks_unmatched"] += 1
+        items = [word_item(w, "") for w in words]
+        items[-1]["disp"] = lead + text
+        return items
+    disps = _displays(text, spans)
+    disps[0] = lead + disps[0]
+    items = []
+    for k, disp in enumerate(disps):
+        if k < len(words):
+            items.append(word_item(words[k], disp))
+        else:  # upstream drops a tail when timestamps run out: text kept, untimed
+            st["tokens_untimed"] += 1
+            items.append({"disp": disp, "start": None, "end": None, "speaker": None,
+                          "timed": False, "c0": c0, "c1": c1})
+    return items
+
+
+def _sentence(cur: list[dict]) -> Optional[Segment]:
+    text = "".join(it["disp"] for it in cur).strip()
+    if not text:
+        return None
+    timed = [it for it in cur if it["timed"]]
+    votes = Counter(it["speaker"] for it in timed if it["speaker"])
+    dur: Counter = Counter()
+    for it in timed:
+        dur[it["speaker"]] += max(0.0, it["end"] - it["start"])
+    if votes:
+        # most words, then most time; a full tie goes to who spoke first
+        speaker = max(votes, key=lambda s: (votes[s], round(dur[s], 3)))
+    else:
+        speaker = next((it["speaker"] for it in cur if it["speaker"]), None)
+    starts = [it["start"] for it in cur if it["start"] is not None]
+    ends = [it["end"] for it in cur if it["end"] is not None]
+    start = min(starts) if starts else min(it.get("c0", 0.0) for it in cur)
+    end = max(ends) if ends else max(it.get("c1", 0.0) for it in cur)
+    return Segment(start=round(start, 3), end=round(max(end, start), 3),
+                   text=text, speaker=speaker)
+
+
+def _speaker_cuts(cur: list[dict]) -> list[int]:
+    """Indices in ``cur`` where a new speaker run starts and both the run before and
+    the run after hold >= SPEAKER_CUT_MIN_TOKENS timed words over >= SPEAKER_CUT_MIN_SEC."""
+    runs: list[tuple[str, list[dict], int]] = []  # (speaker, timed items, first index)
+    for i, it in enumerate(cur):
+        if not (it["timed"] and it["speaker"]):
+            continue
+        if runs and runs[-1][0] == it["speaker"]:
+            runs[-1][1].append(it)
+        else:
+            runs.append((it["speaker"], [it], i))
+
+    def long(items: list[dict]) -> bool:
+        return (len(items) >= SPEAKER_CUT_MIN_TOKENS
+                and items[-1]["end"] - items[0]["start"] >= SPEAKER_CUT_MIN_SEC)
+
+    return [runs[k][2] for k in range(1, len(runs)) if long(runs[k - 1][1]) and long(runs[k][1])]
+
+
+def reproject(paired: list[tuple[dict, Optional[str], list[dict]]], *,
+              language: str = "", turns: Optional[list[dict]] = None,
+              split_on_speaker_change: bool = False) -> tuple[list[Segment], dict]:
+    """Punctuated sentences from (chunk, aligner language, labeled words) triples.
+
+    ``split_on_speaker_change`` (off by default) also cuts a sentence where the
+    speaker changes with a long run on both sides (see DECISIONS for why it is off).
+    """
+    st: Counter = Counter()
+    items: list[dict] = []
+    for ch, lang, words in paired:
+        items.extend(_chunk_items(ch, lang, words, language, turns, not items, st))
+        st["words"] += len(words)
+    segments: list[Segment] = []
+
+    def emit(cur: list[dict]) -> None:
+        bounds = [0, *(_speaker_cuts(cur) if split_on_speaker_change else []), len(cur)]
+        if len(bounds) > 2:
+            st["speaker_cuts"] += len(bounds) - 2
+        for a, b in zip(bounds, bounds[1:]):
+            seg = _sentence(cur[a:b])
+            if seg:
+                segments.append(seg)
+
+    cur: list[dict] = []
+    for it in items:
+        cur.append(it)
+        if ends_sentence(it["disp"]):
+            emit(cur)
+            cur = []
+    if cur:
+        emit(cur)
+    return segments, dict(st)
+
+
+# --------------------------------------------------------------------------- pipeline
+def _load_audio(audio: Any):
+    from mlx_qwen3_asr.audio import load_audio_np
+
+    return load_audio_np(audio, sr=SAMPLE_RATE)
+
+
+class RecordingPipeline:
+    """One recording at a time on a loaded ASR session and forced aligner.
+
+    ``session`` is an upstream ``mlx_qwen3_asr.session.Session`` (or anything with
+    its ``transcribe`` signature); ``aligner`` a ``ForcedAligner``. Use
+    :meth:`load` to build both with Mynah's patches installed.
+    """
+
+    def __init__(self, session: Any, aligner: Any, *,
+                 load_speaker_pipeline: Optional[Callable[[], object]] = None):
+        self.session = session
+        self.aligner = aligner
+        self._load_speaker_pipeline = load_speaker_pipeline or _default_speaker_pipeline
+
+    @classmethod
+    def load(cls, model: str = DEFAULT_MODEL, *, aligner_model: str = DEFAULT_ALIGNER,
+             dtype: str = "float16") -> "RecordingPipeline":
+        import mlx.core as mx
+        from mlx_qwen3_asr.forced_aligner import ForcedAligner
+        from mlx_qwen3_asr.session import Session
+
+        from .diarize_device import install as diarize_on_gpu
+        from .silence_guard import install as silence_guard
+
+        diarize_on_gpu()  # pyannote on MPS (TASK-176)
+        silence_guard()   # skip digitally silent chunks (TASK-177)
+        dt = {"float16": mx.float16, "float32": mx.float32,
+              "bfloat16": mx.bfloat16}.get(dtype, mx.float16)
+        return cls(Session(model, dtype=dt),
+                   ForcedAligner(model_path=aligner_model, dtype=dt, backend="mlx"))
+
+    def run(self, audio: Any, *, language: Optional[str] = None,
+            min_speakers: int = 1, max_speakers: int = 8,
+            cancel: Optional[threading.Event] = None,
+            on_progress: Optional[Callable[[dict], None]] = None,
+            split_on_speaker_change: bool = False) -> RecordingResult:
+        """Transcribe ``audio`` (a path, or a 16 kHz mono float32 array).
+
+        Raises ValueError (bad speaker counts, before any work), Cancelled,
+        RecordingUnavailable. A missing speaker model is never an error.
+        """
+        config = speaker_config(min_speakers, max_speakers)
+        cancel = cancel or threading.Event()
+        if cancel.is_set():
+            raise Cancelled("cancelled before start")
+        t0 = time.monotonic()
+        clock: dict[str, float] = {}
+        audio_np = _load_audio(audio)
+        duration = float(len(audio_np) / SAMPLE_RATE)
+        aligner = _RecordingAligner(self.aligner)
+
+        def progress(ev: dict) -> None:
+            if on_progress is not None:
+                on_progress(ev)
+            if ev.get("event") == "chunk_completed" and cancel.is_set():
+                raise Cancelled(f"cancelled after chunk {ev.get('chunk_index')}"
+                                f" of {ev.get('total_chunks')}")
+
+        result = self.session.transcribe(
+            audio_np, context="", language=language, return_timestamps=True,
+            return_chunks=True, forced_aligner=aligner, on_progress=progress)
+        clock["asr"] = time.monotonic() - t0
+        if cancel.is_set():
+            raise Cancelled("cancelled after listening")
+
+        words = list(result.segments or [])
+        turns, note = self._speaker_turns(audio_np, config)
+        clock["speakers"] = time.monotonic() - t0 - clock["asr"]
+        if cancel.is_set():
+            raise Cancelled("cancelled after speaker labels")
+
+        t1 = time.monotonic()
+        labeled = _label_words(words, config, turns)
+        paired = chunk_words(list(result.chunks or []), aligner.calls, labeled)
+        segments, st = reproject(paired, language=str(result.language or ""), turns=turns,
+                                 split_on_speaker_change=split_on_speaker_change)
+        clock["reprojection"] = time.monotonic() - t1
+        if on_progress is not None:
+            on_progress({"event": "recording_completed", "segment_count": len(segments),
+                         "speakers": turns is not None})
+        return RecordingResult(
+            segments=segments, language=str(result.language or ""),
+            speakers=turns is not None, speakers_note=note,
+            duration_sec=round(duration, 3),
+            stats={**st, "chunks": len(result.chunks or []),
+                   "speaker_turns": len(turns or []),
+                   "seconds": {k: round(v, 3) for k, v in clock.items()}})
+
+    def _speaker_turns(self, audio_np, config) -> tuple[Optional[list[dict]], Optional[str]]:
+        """pyannote turns, or (None, why) — never raises for a missing speaker model."""
+        try:
+            pipeline = self._load_speaker_pipeline()
+        except ImportError as exc:
+            _log(f"no speaker labels: pyannote not installed ({exc})")
+            return None, NOTE_NO_PYANNOTE
+        except RuntimeError as exc:  # gated weights missing (HF_HUB_OFFLINE), no token
+            _log(f"no speaker labels: {exc}")
+            return None, NOTE_NO_WEIGHTS
+        try:
+            return _infer_turns(audio_np, config, pipeline), None
+        except Exception as exc:  # noqa: BLE001 — a recording never fails on speakers
+            _log(f"no speaker labels: diarization failed ({exc!r})")
+            return None, NOTE_DIARIZE_FAILED
+
+
+# --------------------------------------------------------------------------- CLI
+def _ensure_pyannote_token() -> None:
+    """Same token source as ``mynah transcribe --diarize`` (config, then HF login)."""
+    import os
+    from pathlib import Path
+
+    if os.environ.get("PYANNOTE_AUTH_TOKEN"):
+        return
+    tok = None
+    try:
+        from . import config as config_mod
+        from .models import resolve_token
+
+        tok = resolve_token(config_mod.load().diarization.token or None)
+    except Exception:  # noqa: BLE001 — fall back to the HF login token
+        p = Path.home() / ".cache" / "huggingface" / "token"
+        tok = p.read_text(encoding="utf-8").strip() if p.exists() else None
+    if tok:
+        os.environ.setdefault("PYANNOTE_AUTH_TOKEN", tok)
+        os.environ.setdefault("HF_TOKEN", tok)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+    import json
+    from pathlib import Path
+
+    t_start = time.monotonic()
+    p = argparse.ArgumentParser(
+        prog="python -m mynah.recording_pipeline",
+        description=("Transcribe a recording into punctuated sentences with times and "
+                     "speakers, as JSON. Takes no hint or vocabulary, by design."))
+    p.add_argument("audio", help="audio file (anything ffmpeg reads)")
+    p.add_argument("-o", "--output", required=True, help="JSON file to write")
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--language", default=None, help="force a language (default: detect)")
+    p.add_argument("--min-speakers", type=int, default=1)
+    p.add_argument("--max-speakers", type=int, default=8)
+    p.add_argument("--split-on-speaker-change", action="store_true",
+                   help="also cut sentences where the speaker changes (off by default)")
+    args = p.parse_args(argv)
+
+    _ensure_pyannote_token()
+    audio = str(Path(args.audio).expanduser())
+    pipe = RecordingPipeline.load(args.model)
+    t_loaded = time.monotonic()
+    try:
+        res = pipe.run(audio, language=args.language, min_speakers=args.min_speakers,
+                       max_speakers=args.max_speakers,
+                       split_on_speaker_change=args.split_on_speaker_change)
+    except RecordingUnavailable as exc:
+        print(f"recording unavailable: {exc}", file=sys.stderr)
+        return 3
+    t_done = time.monotonic()
+    out = {"audio": audio, "model": args.model,
+           "elapsed_sec": round(t_done - t_start, 2),
+           "load_sec": round(t_loaded - t_start, 2),
+           "run_sec": round(t_done - t_loaded, 2),
+           **res.to_dict()}
+    dst = Path(args.output).expanduser()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    print(json.dumps({"wrote": str(dst), "elapsed_sec": out["elapsed_sec"],
+                      "run_sec": out["run_sec"], "segments": len(res.segments),
+                      "speakers": res.speakers, "duration_sec": res.duration_sec},
+                     ensure_ascii=False), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
