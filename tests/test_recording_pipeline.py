@@ -205,6 +205,53 @@ def test_untimed_tail_tokens_keep_their_text(make):
     assert res.stats["tokens_untimed"] == 3
 
 
+def test_untimed_whole_last_sentence_stays_in_order_with_a_speaker(make):
+    # Upstream ran out of timestamps for the whole of 然后看进度 (k6-10).
+    pipe, eng, _ = make([(10.0, "Chinese", "今天先看预算。然后看进度。"),
+                         (10.0, "Chinese", "今天先看预算。然后看进度。")],
+                        [("a", 0.0, 3.0), ("b", 3.0, 13.0), ("a", 13.0, 20.0)],
+                        drop_tail=5)
+    res = pipe.run(eng.audio())
+    assert segs(res) == [
+        (0.0, 2.9, "今天先看预算。", "SPEAKER_00"),
+        (2.9, 10.0, "然后看进度。", "SPEAKER_01"),   # after the last timed word, not 0.0
+        (10.0, 12.9, "今天先看预算。", "SPEAKER_01"),
+        (12.9, 20.0, "然后看进度。", "SPEAKER_00"),  # not back at the chunk start 10.0
+    ]
+    starts = [s.start for s in res.segments]
+    assert starts == sorted(starts)
+    assert res.stats["tokens_untimed"] == 10
+
+
+def test_unpunctuated_text_is_cut_at_a_chunk_end_past_the_limit(make):
+    text = "今天先看预算然后看进度"  # 11 tokens, k10 ends at 5.4 s in its chunk
+    pipe, eng, _ = make([(10.0, "Chinese", text)] * 6, [("a", 0.0, 60.0)])
+    res = pipe.run(eng.audio())
+    assert [(s.start, s.end) for s in res.segments] == [(0.0, 35.4), (40.0, 55.4)]
+    assert [s.text for s in res.segments] == [text * 4, text * 2]
+    assert res.stats["length_cuts"] == 1
+    assert rp.MAX_UNPUNCTUATED_SEC == 30.0
+
+
+def test_thai_without_sentence_punctuation_is_not_one_segment(make):
+    text = "สวัสดีครับ วันนี้เราจะคุยกัน"
+    pipe, eng, _ = make([(20.0, "Thai", text)] * 4, [("a", 0.0, 80.0)])
+    res = pipe.run(eng.audio())
+    assert len(res.segments) == 2
+    assert clean("".join(s.text for s in res.segments)) == clean(text) * 4
+
+
+def test_english_abbreviations_numbers_and_quotes(make):
+    pipe, eng, _ = make([(20.0, "English",
+                          'Mr. Smith said OK. "Next one." The U.S. team, e.g. Bob, '
+                          'grew in 2020. Then it fell at 3.5 percent.')],
+                        [("a", 0.0, 20.0)])
+    res = pipe.run(eng.audio())
+    assert [s.text for s in res.segments] == [
+        "Mr. Smith said OK.", '"Next one."', "The U.S. team, e.g. Bob, grew in 2020.",
+        "Then it fell at 3.5 percent."]
+
+
 def test_silent_chunk_without_text_adds_nothing(make):
     pipe, eng, _ = make([(5.0, "Chinese", ""), (10.0, "Chinese", "我同意。")],
                         [("a", 0.0, 15.0)])
@@ -300,6 +347,29 @@ def test_pyannote_import_error_degrades(make, real_loader, monkeypatch):
     _assert_times_without_speakers(pipe.run(eng.audio()), rp.NOTE_NO_PYANNOTE)
 
 
+@pytest.mark.parametrize("exc", [
+    OSError("dlopen(libtorchaudio.so): Library not loaded"),
+    AttributeError("module 'torchaudio' has no attribute 'list_audio_backends'"),
+])
+def test_any_speaker_model_load_error_degrades_after_asr(make, exc):
+    def loader():
+        raise exc
+
+    pipe, eng, _ = make(TWO_SPEAKERS, TURNS, loader=loader)
+    res = pipe.run(eng.audio())
+    assert eng.generated == 2  # the listening work is what this protects
+    _assert_times_without_speakers(res, rp.NOTE_MODEL_FAILED)
+
+
+@pytest.mark.parametrize("chunks", [[(5.0, "Chinese", "")], []])
+def test_nothing_said_skips_pyannote_and_reports_no_speakers(make, chunks):
+    pipe, eng, pya = make(chunks, [("a", 0.0, 5.0)])
+    res = pipe.run(eng.audio())
+    assert res.segments == []
+    assert res.speakers is False and res.speakers_note == rp.NOTE_NO_SPEECH
+    assert pya.calls == []
+
+
 def test_failed_diarization_inference_degrades(make):
     def broken(audio_input, **kwargs):
         raise ValueError("pyannote blew up")
@@ -374,15 +444,22 @@ def test_japanese_korean_become_recording_unavailable(make, no_aligner_extra, la
     assert eng.generated == 1  # stopped at the first chunk, not after the file
 
 
-def test_other_aligner_errors_are_not_disguised(make):
-    pipe, eng, _ = make(TWO_SPEAKERS, TURNS)
+@pytest.mark.parametrize("chunks", [
+    TWO_SPEAKERS,
+    [(10.0, "Japanese", "こんにちは。")],  # tokenizer present: a backend error stays one
+])
+def test_other_aligner_errors_are_not_disguised(make, monkeypatch, chunks):
+    monkeypatch.setattr(ForcedAlignTextProcessor, "_tokenize_japanese",
+                        classmethod(lambda cls, text: [c for c in text if c.isalpha()]))
+    pipe, eng, _ = make(chunks, TURNS)
 
     def fail(audio, text, language):
         raise RuntimeError("Failed to load MLX aligner backend: boom")
 
     pipe.aligner.align = fail
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises(RuntimeError, match="boom") as info:
         pipe.run(eng.audio())
+    assert not isinstance(info.value, rp.RecordingUnavailable)
 
 
 # ---------------------------------------------------------------- AC 5: cancel
@@ -428,9 +505,57 @@ def test_cli_writes_segments_and_elapsed_seconds(make, monkeypatch, tmp_path):
     monkeypatch.setattr(rp.RecordingPipeline, "load", classmethod(lambda cls, model: pipe))
     monkeypatch.setattr(rp, "_load_audio", lambda audio: eng.audio())
     out = tmp_path / "r.json"
-    assert rp.main(["meeting.m4a", "-o", str(out), "--min-speakers", "2"]) == 0
+    audio = tmp_path / "meeting.m4a"
+    audio.write_bytes(b"")
+    assert rp.main([str(audio), "-o", str(out), "--min-speakers", "2"]) == 0
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["segments"][1] == {"start": 3.5, "end": 11.4, "speaker": "SPEAKER_01",
                                    "text": "今天先看预算，然后看进度和风险。"}
     assert data["speakers"] is True and data["duration_sec"] == 20.0
     assert data["elapsed_sec"] >= data["run_sec"] >= 0
+
+
+def _cli_must_not_load(monkeypatch):
+    def boom(cls, model):
+        raise AssertionError("models loaded before the input was checked")
+
+    monkeypatch.setattr(rp, "_ensure_pyannote_token", lambda: None)
+    monkeypatch.setattr(rp.RecordingPipeline, "load", classmethod(boom))
+
+
+def test_cli_refuses_bad_speaker_counts_before_loading(monkeypatch, tmp_path, capsys):
+    _cli_must_not_load(monkeypatch)
+    audio = tmp_path / "a.m4a"
+    audio.write_bytes(b"")
+    with pytest.raises(SystemExit) as exc:
+        rp.main([str(audio), "-o", str(tmp_path / "o.json"),
+                 "--min-speakers", "5", "--max-speakers", "3"])
+    assert exc.value.code == 2
+    assert "min_speakers=5, max_speakers=3" in capsys.readouterr().err
+
+
+def test_cli_refuses_a_missing_file_before_loading(monkeypatch, tmp_path, capsys):
+    _cli_must_not_load(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        rp.main([str(tmp_path / "nope.m4a"), "-o", str(tmp_path / "o.json")])
+    assert exc.value.code == 2
+    assert "no such audio file" in capsys.readouterr().err
+
+
+def test_cli_require_speakers_fails_a_run_without_speaker_labels(make, monkeypatch, tmp_path):
+    import json
+
+    def no_weights():
+        raise RuntimeError("Failed to initialize pyannote pipeline")
+
+    pipe, eng, _ = make(TWO_SPEAKERS, TURNS, loader=no_weights)
+    monkeypatch.setattr(rp, "_ensure_pyannote_token", lambda: None)
+    monkeypatch.setattr(rp.RecordingPipeline, "load", classmethod(lambda cls, model: pipe))
+    monkeypatch.setattr(rp, "_load_audio", lambda audio: eng.audio())
+    audio = tmp_path / "a.m4a"
+    audio.write_bytes(b"")
+    out = tmp_path / "o.json"
+    assert rp.main([str(audio), "-o", str(out)]) == 0  # without the flag: degrade, exit 0
+    assert rp.main([str(audio), "-o", str(out), "--require-speakers"]) == 4
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["speakers"] is False and data["speakers_note"] == rp.NOTE_NO_WEIGHTS
