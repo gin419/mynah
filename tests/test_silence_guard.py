@@ -359,6 +359,10 @@ def test_hooks_are_passthrough_outside_a_transcription(upstream):
 
 def test_install_without_upstream_is_a_noop(monkeypatch):
     monkeypatch.setitem(sys.modules, "mlx_qwen3_asr", None)
+    # Also the submodules install() imports: once any test has imported them,
+    # sys.modules would hand them back past the masked package.
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr.transcribe", None)
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr.session", None)
     assert g.install() is False
 
 
