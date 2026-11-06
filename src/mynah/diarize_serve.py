@@ -370,6 +370,12 @@ async def _wait_turn(job: _Job) -> None:
     stopped = asyncio.ensure_future(job.stopped.wait())
     try:
         await asyncio.wait({acquire, stopped}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:  # this handler itself was cancelled: never leave the lock held
+        if acquire.done() and not acquire.cancelled():
+            lock.release()
+        else:
+            acquire.cancel()  # a cancelled Lock.acquire never ends up holding it
+        raise
     finally:
         stopped.cancel()
     if acquire.done() and not acquire.cancelled():
@@ -426,6 +432,9 @@ async def _recording(request: Request, form, upload) -> JSONResponse:
         try:
             job.stage = "listening"
             res = await asyncio.to_thread(_run_recording, path, params, job)
+        except asyncio.CancelledError:
+            job.cancel.set()  # this handler is going away (shutdown): stop the worker too
+            raise
         finally:
             STATE["lock"].release()
     except rp.Cancelled as exc:
