@@ -188,3 +188,20 @@ def test_doctor_report_shape(tmp_home):
     assert isinstance(rep["checks"], list) and rep["checks"]
     c = rep["checks"][0]
     assert set(c.keys()) == {"level", "name", "detail"}
+
+
+def test_version_json_lists_recordings_under_features_without_a_contract_bump(capsys):
+    """TASK-182.07: the app detects recording mode from `features` before it uploads
+    anything (an older backend ignores `mode` and runs a full diarized job). It is
+    an additive key, so backend_api stays 1 — a bump would tell every older
+    install that its backend is too old."""
+    import json
+
+    from mynah import appapi, cli
+
+    assert cli.main(["version", "--json"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["features"] == list(appapi.FEATURES)
+    assert "recordings" in info["features"]
+    assert info["backend_api"] == 1 == appapi.BACKEND_API
+    assert all(isinstance(f, str) for f in info["features"])
