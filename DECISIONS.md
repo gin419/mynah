@@ -767,8 +767,13 @@
   `language`(不给 / `auto` = 自动侦测)、`min_speakers` / `max_speakers`(默认 1–8,上游的默认)。
   回 JSON:`task`、`mode`、`request_id`、`language`、`duration`、`speakers`、`speakers_note`、`text`、
   `segments[{start, end, speaker|null, text}]`;`speaker` 是 pyannote 原始标签(`SPEAKER_00`),显示名由 App 的说话人表决定。
-  错误一律 `{"error": {"type", "message", …}}`:400 `invalid_request`(带 `field` / `value`)、409 `duplicate_request_id`、
-  422 `recording_unavailable`(`reason`=`language`、`language`)、499 `cancelled`。
+  错误一律 `{"error": {"type", "message", …}}`:400 `invalid_request`(带 `field` / `value`;缺 `file` 时 `field`=`file`;
+  只送了一个人数而与另一个的默认值冲突时,点名送来的那个)、401 `unauthorized`(钥匙在读表单之前就查,
+  那时还不知道 mode,所以引擎的每个 401 都在原本的 `detail` 旁边加这个 `error` 物件,是加法不是改法)、
+  409 `duplicate_request_id`、422 `recording_unavailable`(`reason` = 管线的稳定代码 `rp.UNAVAILABLE_*`,
+  今天只有 `language`,TASK-182.09 加缺对齐模型;`language` 在原因不是语言时为 null)、499 `cancelled`、
+  其他意外失败 500 `internal_error`(不再是裸 500)。唯一例外:multipart 本身坏掉时 Starlette 在读表单那一步就回
+  `{"detail"}`,那时同样不知道 mode。
   取消:`POST /v1/recordings/{request_id}/cancel` → 202 `{"state": "stopping", "stage": queued|listening|speakers}`;
   不认识 / 已结束的 id → 404 `not_found`。被取消的那个请求自己回 499 —— **它回来的那一刻锁已经释放**,
   这就是 TASK-182.12 / 182.26 等的「引擎确认」。499 取 Google API 把 CANCELLED 映射成 HTTP 的惯例。
