@@ -224,6 +224,9 @@ def test_no_language_means_detect(server, language):
     ({"max_speakers": "abc"}, "max_speakers", "abc"),
     ({"min_speakers": "2.5"}, "min_speakers", "2.5"),
     ({"max_speakers": "500"}, "max_speakers", 500),
+    # only one count sent: the 400 names it, never the default it collides with
+    ({"min_speakers": "9"}, "min_speakers", 9),
+    ({"max_speakers": "0"}, "max_speakers", 0),
 ])
 def test_an_invalid_speaker_count_is_a_400_naming_it(server, fields, name, value):
     client, build = server

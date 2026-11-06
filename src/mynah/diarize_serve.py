@@ -259,10 +259,13 @@ def _recording_params(form) -> _RecordingParams:
                         f"language is not one the engine knows. Got language={language!r}.")
     lo = _int_field(form, "min_speakers", 1)
     hi = _int_field(form, "max_speakers", 8)
+    hi_sent = bool(str(form.get("max_speakers") or "").strip())
     try:
         rp.speaker_config(lo, hi)  # upstream's validation; the message names both values
     except ValueError as exc:
-        name = "min_speakers" if lo < 1 else "max_speakers"
+        # Name a count the client sent: min_speakers=9 alone is over the default
+        # max of 8, and the fault is the 9, not a max_speakers it never sent.
+        name = "min_speakers" if lo < 1 or (lo > hi and not hi_sent) else "max_speakers"
         raise _BadField(name, lo if name == "min_speakers" else hi, str(exc)) from None
     if hi > MAX_SPEAKERS_LIMIT:
         raise _BadField("max_speakers", hi, f"max_speakers must be at most "
