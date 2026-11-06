@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -446,8 +447,14 @@ async def _recording(request: Request, form, upload) -> JSONResponse:
                       f"The recording was stopped ({exc}). The engine is free again.",
                       request_id=rid)
     except rp.RecordingUnavailable as exc:
-        return _error(422, "recording_unavailable", str(exc), reason="language",
+        # reason is the pipeline's own code (rp.UNAVAILABLE_*); language is null
+        # when the cause is not a language (TASK-182.09's missing aligner).
+        return _error(422, "recording_unavailable", str(exc), reason=exc.code,
                       language=exc.language, request_id=rid)
+    except Exception as exc:  # noqa: BLE001 — still the typed shape, never a bare 500
+        _log(f"recording {rid}: failed: {exc!r}\n{traceback.format_exc()}")
+        return _error(500, "internal_error", f"The recording failed: {exc}",
+                      request_id=rid)
     finally:
         if watcher is not None:
             watcher.cancel()

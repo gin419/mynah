@@ -273,6 +273,43 @@ def test_recording_unavailable_is_a_422_naming_the_reason_never_500(
     assert not ds.STATE["lock"].locked() and ds.STATE["jobs"] == {}
 
 
+def test_the_422_reason_is_the_pipelines_own_code_not_always_language(server):
+    """TASK-182.09 raises RecordingUnavailable for a missing aligner: the 422 must
+    say so, not claim the language is unsupported."""
+    client, build = server
+    eng, _, _ = build(TWO_SPEAKERS, TURNS)
+
+    def no_aligner(audio, **kwargs):
+        raise rp.RecordingUnavailable(
+            None, code="aligner_missing",
+            message="Recordings need the timestamp aligner (qwen3-aligner).")
+
+    ds.STATE["recording"].run = no_aligner
+    r = record(client, request_id="al-1", language="Chinese")
+    assert r.status_code == 422
+    err = r.json()["error"]
+    assert err["type"] == "recording_unavailable"
+    assert err["reason"] == "aligner_missing" and err["language"] is None
+    assert "qwen3-aligner" in err["message"] and err["request_id"] == "al-1"
+    assert not ds.STATE["lock"].locked() and ds.STATE["jobs"] == {}
+
+
+def test_an_unexpected_failure_is_still_the_typed_error_shape(server):
+    client, build = server
+    build(TWO_SPEAKERS, TURNS)
+
+    def boom(audio, **kwargs):
+        raise OSError("offline cache miss")
+
+    ds.STATE["recording"].run = boom
+    r = record(client, request_id="boom-1")
+    assert r.status_code == 500
+    err = r.json()["error"]
+    assert err["type"] == "internal_error" and err["request_id"] == "boom-1"
+    assert "offline cache miss" in err["message"]
+    assert not ds.STATE["lock"].locked() and ds.STATE["jobs"] == {}
+
+
 # ------------------------------------------------------- AC 5: no Speaker labels weights
 def test_without_speaker_weights_a_recording_is_200_with_timed_segments(
         server, monkeypatch):
