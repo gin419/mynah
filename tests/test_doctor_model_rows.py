@@ -94,3 +94,22 @@ def test_disk_still_fails_when_the_download_would_not_fit(isolated_home, monkeyp
     # change is to stop crying wolf, not to go quiet about a real wall.
     assert disk.level == doctor.FAIL
     assert "needed for missing models" in disk.detail
+
+
+def test_the_meeting_instances_aligner_counts_in_the_byte_total(isolated_home):
+    """The aligner is required with the meeting instance (TASK-182.09), so the
+    disk row sizes it with the 1.7B — still a PASS line, never a model row."""
+    from mynah import cli, config, doctor
+    from mynah.models import registry
+
+    config.init()
+    for role in ("dictation", "enhance"):
+        assert cli.cmd_instance(Namespace(role=role, enable=False)) == 0
+    assert cli.cmd_instance(Namespace(role="meeting", enable=True)) == 0
+    checks = doctor.run_checks()
+    disk = _rows(checks)["disk"]
+    want = (registry.get("qwen3-asr-1.7b").approx_bytes
+            + registry.get("qwen3-aligner").approx_bytes)
+    assert disk.level == doctor.PASS
+    assert f"~{want / 1e9:.1f} GB still to download" in disk.detail
+    assert not [c for c in checks if c.name.startswith("model ")]

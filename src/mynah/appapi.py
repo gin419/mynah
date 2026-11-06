@@ -121,11 +121,9 @@ def models_report() -> dict[str, Any]:
         cfg = None
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
-    # Which registry ids are referenced by an enabled instance (i.e. needed to run).
-    required: set[str] = set()
-    if cfg:
-        for inst in cfg.enabled_instances():
-            required.add(inst.model)
+    # Which registry ids an enabled instance needs: its own model, plus its role's
+    # companions (the meeting instance needs the timestamp aligner, TASK-182.09).
+    required = set(registry.required_models(cfg.enabled_instances())) if cfg else set()
 
     models = []
     from .cli import _runtime_missing
