@@ -94,13 +94,24 @@ NOTE_MODEL_FAILED = "speaker_model_failed"  # loading it raised something else
 NOTE_NO_SPEECH = "no_speech"  # nothing was said, so pyannote never ran
 
 
-class RecordingUnavailable(Exception):
-    """This recording cannot be transcribed on this install (e.g. Japanese)."""
+# Why a recording is unavailable (``RecordingUnavailable.code``): a stable code the
+# endpoint passes on as the 422's ``reason``. TASK-182.09 adds the missing aligner.
+UNAVAILABLE_LANGUAGE = "language"
 
-    def __init__(self, language: str, reason: str = ""):
+
+class RecordingUnavailable(Exception):
+    """This recording cannot be transcribed on this install (e.g. Japanese).
+
+    ``code`` says why (``UNAVAILABLE_*``); ``language`` is the language at fault,
+    or None when the cause is not a language. Pass ``message`` for a cause other
+    than a language; ``reason`` is detail appended to the message."""
+
+    def __init__(self, language: Optional[str], reason: str = "", *,
+                 code: str = UNAVAILABLE_LANGUAGE, message: Optional[str] = None):
         self.language = language
-        msg = (f"Recordings in {language} aren't available: their word timings need "
-               "a tokenizer this install doesn't include.")
+        self.code = code
+        msg = message or (f"Recordings in {language} aren't available: their word "
+                          "timings need a tokenizer this install doesn't include.")
         super().__init__(f"{msg} ({reason})" if reason else msg)
 
 
