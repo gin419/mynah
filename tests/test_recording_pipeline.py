@@ -658,3 +658,105 @@ def test_uncancelled_speaker_step_runs_every_batch_and_a_hookless_pipeline_works
     pipe, eng, _ = make(TWO_SPEAKERS, loader=NoHook)
     res = pipe.run(eng.audio(), cancel=threading.Event())
     assert res.speakers is True and {s.speaker for s in res.segments} == {"SPEAKER_00"}
+
+
+# ------------------------------------------- missing aligner weights (TASK-182.09)
+def _seed_aligner(hf, size: int):
+    """A cached qwen3-aligner of ``size`` bytes (sparse: no real disk used)."""
+    snap = hf / "hub" / "models--Qwen--Qwen3-ForcedAligner-0.6B" / "snapshots" / "abc"
+    snap.mkdir(parents=True)
+    with open(snap / "model.safetensors", "wb") as f:
+        f.truncate(size)
+    (snap / "config.json").write_text("{}", encoding="utf-8")
+
+
+@pytest.fixture
+def empty_hf(tmp_path, monkeypatch):
+    """What a supervised engine sees: HF_HOME from the config, offline."""
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    monkeypatch.setenv("HF_HOME", str(hf))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    return hf
+
+
+def test_missing_aligner_weights_refuse_before_any_work(make, empty_hf):
+    """The real upstream ForcedAligner, never loaded: the run stops before the
+    audio is read or a chunk is transcribed, with the stable code and the model's
+    registry id, instead of upstream's offline-cache RuntimeError after chunk 1
+    (which the endpoint could only answer with a 500)."""
+    from mlx_qwen3_asr.forced_aligner import ForcedAligner
+
+    pipe, eng, pya = make(TWO_SPEAKERS, TURNS)
+    pipe.aligner = ForcedAligner(model_path=rp.DEFAULT_ALIGNER, dtype=mx.float16,
+                                 backend="mlx")
+    with pytest.raises(rp.RecordingUnavailable) as exc:
+        pipe.run(eng.audio())
+    assert exc.value.code == rp.UNAVAILABLE_ALIGNER == "aligner_missing"
+    assert exc.value.language is None
+    assert "qwen3-aligner" in str(exc.value)
+    assert "mynah models download qwen3-aligner" in str(exc.value)
+    assert eng.generated == 0 and eng.align_calls == [] and pya.calls == []
+    assert pipe.aligner._backend is None, "never tried to load the weights"
+
+
+def test_the_check_comes_before_any_aligner_load(make, empty_hf):
+    """Whatever the aligner would raise when it loads (here: upstream's wrapper
+    around the offline cache miss), the run never gets that far."""
+    pipe, eng, _ = make(TWO_SPEAKERS, TURNS)
+
+    class OfflineAligner:
+        model_path = rp.DEFAULT_ALIGNER
+        _backend = None
+
+        def align(self, audio, text, language):
+            raise RuntimeError("Failed to load MLX aligner backend: "
+                               "LocalEntryNotFoundError (offline cache miss)")
+
+    pipe.aligner = OfflineAligner()
+    with pytest.raises(rp.RecordingUnavailable) as exc:
+        pipe.run(eng.audio())
+    assert exc.value.code == rp.UNAVAILABLE_ALIGNER
+    assert eng.generated == 0
+
+
+def test_aligner_on_disk_is_found_by_the_same_rule_as_models_list(empty_hf):
+    from mlx_qwen3_asr.forced_aligner import ForcedAligner
+
+    from mynah.models import registry, status
+
+    spec = registry.get(rp.ALIGNER_MODEL_ID)
+    aligner = ForcedAligner(model_path=rp.DEFAULT_ALIGNER, backend="mlx")
+    assert "is not in" in rp.aligner_missing(aligner)
+    _seed_aligner(empty_hf, spec.approx_bytes)
+    assert status(spec, empty_hf).present
+    assert rp.aligner_missing(aligner) == ""
+
+
+def test_a_half_downloaded_aligner_still_counts_as_missing(empty_hf):
+    """`models list` reads it as not present, so the engine must too."""
+    from mlx_qwen3_asr.forced_aligner import ForcedAligner
+
+    _seed_aligner(empty_hf, 10_000_000)
+    aligner = ForcedAligner(model_path=rp.DEFAULT_ALIGNER, backend="mlx")
+    assert rp.aligner_missing(aligner)
+
+
+def test_a_local_aligner_directory_needs_its_config(tmp_path):
+    from mlx_qwen3_asr.forced_aligner import ForcedAligner
+
+    local = tmp_path / "aligner"
+    local.mkdir()
+    aligner = ForcedAligner(model_path=str(local), backend="mlx")
+    assert "config.json" in rp.aligner_missing(aligner)
+    (local / "config.json").write_text("{}", encoding="utf-8")
+    assert rp.aligner_missing(aligner) == ""
+
+
+def test_a_loaded_aligner_and_a_test_double_need_no_look(empty_hf):
+    from mlx_qwen3_asr.forced_aligner import ForcedAligner
+
+    loaded = ForcedAligner(model_path=rp.DEFAULT_ALIGNER, backend="mlx")
+    loaded._backend = object()  # weights already in memory
+    assert rp.aligner_missing(loaded) == ""
+    assert rp.aligner_missing(FakeAligner(FakeEngine(TWO_SPEAKERS))) == ""

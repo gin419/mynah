@@ -432,6 +432,9 @@ async def _recording(request: Request, form, upload) -> JSONResponse:
     path = None
     watcher = None
     try:
+        # A missing aligner answers now, not after the upload and a wait behind
+        # another recording (run() checks again: it may be deleted meanwhile).
+        _recording_pipeline().require_aligner()
         path = await _save_upload(upload)
         watcher = asyncio.create_task(_cancel_on_disconnect(request, job))
         await _wait_turn(job)
@@ -450,7 +453,7 @@ async def _recording(request: Request, form, upload) -> JSONResponse:
                       request_id=rid)
     except rp.RecordingUnavailable as exc:
         # reason is the pipeline's own code (rp.UNAVAILABLE_*); language is null
-        # when the cause is not a language (TASK-182.09's missing aligner).
+        # when the cause is not a language (rp.UNAVAILABLE_ALIGNER, TASK-182.09).
         return _error(422, "recording_unavailable", str(exc), reason=exc.code,
                       language=exc.language, request_id=rid)
     except Exception as exc:  # noqa: BLE001 — still the typed shape, never a bare 500
