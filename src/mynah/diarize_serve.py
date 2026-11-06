@@ -9,6 +9,11 @@ merged in-process via mlx_qwen3_asr's Session.transcribe(diarize=True)) and inli
 Qwen3 accuracy + speaker attribution. Diarization adds time, so this is a separate
 "meeting" endpoint, distinct from the fast dictation engine.
 
+The same engine serves Accurate dictation and Listen again (`diarize=false`,
+Vocabulary as `prompt`) and, with `mode=recording`, TASK-182.04's recording
+pipeline: punctuated sentences with times and speakers, never a hint, cancellable
+through POST /v1/recordings/{request_id}/cancel (see the recordings section).
+
 Routes + app are defined at MODULE level (not in a closure): with
 `from __future__ import annotations`, FastAPI resolves annotations via the module
 globals, so `Request` etc. must be importable at module scope.
@@ -17,22 +22,33 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import os
 import re
 import sys
 import tempfile
 import threading
 import time
+import traceback
+import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from . import recording_pipeline as rp
 
 STATE: dict = {
     "session": None, "model": "Qwen/Qwen3-ASR-1.7B", "dtype": "float16",
     "lock": None, "api_keys": set(),
+    # Recording mode (TASK-182.07): the pipeline on the loaded session, built on
+    # the first recording; and every recording queued or running, by request id.
+    "recording": None, "jobs": {},
 }
 
 
@@ -152,6 +168,308 @@ def _run(path: str, context: str, diarize: bool = True):
     return STATE["session"].transcribe(path, context=context or "")
 
 
+# --------------------------------------------------------------------------- recordings
+# TASK-182.07: `mode=recording` on /v1/audio/transcriptions runs TASK-182.04's
+# pipeline (punctuated sentences with times and speakers) on the engine's loaded
+# model, under the same lock as dictation and the diarized default.
+#
+# Form fields: file, mode=recording, request_id (the app picks it, so it can name
+# the request to POST /v1/recordings/{request_id}/cancel before any answer
+# comes back; generated when absent), language (absent / "auto" = detect),
+# min_speakers, max_speakers. A `prompt` is dropped: recordings never take a hint
+# (SPEC decision 2, the 29:42 hallucination), and the pipeline has no parameter
+# that could carry one. response_format and diarize are ignored (always JSON).
+#
+# Errors are typed: {"error": {"type", "message", ...}}.
+#   400 invalid_request       (names `field` and `value`)
+#   409 duplicate_request_id  (that id is already queued or running)
+#   422 recording_unavailable (RecordingUnavailable: e.g. Japanese on this install)
+#   499 cancelled             (a cancel, or the client went away; the engine is
+#                              free again when this is sent)
+RECORDING_MODE = "recording"
+_REQUEST_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_AUTO_LANGUAGE = frozenset({"", "auto", "detect"})
+MAX_SPEAKERS_LIMIT = 50  # the app asks for at most 20 ("More than 10" -> 10-20)
+STATUS_CANCELLED = 499   # "client closed request": Google's HTTP code for CANCELLED
+DISCONNECT_POLL_SEC = 1.0
+
+
+def _log(msg: str) -> None:
+    print(f"[mynah.diarize] {msg}", file=sys.stderr, flush=True)
+
+
+@dataclass
+class _Job:
+    """One recording request, queued or running."""
+    request_id: str
+    stage: str = "queued"  # queued -> listening -> speakers
+    cancel: threading.Event = field(default_factory=threading.Event)  # read by the worker
+    stopped: asyncio.Event = field(default_factory=asyncio.Event)     # wakes a queued wait
+
+    def request_cancel(self) -> None:  # event loop only
+        self.cancel.set()
+        self.stopped.set()
+
+
+@dataclass(frozen=True)
+class _RecordingParams:
+    request_id: str
+    language: str | None
+    min_speakers: int
+    max_speakers: int
+
+
+class _BadField(ValueError):
+    def __init__(self, name: str, value, message: str):
+        super().__init__(message)
+        self.field, self.value = name, value
+
+
+def _error(status: int, kind: str, message: str, **extra) -> JSONResponse:
+    return JSONResponse({"error": {"type": kind, "message": message, **extra}},
+                        status_code=status)
+
+
+def _int_field(form, name: str, default: int) -> int:
+    raw = form.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        raise _BadField(name, str(raw),
+                        f"{name} must be a whole number. Got {name}={raw!s}.") from None
+
+
+def _language_known(language: str) -> bool:
+    try:
+        from mlx_qwen3_asr.tokenizer import language_is_known
+    except ImportError:  # no engine to ask: let upstream decide (it warns, never fails)
+        return True
+    return language_is_known(language)
+
+
+def _recording_params(form) -> _RecordingParams:
+    rid = str(form.get("request_id") or "").strip() or uuid.uuid4().hex
+    if not _REQUEST_ID.match(rid):
+        raise _BadField("request_id", rid,
+                        "request_id must be 1-128 letters, digits or . _ : - "
+                        f"Got request_id={rid!r}.")
+    raw_lang = str(form.get("language") or "").strip()
+    language = None if raw_lang.lower() in _AUTO_LANGUAGE else raw_lang
+    if language is not None and not _language_known(language):
+        raise _BadField("language", language,
+                        f"language is not one the engine knows. Got language={language!r}.")
+    lo = _int_field(form, "min_speakers", 1)
+    hi = _int_field(form, "max_speakers", 8)
+    hi_sent = bool(str(form.get("max_speakers") or "").strip())
+    try:
+        rp.speaker_config(lo, hi)  # upstream's validation; the message names both values
+    except ValueError as exc:
+        # Name a count the client sent: min_speakers=9 alone is over the default
+        # max of 8, and the fault is the 9, not a max_speakers it never sent.
+        name = "min_speakers" if lo < 1 or (lo > hi and not hi_sent) else "max_speakers"
+        raise _BadField(name, lo if name == "min_speakers" else hi, str(exc)) from None
+    if hi > MAX_SPEAKERS_LIMIT:
+        raise _BadField("max_speakers", hi, f"max_speakers must be at most "
+                        f"{MAX_SPEAKERS_LIMIT}. Got max_speakers={hi}.")
+    return _RecordingParams(rid, language, lo, hi)
+
+
+def _mx_dtype():
+    import mlx.core as mx
+    return {"float16": mx.float16, "float32": mx.float32, "bfloat16": mx.bfloat16}.get(
+        STATE["dtype"], mx.float16)
+
+
+def _recording_pipeline() -> rp.RecordingPipeline:
+    """The pipeline on the engine's loaded session: no second copy of the 1.7B.
+    The aligner is built on the first recording and loads its weights on its
+    first chunk (as upstream's own timestamp path does), then stays for the
+    engine's life, so a dictation-only engine never holds it."""
+    if STATE["recording"] is None:
+        from mlx_qwen3_asr.forced_aligner import ForcedAligner
+
+        STATE["recording"] = rp.RecordingPipeline(
+            STATE["session"],
+            ForcedAligner(model_path=rp.DEFAULT_ALIGNER, dtype=_mx_dtype(), backend="mlx"))
+    return STATE["recording"]
+
+
+def _release_memory() -> None:
+    """After a recording, hand the cached GPU buffers back (MLX's, and torch's
+    from pyannote on MPS): a run peaks around 17 GB of footprint on two hours,
+    and the engine keeps running for dictation afterwards."""
+    gc.collect()
+    try:
+        import mlx.core as mx
+        clear = getattr(mx, "clear_cache", None) or getattr(mx.metal, "clear_cache", None)
+        if clear is not None:
+            clear()
+    except Exception:  # noqa: BLE001 — best effort only
+        pass
+    torch = sys.modules.get("torch")
+    try:
+        if torch is not None and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _run_recording(path: str, params: _RecordingParams, job: _Job) -> rp.RecordingResult:
+    pipe = _recording_pipeline()
+
+    def progress(ev: dict) -> None:
+        if ev.get("event") == "speakers_started":
+            job.stage = "speakers"
+
+    t0 = time.monotonic()
+    try:
+        res = pipe.run(path, language=params.language, min_speakers=params.min_speakers,
+                       max_speakers=params.max_speakers, cancel=job.cancel,
+                       on_progress=progress)
+    finally:
+        _release_memory()
+    # Stats stay in the log (diagnostics, not contract).
+    _log(f"recording {params.request_id}: {len(res.segments)} segments, "
+         f"{res.duration_sec:.0f} s audio in {time.monotonic() - t0:.1f} s, "
+         f"speakers={res.speakers} ({res.speakers_note or 'ok'}), stats={res.stats}")
+    return res
+
+
+def _recording_json(res: rp.RecordingResult, request_id: str) -> dict:
+    segments = [{"start": s.start, "end": s.end, "speaker": s.speaker, "text": s.text}
+                for s in res.segments]
+    joiner = "" if (res.language or "").lower() in rp.CJK_LANGS else " "
+    return {
+        "task": "transcribe",
+        "mode": RECORDING_MODE,
+        "request_id": request_id,
+        "language": res.language,
+        "duration": res.duration_sec,
+        "speakers": res.speakers,
+        # Why speakers is false, as a stable code (rp.NOTE_*), or null.
+        "speakers_note": res.speakers_note,
+        "text": joiner.join(s["text"] for s in segments),
+        "segments": segments,
+    }
+
+
+async def _save_upload(upload) -> str:
+    suffix = Path(getattr(upload, "filename", None) or "audio").suffix or ".wav"
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    try:
+        while chunk := await upload.read(1 << 20):  # a 2-hour wav is ~230 MB
+            tmp.write(chunk)
+    except BaseException:
+        tmp.close()
+        os.unlink(tmp.name)
+        raise
+    tmp.close()
+    return tmp.name
+
+
+async def _wait_turn(job: _Job) -> None:
+    """Take the engine lock, unless the job is cancelled while it waits."""
+    lock = STATE["lock"]
+    acquire = asyncio.ensure_future(lock.acquire())
+    stopped = asyncio.ensure_future(job.stopped.wait())
+    try:
+        await asyncio.wait({acquire, stopped}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:  # this handler itself was cancelled: never leave the lock held
+        if acquire.done() and not acquire.cancelled():
+            lock.release()
+        else:
+            acquire.cancel()  # a cancelled Lock.acquire never ends up holding it
+        raise
+    finally:
+        stopped.cancel()
+    if acquire.done() and not acquire.cancelled():
+        if job.cancel.is_set():
+            lock.release()
+            raise rp.Cancelled("cancelled before it started")
+        return
+    acquire.cancel()
+    try:
+        await acquire
+    except asyncio.CancelledError:
+        pass
+    else:  # granted in the same instant: give it back
+        lock.release()
+    raise rp.Cancelled("cancelled while waiting its turn")
+
+
+async def _cancel_on_disconnect(request: Request, job: _Job) -> None:
+    """A client that goes away (the app quit, or gave up) cancels its recording:
+    nobody is left to read the answer, and the engine would stay busy for it."""
+    try:
+        while not job.cancel.is_set():
+            if await request.is_disconnected():
+                _log(f"recording {job.request_id}: client went away; cancelling")
+                job.request_cancel()
+                return
+            await asyncio.sleep(DISCONNECT_POLL_SEC)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — the watcher must never fail a request
+        _log(f"recording {job.request_id}: disconnect watch stopped ({exc!r})")
+
+
+async def _recording(request: Request, form, upload) -> JSONResponse:
+    try:
+        params = _recording_params(form)
+    except _BadField as exc:
+        return _error(400, "invalid_request", str(exc), field=exc.field, value=exc.value)
+    if str(form.get("prompt") or "").strip():
+        _log("recording: dropped the prompt it was sent; recordings never take hints")
+    rid = params.request_id
+    if rid in STATE["jobs"]:
+        return _error(409, "duplicate_request_id",
+                      f"a recording with request_id={rid!r} is already queued or running.",
+                      request_id=rid)
+    job = _Job(rid)
+    STATE["jobs"][rid] = job
+    path = None
+    watcher = None
+    try:
+        path = await _save_upload(upload)
+        watcher = asyncio.create_task(_cancel_on_disconnect(request, job))
+        await _wait_turn(job)
+        try:
+            job.stage = "listening"
+            res = await asyncio.to_thread(_run_recording, path, params, job)
+        except asyncio.CancelledError:
+            job.cancel.set()  # this handler is going away (shutdown): stop the worker too
+            raise
+        finally:
+            STATE["lock"].release()
+    except rp.Cancelled as exc:
+        _log(f"recording {rid}: {exc}")
+        return _error(STATUS_CANCELLED, "cancelled",
+                      f"The recording was stopped ({exc}). The engine is free again.",
+                      request_id=rid)
+    except rp.RecordingUnavailable as exc:
+        # reason is the pipeline's own code (rp.UNAVAILABLE_*); language is null
+        # when the cause is not a language (TASK-182.09's missing aligner).
+        return _error(422, "recording_unavailable", str(exc), reason=exc.code,
+                      language=exc.language, request_id=rid)
+    except Exception as exc:  # noqa: BLE001 — still the typed shape, never a bare 500
+        _log(f"recording {rid}: failed: {exc!r}\n{traceback.format_exc()}")
+        return _error(500, "internal_error", f"The recording failed: {exc}",
+                      request_id=rid)
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+        if STATE["jobs"].get(rid) is job:
+            del STATE["jobs"][rid]
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    return JSONResponse(_recording_json(res, rid))
+
+
 # --------------------------------------------------------------------------- app
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -181,6 +499,19 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="mynah-diarize", lifespan=lifespan)
 
 
+@app.exception_handler(StarletteHTTPException)
+async def _http_error(request: Request, exc: StarletteHTTPException):
+    """A 401 also carries the typed `error` object (DECISIONS §26). The key is
+    checked before the form is read, so the mode is not known yet; `detail`
+    stays for every client that reads FastAPI's shape today."""
+    if exc.status_code == 401:
+        return JSONResponse(
+            {"detail": exc.detail,
+             "error": {"type": "unauthorized", "message": str(exc.detail)}},
+            status_code=401, headers=getattr(exc, "headers", None))
+    return await http_exception_handler(request, exc)
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "ready": STATE["session"] is not None}
@@ -197,7 +528,16 @@ async def transcriptions(request: Request):
     _check_auth(request.headers.get("authorization"))
     form = await request.form()
     upload = form.get("file")
-    if upload is None or not hasattr(upload, "read"):
+    has_file = upload is not None and hasattr(upload, "read")
+    # Recording mode (TASK-182.07). Any other `mode` value falls through to the
+    # behavior every client has today: the field is ours, not OpenAI's.
+    if str(form.get("mode") or "").strip().lower() == RECORDING_MODE:
+        if not has_file:
+            return _error(400, "invalid_request", "missing 'file' field: send the "
+                          "recording's audio as the multipart field 'file'.",
+                          field="file", value=None)
+        return await _recording(request, form, upload)
+    if not has_file:
         raise HTTPException(status_code=400, detail="missing 'file' field")
     prompt = str(form.get("prompt") or "")
     response_format = str(form.get("response_format") or "json")
@@ -246,6 +586,25 @@ async def transcriptions(request: Request):
         "text": text,
         "segments": seg_out,
     })
+
+
+@app.post("/v1/recordings/{request_id}/cancel")
+async def cancel_recording(request_id: str, request: Request):
+    """Stop a queued or running recording. Answers at once with 202 and the stage
+    it was in; the recording's own request then ends with 499 `cancelled` at the
+    next chunk boundary (or pyannote batch), which is when the engine is free.
+    Unknown or already finished ids get 404 `not_found` (nothing to stop)."""
+    _check_auth(request.headers.get("authorization"))
+    job = STATE["jobs"].get(request_id)
+    if job is None:
+        return _error(404, "not_found",
+                      f"no recording with request_id={request_id!r} is queued or running.",
+                      request_id=request_id)
+    if not job.cancel.is_set():
+        _log(f"recording {request_id}: cancel requested ({job.stage})")
+    job.request_cancel()
+    return JSONResponse({"request_id": request_id, "state": "stopping", "stage": job.stage},
+                        status_code=202)
 
 
 _NO_KEY_ERROR = (

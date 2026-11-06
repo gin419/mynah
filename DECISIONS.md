@@ -759,3 +759,61 @@
   接近「字数 × pyannote 段数」(14,840×1,074 → 34,825×2,151,5.5 倍)的增长 —— 上游
   `diarize_word_segments` 与 `_speaker_for` 都是逐段扫描,但没有逐函数测量是哪一个。占墙钟 0.8%,现在不用改;
   四小时以上的文件再看。
+
+## 26. 录音模式上 Accurate 端点 —— 不带提示、可取消(2026-11-06,TASK-182.07)
+
+- **契约**(`diarize_serve.py`,`/v1/audio/transcriptions` + `mode=recording`):
+  表单 `file`、`mode=recording`、`request_id`(App 自己取,这样答复回来之前就能用它取消;不给就生成 32 位 hex)、
+  `language`(不给 / `auto` = 自动侦测)、`min_speakers` / `max_speakers`(默认 1–8,上游的默认)。
+  回 JSON:`task`、`mode`、`request_id`、`language`、`duration`、`speakers`、`speakers_note`、`text`、
+  `segments[{start, end, speaker|null, text}]`;`speaker` 是 pyannote 原始标签(`SPEAKER_00`),显示名由 App 的说话人表决定。
+  错误一律 `{"error": {"type", "message", …}}`:400 `invalid_request`(带 `field` / `value`;缺 `file` 时 `field`=`file`;
+  只送了一个人数而与另一个的默认值冲突时,点名送来的那个)、401 `unauthorized`(钥匙在读表单之前就查,
+  那时还不知道 mode,所以引擎的每个 401 都在原本的 `detail` 旁边加这个 `error` 物件,是加法不是改法)、
+  409 `duplicate_request_id`、422 `recording_unavailable`(`reason` = 管线的稳定代码 `rp.UNAVAILABLE_*`,
+  今天只有 `language`,TASK-182.09 加缺对齐模型;`language` 在原因不是语言时为 null)、499 `cancelled`、
+  其他意外失败 500 `internal_error`(不再是裸 500)。唯一例外:multipart 本身坏掉时 Starlette 在读表单那一步就回
+  `{"detail"}`,那时同样不知道 mode。
+  取消:`POST /v1/recordings/{request_id}/cancel` → 202 `{"state": "stopping", "stage": queued|listening|speakers}`;
+  不认识 / 已结束的 id → 404 `not_found`。被取消的那个请求自己回 499 —— **它回来的那一刻锁已经释放**,
+  这就是 TASK-182.12 / 182.26 等的「引擎确认」。499 取 Google API 把 CANCELLED 映射成 HTTP 的惯例。
+  `mynah version --json` 加 `features: ["recordings"]`,`backend_api` 仍是 1(加键不算破坏性改动,同 `commands`)。
+- **SPEC 8.1「会议角色上忽略 prompt」的更正**:只对录音请求丢掉 `prompt`(记一行日志);`diarize=false` 的 Accurate 听写与
+  「再听一次」原样把词汇表当 context 传下去,MacWhisper 走的默认分离路径也不变。管线本身没有任何能带提示的参数(§24)。
+- **未知的 `mode` 值照旧走今天的行为**,不回 400:这个字段是我们加的,不是 OpenAI 的,第三方客户端不该因为它坏掉。
+
+**TASK-182.04 留下的四个工程问题,各自的决定:**
+
+1. **说话人那一步中途不能打断 → 现在能打断,提前释放引擎。** pyannote 的 `apply(file, hook=…)` 在每个分割批次和每个
+   嵌入批次后都会调 `hook`;管线把 pyannote 包一层(`_CancellableSpeakers`),取消事件一设,下一次 hook 就抛 `Cancelled`。
+   上游 `infer_speaker_turns` 把它包成 RuntimeError,管线顺着 `__cause__` 认出来,原样以 `Cancelled` 抛出(不会被当成
+   「diarization_failed」降级成没说话人的成功结果)。所以取消在说话人阶段也是「一个批次之内」生效,不用等 70 s(01.m4a)/
+   170 s(两小时)。**同时改了 `diarize_device`**:它原本在 GPU 上失败就把管线搬到 CPU 重跑一次 —— 取消也会触发,
+   而且会把 pyannote 永久降到 CPU(之后每次慢约 25 倍)。现在取消不重试、不降级。
+   不选「报 stopping… 但锁照占」:取消路由确实回 `stopping` + 当前阶段,但那只是确认收到,锁在被取消的请求回 499 时才放。
+   不选「取消就立刻放锁、让 pyannote 在后台跑完」:那会让下一个请求的 MLX 推理和还没停的 pyannote 同时占 GPU 与记忆体(峰值叠加)。
+   没有调用者给的取消事件时(命令行)不装 hook,行为与 §24 完全相同。
+2. **`speakers_note` 进契约,`stats` 不进。** `speakers_note` 是稳定的代码(`pyannote_not_installed` /
+   `speaker_model_unavailable` / `speaker_model_failed` / `diarization_failed` / `no_speech`),App 的 A03 路径要靠它区分
+   「这台 Mac 没装 Speaker labels」和「这次没认出说话人」。`stats`(分段耗时、字数、各种计数)是诊断用的,键名会随实现变,
+   放进契约就成了要维护的承诺;改为每次录音结束在引擎日志里打一行(含 stats)。App 的估计(TASK-182.06)量的是墙钟,不需要它。
+3. **一块被误判成日文 / 韩文导致整个文件失败。** 首选:请求带了语言(TASK-182.12 传 Intake 表单选的语言),上游就对
+   **每一块**都用这个语言(提示和对齐都用 `forced_language`),根本不会逐块侦测 —— 测试钉住了这一点。没带语言(自动侦测)时:
+   只有「第一块有字的」被认成日 / 韩(上游本来就用第一块决定整个文件的语言),或者调用者明确选了日 / 韩,才回 422;
+   之后某一块被认成日 / 韩,这一块**保留文字、用该块的起止时间**(没有逐字时间),说话人按那段时间的 pyannote 段取,
+   stats 记 `chunks_language_untimed`。理由:两小时文件跑到第 90 分钟才整段失败,代价远大于一块只有粗时间。
+   已知代价:一个开头是中文、后面大半是日文的文件,会得到大半「只有块级时间」的结果,而不是 422。
+4. **记忆体(两小时峰值约 17 GB footprint)。** 端点层能做的都做了,不加记忆体闸门:
+   - 用引擎**已经载入的** 1.7B(`RecordingPipeline(STATE["session"], …)`),不像 `RecordingPipeline.load` 那样再载一份(省约 3.4 GB)。
+   - 对齐器第一次录音时才建,权重在第一块对齐时载入(和上游自己的时间戳路径一样在工作执行绪里),之后留着;
+     只做听写的引擎永远不占这份记忆体。
+   - 每次录音结束(含失败、取消)`gc.collect()` + `mx.clear_cache()` + `torch.mps.empty_cache()`,把 MLX 与 pyannote 的
+     GPU 缓冲还回去,因为引擎之后还要继续给听写用。
+   - 上传以 1 MB 分块写到临时档,不把整个 wav(两小时约 230 MB)读进记忆体。
+   - 24 GB 的 Mac 能不能跑,仍是 TASK-182.09 / 182.23 的实机检查,不在端点里猜。
+- **客户端断线也会取消**:录音请求在等锁和执行期间,每秒查一次 `request.is_disconnected()`;App 退出或放弃,连线一断
+  (TCP 中继 `relay.py` 一端 EOF 就关掉另一端),就照取消处理。真 uvicorn 实测:跑到第 2 块时关掉 socket,0.87 s 内在
+  第 4 块边界停下、锁释放;不关的话 6 块全部跑完、200。
+- **测试**:`tests/test_diarize_serve_recording.py`(真 FastAPI app + 真 `RecordingPipeline` + 上游真分块循环,只伪造模型),
+  `tests/test_recording_pipeline.py` 新增 6 条(强制语言、误判块、强制日文、说话人阶段取消、取消不在 CPU 重试、无 hook 的管线),
+  `tests/test_appapi.py` 一条(`version --json` 的 `features`)。
