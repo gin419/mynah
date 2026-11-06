@@ -71,6 +71,18 @@ COMMANDS: tuple[str, ...] = (
 )
 
 
+# Optional capabilities of the running engines that a subcommand list cannot
+# show — today only "recordings": the meeting engine (diarize_serve) takes
+# `mode=recording` on /v1/audio/transcriptions plus POST
+# /v1/recordings/{request_id}/cancel (TASK-182.07). Same rules as COMMANDS: an
+# absent key or a missing name means "unsupported" (an older backend would
+# ignore `mode` and run a full diarized job, so the app must ask first), and
+# adding a name is NOT a BACKEND_API bump.
+FEATURES: tuple[str, ...] = (
+    "recordings",
+)
+
+
 def version_info() -> dict[str, Any]:
     """`mynah version --json` — the handshake payload."""
     return {
@@ -81,6 +93,7 @@ def version_info() -> dict[str, Any]:
         "min_app_api": MIN_APP_API,
         "home": str(paths.home()),
         "commands": list(COMMANDS),
+        "features": list(FEATURES),
     }
 
 
