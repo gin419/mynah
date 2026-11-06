@@ -16,29 +16,45 @@ separately; nothing changes for dictation.
   `/v1/audio/transcriptions` returns `request_id`, `language`, `duration`,
   `speakers`, `speakers_note` and `segments [{start, end, speaker, text}]` from one
   ASR pass with timestamps, pyannote run separately, and every aligned word kept.
-  `language` and `min_speakers`/`max_speakers` are honoured; a bad value is a typed
-  400 naming the field.
+  Form fields: `file`, `mode`, `request_id` (optional: the client picks it so it
+  can cancel before any answer, `[A-Za-z0-9._:-]{1,128}`, generated when absent),
+  `language` (absent / `auto` = detect), `min_speakers` / `max_speakers`.
 - `POST /v1/recordings/{request_id}/cancel` stops a queued or running recording at
-  the next chunk boundary or pyannote batch (typed 499); a client that goes away
-  cancels its own recording.
+  the next chunk boundary or pyannote batch: it answers 202 with the stage, the
+  recording itself then ends with 499 `cancelled`; an unknown or finished id gets
+  404 `not_found`. A client that goes away cancels its own recording.
 - `features: ["recordings"]` in `mynah version --json`, so the app can ask before
   uploading (additive, `backend_api` stays 1).
-- The timestamp aligner (`qwen3-aligner`, 1.57 GB, Apache-2.0) is now required
-  whenever the meeting instance is enabled: `models list --json` marks it
-  `required`, `mynah models download` with no argument fetches it (from the mirror),
-  `models remove` refuses it while the meeting instance needs it, and doctor sizes it
-  in the disk row. Its weights are never bundled in the .pkg, and neither is the
-  GPL-3.0 `[aligner]` extra (nagisa, soynlp).
+- The timestamp aligner (`qwen3-aligner`, 1.57 GB, Apache-2.0) is now needed
+  whenever the meeting instance is enabled. `models list --json` gains two
+  additive keys: `needed_by` (the role of the enabled instance that needs a
+  model, its own or a companion; null otherwise) and `companion_of` (the role a
+  companion comes with, enabled or not: `meeting` for the aligner). `mynah models
+  download` with no argument fetches every needed model (the aligner from the
+  mirror), `models remove` refuses the aligner while the meeting instance needs
+  it, and doctor sizes it in the disk row. Its weights are never bundled in the
+  .pkg, and neither is the GPL-3.0 `[aligner]` extra (nagisa, soynlp).
 
 ### Changed
 - Recordings never take hints: a `prompt` sent with `mode=recording` is dropped.
   Dictation and diarized requests keep theirs.
-- Recording errors are always typed `{"error": {"type": ...}}`: 422
-  `recording_unavailable` with a stable `reason` (`language` for Japanese / Korean,
-  whose word timings need the unshipped extra; `aligner_missing` when the aligner
-  isn't downloaded, checked before any work instead of failing as an offline-cache
-  500 after the first chunk), 400 for a missing file, 500 `internal_error` otherwise.
-  Every 401 on the meeting engine adds the typed error beside `detail`.
+- Recording errors are always typed `{"error": {"type", "message", ...}}`, with
+  `request_id` when known: 400 `invalid_request` (names `field` and `value`; also a
+  missing file), 409 `duplicate_request_id` (that id is already queued or
+  running), 422 `recording_unavailable` with a stable `reason` (`language` for
+  Japanese / Korean, whose word timings need the unshipped extra;
+  `aligner_missing` when the aligner isn't downloaded, checked before any work
+  instead of failing as an offline-cache 500 after the first chunk), 499
+  `cancelled`, and 500 `internal_error` for anything unexpected. Every 401 on the
+  meeting engine adds the typed error beside `detail`.
+
+### Not changed
+- `required` in `models list --json` still means "an enabled engine runs this
+  model". The aligner is never `required`: every shipped app gates starting the
+  service on the required models being present, including the restart after an
+  in-place backend update, and a required aligner would have left an Accurate
+  user's updated backend un-restarted for a model only recordings use. Until the
+  app reads `needed_by`, the aligner arrives with `mynah models download`.
 
 ## [0.3.3] - 2026-10-22
 
