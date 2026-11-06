@@ -108,12 +108,26 @@ def _wrap_loader(orig):
     return load_pyannote_pipeline
 
 
+def _is_cancel(exc: BaseException | None) -> bool:
+    """True when ``exc`` (or what it wraps — upstream re-raises pyannote errors as
+    RuntimeError) is a deliberate cancel (``recording_pipeline.Cancelled``)."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if getattr(exc, "mynah_cancelled", False):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _wrap_infer(orig):
     @functools.wraps(orig)
     def infer_speaker_turns(*args, **kwargs):
         try:
             return orig(*args, **kwargs)
         except Exception as exc:
+            if _is_cancel(exc):  # a recording stopped on purpose (TASK-182.07):
+                raise            # not a GPU fault, so no CPU retry and no demotion
             on_gpu = [(k, p) for k, (p, dev) in _PLACED.items() if dev != "cpu"]
             if not on_gpu:
                 raise

@@ -559,3 +559,102 @@ def test_cli_require_speakers_fails_a_run_without_speaker_labels(make, monkeypat
     assert rp.main([str(audio), "-o", str(out), "--require-speakers"]) == 4
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["speakers"] is False and data["speakers_note"] == rp.NOTE_NO_WEIGHTS
+
+
+# ------------------------------------------- TASK-182.07: language per chunk, speaker cancel
+def test_a_forced_language_is_used_for_every_chunk(make, no_aligner_extra):
+    # Chunk 2 would be detected as Japanese; with the sheet's language it never is.
+    pipe, eng, _ = make([(10.0, "Chinese", "好的，我们开始吧。"),
+                         (10.0, "Japanese", "我同意。")], [("a", 0.0, 20.0)])
+    res = pipe.run(eng.audio(), language="Chinese")
+    assert [lang for _, lang in eng.align_calls] == ["Chinese", "Chinese"]
+    assert segs(res) == [(0.0, 3.4, "好的，我们开始吧。", "SPEAKER_00"),
+                         (10.0, 11.4, "我同意。", "SPEAKER_00")]
+    assert "chunks_language_untimed" not in res.stats
+
+
+def test_a_later_chunk_detected_as_japanese_keeps_its_text_with_chunk_times(
+        make, no_aligner_extra):
+    pipe, eng, _ = make([(10.0, "Chinese", "好的，我们开始吧。"),
+                         (10.0, "Japanese", "我同意。"),
+                         (10.0, "Chinese", "今天先看预算。")],
+                        [("a", 0.0, 12.0), ("b", 12.0, 30.0)])
+    res = pipe.run(eng.audio())
+    assert eng.generated == 3  # the file ran to the end instead of failing at chunk 2
+    assert segs(res) == [(0.0, 3.4, "好的，我们开始吧。", "SPEAKER_00"),
+                         (10.0, 20.0, "我同意。", "SPEAKER_01"),  # the chunk's span
+                         (20.0, 22.9, "今天先看预算。", "SPEAKER_01")]
+    assert res.stats["chunks_language_untimed"] == 1
+    assert res.stats["chunks_unaligned"] == 1
+
+
+def test_a_forced_japanese_still_fails_at_the_first_chunk(make, no_aligner_extra):
+    pipe, eng, _ = make([(10.0, "Chinese", "好的。"), (10.0, "Chinese", "我同意。")])
+    with pytest.raises(rp.RecordingUnavailable) as exc:
+        pipe.run(eng.audio(), language="Japanese")
+    assert exc.value.language == "Japanese"
+    assert eng.generated == 1
+
+
+class HookedPyannote:
+    """pyannote-like: calls ``hook`` after each of ``batches`` batches; the test's
+    ``on_batch`` runs after each hook call."""
+
+    def __init__(self, batches=50, on_batch=None):
+        self.batches = batches
+        self.on_batch = on_batch or (lambda i: None)
+        self.done = 0
+
+    def __call__(self, audio_input, hook=None, **kwargs):
+        for i in range(self.batches):
+            if hook is not None:
+                hook("embeddings", None, total=self.batches, completed=i)
+            self.done = i + 1
+            self.on_batch(i)
+        return [{"speaker": "a", "start": 0.0, "end": 20.0}]
+
+
+def test_cancel_during_the_speaker_step_stops_at_the_next_pyannote_batch(make):
+    cancel = threading.Event()
+    pya = HookedPyannote(on_batch=lambda i: cancel.set() if i == 2 else None)
+    pipe, eng, _ = make(TWO_SPEAKERS, loader=lambda: pya)
+    events = []
+    with pytest.raises(rp.Cancelled, match="speaker labels"):
+        pipe.run(eng.audio(), cancel=cancel, on_progress=lambda ev: events.append(ev["event"]))
+    assert pya.done == 3        # batch 3 ran, the hook before batch 4 stopped it
+    assert "speakers_started" in events and "recording_completed" not in events
+
+
+def test_a_cancel_during_the_speaker_step_is_not_retried_on_the_cpu(make, monkeypatch):
+    from mynah import diarize_device
+
+    class Pipe(HookedPyannote):
+        def to(self, device):
+            moves.append(str(device))
+
+    moves: list[str] = []
+    cancel = threading.Event()
+    pya = Pipe(on_batch=lambda i: cancel.set() if i == 0 else None)
+    monkeypatch.setattr(up_diar, "infer_speaker_turns",
+                        diarize_device._wrap_infer(up_diar.infer_speaker_turns))
+    monkeypatch.setitem(diarize_device._PLACED, id(pya), (pya, "mps"))
+    pipe, eng, _ = make(TWO_SPEAKERS, loader=lambda: pya)
+    with pytest.raises(rp.Cancelled):
+        pipe.run(eng.audio(), cancel=cancel)
+    assert moves == [] and diarize_device._PLACED[id(pya)][1] == "mps"
+    assert pya.done == 1        # no second (CPU) run
+
+
+def test_uncancelled_speaker_step_runs_every_batch_and_a_hookless_pipeline_works(make):
+    pya = HookedPyannote(batches=5)
+    pipe, eng, _ = make(TWO_SPEAKERS, loader=lambda: pya)
+    res = pipe.run(eng.audio(), cancel=threading.Event())
+    assert pya.done == 5 and res.speakers is True
+
+    class NoHook:
+        def __call__(self, audio_input, min_speakers=None, max_speakers=None):
+            return [{"speaker": "a", "start": 0.0, "end": 20.0}]
+
+    pipe, eng, _ = make(TWO_SPEAKERS, loader=NoHook)
+    res = pipe.run(eng.audio(), cancel=threading.Event())
+    assert res.speakers is True and {s.speaker for s in res.segments} == {"SPEAKER_00"}

@@ -29,9 +29,12 @@ What it survives:
   the .pkg never ships (soynlp is GPL-3.0, DECISIONS §14). When the aligner's
   RuntimeError comes from that missing tokenizer it becomes
   :class:`RecordingUnavailable` naming the language; any other aligner error
-  (e.g. its weights failing to load) is raised as it is.
+  (e.g. its weights failing to load) is raised as it is. That happens when the
+  language was forced or the file starts in it; a later chunk detected as
+  Japanese / Korean keeps its text with the chunk's times instead.
 * **Cancel.** Checked on every upstream ``chunk_completed`` progress event:
-  :class:`Cancelled` at the next chunk boundary.
+  :class:`Cancelled` at the next chunk boundary; during the speaker step,
+  between two pyannote batches (its ``hook``).
 * **No context.** There is no context / prompt / vocabulary parameter anywhere;
   every ASR call is sent ``context=""`` (SPEC decision 2, the 29:42
   hallucination).
@@ -91,18 +94,44 @@ NOTE_MODEL_FAILED = "speaker_model_failed"  # loading it raised something else
 NOTE_NO_SPEECH = "no_speech"  # nothing was said, so pyannote never ran
 
 
-class RecordingUnavailable(Exception):
-    """This recording cannot be transcribed on this install (e.g. Japanese)."""
+# Why a recording is unavailable (``RecordingUnavailable.code``): a stable code the
+# endpoint passes on as the 422's ``reason``. TASK-182.09 adds the missing aligner.
+UNAVAILABLE_LANGUAGE = "language"
 
-    def __init__(self, language: str, reason: str = ""):
+
+class RecordingUnavailable(Exception):
+    """This recording cannot be transcribed on this install (e.g. Japanese).
+
+    ``code`` says why (``UNAVAILABLE_*``); ``language`` is the language at fault,
+    or None when the cause is not a language. Pass ``message`` for a cause other
+    than a language; ``reason`` is detail appended to the message."""
+
+    def __init__(self, language: Optional[str], reason: str = "", *,
+                 code: str = UNAVAILABLE_LANGUAGE, message: Optional[str] = None):
         self.language = language
-        msg = (f"Recordings in {language} aren't available: their word timings need "
-               "a tokenizer this install doesn't include.")
+        self.code = code
+        msg = message or (f"Recordings in {language} aren't available: their word "
+                          "timings need a tokenizer this install doesn't include.")
         super().__init__(f"{msg} ({reason})" if reason else msg)
 
 
 class Cancelled(Exception):
-    """The run was stopped through its cancel event, at a chunk boundary."""
+    """The run was stopped through its cancel event, at a chunk boundary (or
+    between two pyannote batches during the speaker step)."""
+
+    # Read by diarize_device's GPU->CPU retry, which must never retry a cancel.
+    mynah_cancelled = True
+
+
+def _cancel_in_chain(exc: Optional[BaseException]) -> Optional[Cancelled]:
+    """The Cancelled behind ``exc`` (upstream wraps pyannote errors), if any."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, Cancelled):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
 
 
 @dataclass(frozen=True)
@@ -186,15 +215,52 @@ def _speaker_for(start: float, end: float, turns: Optional[list[dict]]) -> Optio
     return best
 
 
+class _CancellableSpeakers:
+    """The pyannote pipeline with a ``hook`` that raises :class:`Cancelled` once the
+    cancel event is set. pyannote calls the hook after every segmentation and
+    embedding batch, so a cancel during the speaker step (about 70 s on 01.m4a,
+    about 170 s on two hours) frees the engine within one batch instead of when
+    pyannote finishes (TASK-182.07)."""
+
+    def __init__(self, inner: Any, cancel: threading.Event):
+        self._inner = inner
+        self._cancel = cancel
+
+    def _hook(self, *args, **kwargs) -> None:
+        if self._cancel.is_set():
+            raise Cancelled("cancelled during speaker labels")
+
+    def __call__(self, file, **kwargs):
+        self._hook()
+        try:
+            return self._inner(file, hook=self._hook, **kwargs)
+        except TypeError as exc:  # a pipeline without pyannote's hook parameter
+            if "hook" not in str(exc):
+                raise
+            return self._inner(file, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 # --------------------------------------------------------------------------- aligner seam
 class _RecordingAligner:
     """Wraps the forced aligner: remembers each call's text, language and word count
     (so words map back to their chunk exactly), and turns the [aligner]-extra
-    RuntimeError for Japanese / Korean into RecordingUnavailable."""
+    RuntimeError for Japanese / Korean into RecordingUnavailable.
 
-    def __init__(self, inner: Any):
+    That only fails the file when the language was forced, or when it is the
+    language of the first chunk with words (upstream's own rule for the file's
+    language). A later chunk detected as Japanese / Korean in a file that started
+    in another language (a misdetection, or a few words of it) keeps its text
+    without word times instead of failing the whole file late in a long one
+    (TASK-182.07)."""
+
+    def __init__(self, inner: Any, *, forced_language: bool = False):
         self._inner = inner
+        self._forced = forced_language
         self.calls: list[tuple[str, str, int]] = []
+        self.language_untimed = 0  # chunks kept without word times (see above)
 
     def align(self, audio, text, language):
         try:
@@ -202,8 +268,14 @@ class _RecordingAligner:
         except RuntimeError as exc:
             name = _EXTRA_ALIGNER_LANGS.get(str(language or "").strip().lower())
             if name and _tokenizer_missing(str(text), str(language)):
-                raise RecordingUnavailable(name, str(exc)) from exc
-            raise
+                if self._forced or not self.calls:
+                    raise RecordingUnavailable(name, str(exc)) from exc
+                _log(f"chunk {len(self.calls) + 1} detected as {name}: kept without "
+                     "word times (its tokenizer isn't installed)")
+                self.language_untimed += 1
+                words = []
+            else:
+                raise
         self.calls.append((str(text), str(language), len(words)))
         return words
 
@@ -498,6 +570,7 @@ class RecordingPipeline:
         RecordingUnavailable. A missing speaker model is never an error.
         """
         config = speaker_config(min_speakers, max_speakers)
+        watch_speakers = cancel is not None  # pyannote gets a cancel hook only then
         cancel = cancel or threading.Event()
         if cancel.is_set():
             raise Cancelled("cancelled before start")
@@ -505,7 +578,8 @@ class RecordingPipeline:
         clock: dict[str, float] = {}
         audio_np = _load_audio(audio)
         duration = float(len(audio_np) / SAMPLE_RATE)
-        aligner = _RecordingAligner(self.aligner)
+        aligner = _RecordingAligner(self.aligner,
+                                    forced_language=bool(str(language or "").strip()))
 
         def progress(ev: dict) -> None:
             if on_progress is not None:
@@ -524,7 +598,10 @@ class RecordingPipeline:
         words = list(result.segments or [])
         chunks = list(result.chunks or [])
         if any(str(c.get("text") or "").strip() for c in chunks):
-            turns, note = self._speaker_turns(audio_np, config)
+            if on_progress is not None:
+                on_progress({"event": "speakers_started"})
+            turns, note = self._speaker_turns(audio_np, config,
+                                              cancel if watch_speakers else None)
         else:
             turns, note = None, NOTE_NO_SPEECH
         clock["speakers"] = time.monotonic() - t0 - clock["asr"]
@@ -545,11 +622,15 @@ class RecordingPipeline:
             speakers=bool(turns), speakers_note=None if turns else (note or NOTE_NO_SPEECH),
             duration_sec=round(duration, 3),
             stats={**st, "chunks": len(chunks),
+                   **({"chunks_language_untimed": aligner.language_untimed}
+                      if aligner.language_untimed else {}),
                    "speaker_turns": len(turns or []),
                    "seconds": {k: round(v, 3) for k, v in clock.items()}})
 
-    def _speaker_turns(self, audio_np, config) -> tuple[Optional[list[dict]], Optional[str]]:
-        """pyannote turns, or (None, why) — never raises for a missing speaker model."""
+    def _speaker_turns(self, audio_np, config, cancel: Optional[threading.Event] = None,
+                       ) -> tuple[Optional[list[dict]], Optional[str]]:
+        """pyannote turns, or (None, why) — never raises for a missing speaker model.
+        Raises Cancelled when ``cancel`` is set while pyannote runs (between batches)."""
         try:
             pipeline = self._load_speaker_pipeline()
         except ImportError as exc:
@@ -562,9 +643,14 @@ class RecordingPipeline:
             # (torchaudio API pyannote expects): the ASR work is already done; keep it
             _log(f"no speaker labels: speaker model failed to load ({exc!r})")
             return None, NOTE_MODEL_FAILED
+        if cancel is not None:
+            pipeline = _CancellableSpeakers(pipeline, cancel)
         try:
             return _infer_turns(audio_np, config, pipeline), None
         except Exception as exc:  # noqa: BLE001 — a recording never fails on speakers
+            stopped = _cancel_in_chain(exc)
+            if stopped is not None:
+                raise stopped from None
             _log(f"no speaker labels: diarization failed ({exc!r})")
             return None, NOTE_DIARIZE_FAILED
 
