@@ -5,6 +5,41 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-11-06
+
+Recordings (TASK-182). The Accurate (meeting) engine can now transcribe a whole
+recording into punctuated sentences with times and speakers. The app half ships
+separately; nothing changes for dictation.
+
+### Added
+- Recording mode on the Accurate endpoint: `mode=recording` on
+  `/v1/audio/transcriptions` returns `request_id`, `language`, `duration`,
+  `speakers`, `speakers_note` and `segments [{start, end, speaker, text}]` from one
+  ASR pass with timestamps, pyannote run separately, and every aligned word kept.
+  `language` and `min_speakers`/`max_speakers` are honoured; a bad value is a typed
+  400 naming the field.
+- `POST /v1/recordings/{request_id}/cancel` stops a queued or running recording at
+  the next chunk boundary or pyannote batch (typed 499); a client that goes away
+  cancels its own recording.
+- `features: ["recordings"]` in `mynah version --json`, so the app can ask before
+  uploading (additive, `backend_api` stays 1).
+- The timestamp aligner (`qwen3-aligner`, 1.57 GB, Apache-2.0) is now required
+  whenever the meeting instance is enabled: `models list --json` marks it
+  `required`, `mynah models download` with no argument fetches it (from the mirror),
+  `models remove` refuses it while the meeting instance needs it, and doctor sizes it
+  in the disk row. Its weights are never bundled in the .pkg, and neither is the
+  GPL-3.0 `[aligner]` extra (nagisa, soynlp).
+
+### Changed
+- Recordings never take hints: a `prompt` sent with `mode=recording` is dropped.
+  Dictation and diarized requests keep theirs.
+- Recording errors are always typed `{"error": {"type": ...}}`: 422
+  `recording_unavailable` with a stable `reason` (`language` for Japanese / Korean,
+  whose word timings need the unshipped extra; `aligner_missing` when the aligner
+  isn't downloaded, checked before any work instead of failing as an offline-cache
+  500 after the first chunk), 400 for a missing file, 500 `internal_error` otherwise.
+  Every 401 on the meeting engine adds the typed error beside `detail`.
+
 ## [0.3.3] - 2026-10-22
 
 ### Changed
