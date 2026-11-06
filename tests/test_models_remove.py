@@ -161,8 +161,8 @@ def test_refuses_a_model_an_enabled_instance_needs(tmp_env, capsys):
 
 
 def test_refuses_the_aligner_while_the_meeting_instance_needs_it(tmp_env, capsys):
-    """The aligner is required with the meeting instance (TASK-182.09) without
-    being its model: the guard must follow the same rule as `required`, or the
+    """The aligner is needed with the meeting instance (TASK-182.09) without
+    being its model: the guard must follow the same rule as `needed_by`, or the
     app's hidden button is the only thing between a user and a broken recording."""
     from argparse import Namespace
 

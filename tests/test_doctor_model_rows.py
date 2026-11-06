@@ -97,7 +97,7 @@ def test_disk_still_fails_when_the_download_would_not_fit(isolated_home, monkeyp
 
 
 def test_the_meeting_instances_aligner_counts_in_the_byte_total(isolated_home):
-    """The aligner is required with the meeting instance (TASK-182.09), so the
+    """The aligner is needed with the meeting instance (TASK-182.09), so the
     disk row sizes it with the 1.7B — still a PASS line, never a model row."""
     from mynah import cli, config, doctor
     from mynah.models import registry
