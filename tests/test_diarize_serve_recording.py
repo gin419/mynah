@@ -310,6 +310,34 @@ def test_an_unexpected_failure_is_still_the_typed_error_shape(server):
     assert not ds.STATE["lock"].locked() and ds.STATE["jobs"] == {}
 
 
+# -------------------------------------------- DECISIONS §26: errors are always typed
+def test_a_recording_without_a_file_is_a_typed_400(server):
+    client, build = server
+    _, _, runs = build(TWO_SPEAKERS, TURNS)
+    r = client.post("/v1/audio/transcriptions", data={"mode": "recording"})
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["type"] == "invalid_request" and err["field"] == "file"
+    assert runs == []
+    # every other caller keeps FastAPI's shape, unchanged
+    r = client.post("/v1/audio/transcriptions", data={"diarize": "false"})
+    assert r.status_code == 400 and r.json() == {"detail": "missing 'file' field"}
+
+
+def test_a_wrong_key_is_a_typed_401_that_keeps_detail(server, monkeypatch):
+    client, build = server
+    _, _, runs = build(TWO_SPEAKERS, TURNS)
+    monkeypatch.setitem(ds.STATE, "api_keys", {"k"})
+    bad = {"Authorization": "Bearer nope"}
+    for r in (client.post("/v1/audio/transcriptions", headers=bad, data={"mode": "recording"},
+                          files={"file": ("m.wav", b"RIFF0000WAVE", "audio/wav")}),
+              client.post("/v1/recordings/x/cancel", headers=bad)):
+        assert r.status_code == 401
+        assert r.json() == {"detail": "invalid api key",
+                            "error": {"type": "unauthorized", "message": "invalid api key"}}
+    assert runs == []
+
+
 # ------------------------------------------------------- AC 5: no Speaker labels weights
 def test_without_speaker_weights_a_recording_is_200_with_timed_segments(
         server, monkeypatch):

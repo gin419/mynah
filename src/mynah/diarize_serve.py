@@ -37,7 +37,9 @@ from importlib import resources
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import recording_pipeline as rp
 
@@ -497,6 +499,19 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="mynah-diarize", lifespan=lifespan)
 
 
+@app.exception_handler(StarletteHTTPException)
+async def _http_error(request: Request, exc: StarletteHTTPException):
+    """A 401 also carries the typed `error` object (DECISIONS §26). The key is
+    checked before the form is read, so the mode is not known yet; `detail`
+    stays for every client that reads FastAPI's shape today."""
+    if exc.status_code == 401:
+        return JSONResponse(
+            {"detail": exc.detail,
+             "error": {"type": "unauthorized", "message": str(exc.detail)}},
+            status_code=401, headers=getattr(exc, "headers", None))
+    return await http_exception_handler(request, exc)
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "ready": STATE["session"] is not None}
@@ -513,12 +528,17 @@ async def transcriptions(request: Request):
     _check_auth(request.headers.get("authorization"))
     form = await request.form()
     upload = form.get("file")
-    if upload is None or not hasattr(upload, "read"):
-        raise HTTPException(status_code=400, detail="missing 'file' field")
+    has_file = upload is not None and hasattr(upload, "read")
     # Recording mode (TASK-182.07). Any other `mode` value falls through to the
     # behavior every client has today: the field is ours, not OpenAI's.
     if str(form.get("mode") or "").strip().lower() == RECORDING_MODE:
+        if not has_file:
+            return _error(400, "invalid_request", "missing 'file' field: send the "
+                          "recording's audio as the multipart field 'file'.",
+                          field="file", value=None)
         return await _recording(request, form, upload)
+    if not has_file:
+        raise HTTPException(status_code=400, detail="missing 'file' field")
     prompt = str(form.get("prompt") or "")
     response_format = str(form.get("response_format") or "json")
     # Optional opt-out (default stays diarizing for MacWhisper et al.):
