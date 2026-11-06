@@ -524,3 +524,26 @@ def test_a_waiting_handler_that_is_itself_cancelled_never_leaves_the_lock_held()
         assert asyncio.run(go()) is False
     finally:
         ds.STATE["lock"] = saved
+
+
+def test_missing_aligner_weights_answer_422_before_any_work(server, tmp_path, monkeypatch):
+    """TASK-182.09 AC2 through the endpoint: the real pipeline with upstream's
+    real (unloaded) ForcedAligner and an empty offline HF cache gives the typed
+    422 naming qwen3-aligner, never the offline-cache 500, and the engine is
+    free again at once."""
+    from mlx_qwen3_asr.forced_aligner import ForcedAligner
+
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    client, build = server
+    eng, pya, runs = build(TWO_SPEAKERS, TURNS)
+    ds.STATE["recording"].aligner = ForcedAligner(model_path=rp.DEFAULT_ALIGNER,
+                                                  backend="mlx")
+    r = record(client, request_id="no-aligner-1")
+    assert r.status_code == 422
+    err = r.json()["error"]
+    assert err["type"] == "recording_unavailable"
+    assert err["reason"] == "aligner_missing" and err["language"] is None
+    assert "qwen3-aligner" in err["message"] and err["request_id"] == "no-aligner-1"
+    assert runs == [] and eng.generated == 0 and pya.calls == []
+    assert not ds.STATE["lock"].locked() and ds.STATE["jobs"] == {}

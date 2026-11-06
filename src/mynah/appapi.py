@@ -121,11 +121,14 @@ def models_report() -> dict[str, Any]:
         cfg = None
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
-    # Which registry ids are referenced by an enabled instance (i.e. needed to run).
-    required: set[str] = set()
-    if cfg:
-        for inst in cfg.enabled_instances():
-            required.add(inst.model)
+    # `required`: the models enabled instances run. Every shipped app gates the
+    # service start on these being present (also the restart after an in-place
+    # backend update), so it must not grow beyond what an engine loads.
+    # `needed_by`: that set plus each role's companions (the meeting instance's
+    # timestamp aligner, TASK-182.09), with the role that needs them.
+    enabled = cfg.enabled_instances() if cfg else []
+    required = {inst.model for inst in enabled}
+    needed = registry.needed_models(enabled)
 
     models = []
     from .cli import _runtime_missing
@@ -148,6 +151,12 @@ def models_report() -> dict[str, Any]:
             "on_disk_bytes": st.on_disk_bytes,   # byte-accurate → live download speed (app side)
             "gated": spec.gated,
             "required": spec.id in required,
+            # Additive (TASK-182.09): the role of the enabled instance that needs
+            # this model (its own model, or a companion such as the aligner) or
+            # null; `companion_of` = the role it comes with, enabled or not.
+            # `mynah models download` with no argument fetches every needed one.
+            "needed_by": needed.get(spec.id),
+            "companion_of": registry.companion_of(spec.id),
             "license": spec.license,
             "license_url": spec.license_url,
             "attribution": spec.attribution,
