@@ -28,18 +28,18 @@ def test_pyannote_is_gated():
 
 
 # --------------------------------------------- companions (TASK-182.09)
-def test_required_models_adds_the_aligner_after_the_meeting_model():
+def test_needed_models_adds_the_aligner_after_the_meeting_model():
     from types import SimpleNamespace as NS
 
     from mynah.models import registry
 
     insts = [NS(role="dictation", model="qwen3-asr-0.6b"),
              NS(role="meeting", model="qwen3-asr-1.7b")]
-    assert list(registry.required_models(insts)) == [
+    assert list(registry.needed_models(insts)) == [
         "qwen3-asr-0.6b", "qwen3-asr-1.7b", "qwen3-aligner"]
-    assert registry.required_models(insts)["qwen3-aligner"] == "meeting"
-    assert "qwen3-aligner" not in registry.required_models(insts[:1])
-    assert registry.required_models([]) == {}
+    assert registry.needed_models(insts)["qwen3-aligner"] == "meeting"
+    assert "qwen3-aligner" not in registry.needed_models(insts[:1])
+    assert registry.needed_models([]) == {}
 
 
 def test_the_pipelines_aligner_is_the_registry_entry():
@@ -57,7 +57,7 @@ def test_the_pipelines_aligner_is_the_registry_entry():
 
 def test_default_download_set_includes_the_aligner_with_the_meeting_instance(
         tmp_path, monkeypatch):
-    """`mynah models download` with no argument fetches what `required` marks."""
+    """`mynah models download` with no argument fetches what `needed_by` names."""
     from argparse import Namespace
 
     from mynah import cli, config

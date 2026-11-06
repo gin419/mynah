@@ -512,12 +512,12 @@ def _remove_blocker(spec, cfg) -> tuple[str, str] | None:
     if cfg:
         from .models import registry
         enabled = cfg.enabled_instances()
-        role = registry.required_models(enabled).get(spec.id)
+        role = registry.needed_models(enabled).get(spec.id)
         if role is not None:
             if any(inst.model == spec.id for inst in enabled):
                 return "required", f"referenced by enabled instance '{role}'"
-            # A companion (the aligner, TASK-182.09): same code, the app's
-            # "in use" answer already fits it.
+            # A companion (the aligner, TASK-182.09): `needed_by`, not
+            # `required`, in the report; same code, the app's "in use" answer fits.
             return "required", f"needed by enabled instance '{role}' (recordings)"
     # Only trust the state file while its supervisor is alive: a stale file left
     # by a crashed supervisor can name PIDs the OS has long since recycled, and
@@ -798,10 +798,10 @@ def _select_download_specs(args, cfg):
             _err(str(exc))
             return []
     # default: what the enabled instances need (their models, then companions
-    # such as the meeting instance's aligner) — the same set `required` marks.
+    # such as the meeting instance's aligner) — the models `needed_by` names.
     if cfg:
         seen = []
-        for model_id in registry.required_models(cfg.enabled_instances()):
+        for model_id in registry.needed_models(cfg.enabled_instances()):
             try:
                 seen.append(registry.get(model_id))
             except KeyError:
