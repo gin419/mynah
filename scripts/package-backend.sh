@@ -86,6 +86,16 @@ stage() {
   log "smoke-testing the staged interpreter (mynah + torch + pyannote import)"
   "$PY" -c "import mynah, torch, pyannote.audio, sherpa_onnx" \
     || { echo "staged interpreter failed the import smoke test" >&2; exit 1; }
+  # The [aligner] extra (nagisa, soynlp: GPL-3.0) must never ship (DECISIONS §14).
+  # Only the aligner's Apache-2.0 weights are used, fetched from the mirror; a
+  # dependency that drags either module in fails the build here (TASK-182.09).
+  for gpl in nagisa soynlp; do
+    if "$PY" -I -c "import $gpl" >/dev/null 2>&1; then
+      echo "staged interpreter can import $gpl (GPL-3.0 [aligner] extra) — must not ship" >&2
+      exit 1
+    fi
+  done
+  log "GPL [aligner] extra absent: nagisa and soynlp do not import"
 
   # Redistribution NOTICES + verbatim license texts for the bundled model weights
   # (Apache-2.0 §4 / CC-BY-4.0). Generated from the registry via the staged
