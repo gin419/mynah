@@ -180,6 +180,72 @@ def test_backend_does_not_police_an_empty_asr_selection(tmp_home):
     assert _required_ids(tmp_home) & {"qwen3-asr-0.6b", "qwen3-asr-1.7b"} == set()
 
 
+# --- the timestamp aligner comes with the meeting instance (TASK-182.09) ---
+#
+# Every recording asks the meeting engine for timestamps, so the aligner is
+# required whenever that instance is enabled (SPEC 7 Q3) and arrives from the
+# mirror with Accurate. With the instance off nobody can record, and the 1.7 GB
+# must not be pushed on a Fast-only install.
+
+
+def test_meeting_instance_enabled_requires_the_aligner(tmp_home):
+    from argparse import Namespace
+
+    from mynah import appapi, cli, config
+
+    config.init()
+    assert cli.cmd_instance(Namespace(role="meeting", enable=True)) == 0
+    by_id = {m["id"]: m for m in appapi.models_report()["models"]}
+    assert by_id["qwen3-aligner"]["required"] is True
+    assert by_id["qwen3-asr-1.7b"]["required"] is True
+
+
+def test_meeting_instance_disabled_does_not_require_the_aligner(tmp_home):
+    from argparse import Namespace
+
+    from mynah import appapi, cli, config
+
+    config.init()
+    assert "qwen3-aligner" not in _required_ids(tmp_home), "default: meeting off"
+    assert cli.cmd_instance(Namespace(role="meeting", enable=True)) == 0
+    assert "qwen3-aligner" in _required_ids(tmp_home)
+    assert cli.cmd_instance(Namespace(role="meeting", enable=False)) == 0
+    by_id = {m["id"]: m for m in appapi.models_report()["models"]}
+    assert by_id["qwen3-aligner"]["required"] is False
+
+
+def test_accurate_only_requires_the_1_7b_and_the_aligner_and_no_other_asr(tmp_home):
+    """The aligner is not an ASR choice: an Accurate-only install still gets
+    exactly one ASR model, plus the aligner its recordings need."""
+    from argparse import Namespace
+
+    from mynah import cli, config
+
+    config.init()
+    assert cli.cmd_instance(Namespace(role="meeting", enable=True)) == 0
+    assert cli.cmd_instance(Namespace(role="dictation", enable=False)) == 0
+    required = _required_ids(tmp_home)
+    assert {"qwen3-asr-1.7b", "qwen3-aligner"} <= required
+    assert "qwen3-asr-0.6b" not in required
+
+
+def test_the_required_aligner_is_offered_not_hidden(tmp_home):
+    """A required model the report leaves out could never be downloaded by the
+    app: the aligner's runtime ships in every install (qwen3-mlx), so it is
+    always listed, with the mirror-safe size (approx >= the 1,566,463,066-byte
+    tarball, the 07-19 false-100% rule)."""
+    from argparse import Namespace
+
+    from mynah import appapi, cli, config
+
+    config.init()
+    cli.cmd_instance(Namespace(role="meeting", enable=True))
+    aligner = next(m for m in appapi.models_report()["models"] if m["id"] == "qwen3-aligner")
+    assert aligner["role"] == "aligner" and aligner["advanced"] is False
+    assert aligner["approx_bytes"] >= 1_566_463_066
+    assert aligner["license"] == "Apache-2.0"
+
+
 def test_doctor_report_shape(tmp_home):
     from mynah import appapi
 

@@ -510,9 +510,15 @@ def _remove_blocker(spec, cfg) -> tuple[str, str] | None:
         That silent time-bomb is the whole reason this guard exists.
     """
     if cfg:
-        for inst in cfg.enabled_instances():
-            if inst.model == spec.id:
-                return "required", f"referenced by enabled instance '{inst.role}'"
+        from .models import registry
+        enabled = cfg.enabled_instances()
+        role = registry.required_models(enabled).get(spec.id)
+        if role is not None:
+            if any(inst.model == spec.id for inst in enabled):
+                return "required", f"referenced by enabled instance '{role}'"
+            # A companion (the aligner, TASK-182.09): same code, the app's
+            # "in use" answer already fits it.
+            return "required", f"needed by enabled instance '{role}' (recordings)"
     # Only trust the state file while its supervisor is alive: a stale file left
     # by a crashed supervisor can name PIDs the OS has long since recycled, and
     # refusing on a recycled PID would be an unfixable "can't delete" for the user.
@@ -791,12 +797,13 @@ def _select_download_specs(args, cfg):
         except KeyError as exc:
             _err(str(exc))
             return []
-    # default: the models referenced by enabled instances
+    # default: what the enabled instances need (their models, then companions
+    # such as the meeting instance's aligner) — the same set `required` marks.
     if cfg:
         seen = []
-        for inst in cfg.enabled_instances():
+        for model_id in registry.required_models(cfg.enabled_instances()):
             try:
-                seen.append(registry.get(inst.model))
+                seen.append(registry.get(model_id))
             except KeyError:
                 pass
         return seen

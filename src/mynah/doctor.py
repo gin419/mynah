@@ -334,8 +334,9 @@ def run_checks() -> list[Check]:
     # collects alongside doctor.json — and whether an engine can actually serve
     # is answered by the supervisor/engine rows, not by a weights-on-disk check.
     def check_models() -> None:
-        for inst in cfg.enabled_instances():
-            spec = registry.get(inst.model)
+        # The required set incl. companions (the meeting instance's aligner).
+        for model_id in registry.required_models(cfg.enabled_instances()):
+            spec = registry.get(model_id)
             if not model_status(spec, hf).present:
                 missing_bytes[0] += spec.approx_bytes
         models_check_ok[0] = True
