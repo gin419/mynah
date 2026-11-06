@@ -160,6 +160,37 @@ def test_refuses_a_model_an_enabled_instance_needs(tmp_env, capsys):
     assert cdir.exists(), "a refusal must not delete anything"
 
 
+def test_refuses_the_aligner_while_the_meeting_instance_needs_it(tmp_env, capsys):
+    """The aligner is needed with the meeting instance (TASK-182.09) without
+    being its model: the guard must follow the same rule as `needed_by`, or the
+    app's hidden button is the only thing between a user and a broken recording."""
+    from argparse import Namespace
+
+    from mynah import cli, config
+
+    config.init()
+    cli.cmd_instance(Namespace(role="meeting", enable=True))
+    cdir = _seed(tmp_env, "Qwen/Qwen3-ForcedAligner-0.6B", 9_000)
+
+    rc, out = _run(cli, capsys, "qwen3-aligner")
+    assert rc != 0
+    payload = json.loads(out)
+    assert payload["error"] == "required"
+    assert "meeting" in payload["detail"] and "recordings" in payload["detail"]
+    assert cdir.exists()
+
+
+def test_the_aligner_can_go_once_the_meeting_instance_is_off(tmp_env, capsys):
+    from mynah import cli, config
+
+    config.init()  # meeting ships disabled
+    cdir = _seed(tmp_env, "Qwen/Qwen3-ForcedAligner-0.6B", 9_000)
+    rc, out = _run(cli, capsys, "qwen3-aligner")
+    assert rc == 0, out
+    assert not cdir.exists()
+    _assert_cache_intact(tmp_env)
+
+
 def test_force_overrides_the_refusal_and_says_so(tmp_env, capsys):
     from mynah import cli, config
 

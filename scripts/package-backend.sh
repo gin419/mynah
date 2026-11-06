@@ -22,6 +22,7 @@
 #   scripts/package-backend.sh stage          # build the staged root only
 #   scripts/package-backend.sh pkg            # pkgbuild from an existing stage
 #   scripts/package-backend.sh test-mechanics # validate tooling with a stub (no big downloads)
+#   scripts/package-backend.sh gpl-check PY   # fail if PY can import the GPL [aligner] extra
 #
 # D8 (scripts/sign-notarize.sh) signs + notarizes the produced .pkg.
 set -euo pipefail
@@ -34,6 +35,11 @@ PBS_FILE="cpython-${PY_VERSION}+${PBS_TAG}-${PBS_TRIPLE}-install_only.tar.gz"
 PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/${PBS_FILE}"
 
 INSTALL_ROOT="/usr/local/mynah"        # fixed on-disk location
+# The ONLY extras the .pkg installs. Never [aligner] (nagisa, soynlp: GPL-3.0,
+# DECISIONS §14); tests/test_package_extras.py pins this line and walks uv.lock.
+PKG_EXTRAS="diarize,fire"
+# Modules of the GPL-3.0 [aligner] extra that must not import in the payload.
+GPL_MODULES="nagisa soynlp"
 PKG_ID="ai.mynah.backend"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,6 +54,19 @@ SCRIPTS="$BUILD/scripts"                # pkg postinstall scripts
 OUT="$BUILD/Mynah-backend-${VERSION}.pkg"
 
 log() { printf '==> %s\n' "$*"; }
+
+# Fail if the interpreter at $1 can import any GPL [aligner] module. Run on the
+# staged interpreter by stage(); `gpl-check <python>` runs it alone (tests).
+gpl_check() {
+  local py="$1" gpl
+  for gpl in $GPL_MODULES; do
+    if "$py" -I -c "import $gpl" >/dev/null 2>&1; then
+      echo "interpreter can import $gpl (GPL-3.0 [aligner] extra) — must not ship" >&2
+      exit 1
+    fi
+  done
+  log "GPL [aligner] extra absent: $GPL_MODULES do not import"
+}
 
 # ---- steps ------------------------------------------------------------------
 download() {
@@ -80,12 +99,19 @@ stage() {
   # --locked (not --frozen): assert uv.lock matches pyproject.toml, so a dep
   # added without re-locking fails the BUILD instead of sailing through
   # unconstrained into the pkg.
-  (cd "$ROOT" && uv export --locked --extra diarize --extra fire --no-dev --no-emit-project --no-hashes \
+  local extra_args=() e
+  for e in ${PKG_EXTRAS//,/ }; do extra_args+=(--extra "$e"); done
+  (cd "$ROOT" && uv export --locked "${extra_args[@]}" --no-dev --no-emit-project --no-hashes \
       -o "$BUILD/constraints.txt")
-  "$PY" -m pip install "$ROOT[diarize,fire]" -c "$BUILD/constraints.txt"
+  log "installing mynah[$PKG_EXTRAS] (the only extras the pkg ships)"
+  "$PY" -m pip install "$ROOT[$PKG_EXTRAS]" -c "$BUILD/constraints.txt"
   log "smoke-testing the staged interpreter (mynah + torch + pyannote import)"
   "$PY" -c "import mynah, torch, pyannote.audio, sherpa_onnx" \
     || { echo "staged interpreter failed the import smoke test" >&2; exit 1; }
+  # The [aligner] extra (nagisa, soynlp: GPL-3.0) must never ship (DECISIONS §14).
+  # Only the aligner's Apache-2.0 weights are used, fetched from the mirror; a
+  # dependency that drags either module in fails the build here (TASK-182.09).
+  gpl_check "$PY"
 
   # Redistribution NOTICES + verbatim license texts for the bundled model weights
   # (Apache-2.0 §4 / CC-BY-4.0). Generated from the registry via the staged
@@ -296,5 +322,6 @@ case "${1:-all}" in
   manifest)       manifest "${2:-}" ;;
   all)            stage; sign_stage; pkg ;;
   test-mechanics) test_mechanics ;;
-  *) echo "usage: $0 {all|download|stage|sign-stage|pkg|manifest [pkg-path]|test-mechanics}" >&2; exit 64 ;;
+  gpl-check)      gpl_check "${2:?usage: $0 gpl-check <python>}" ;;
+  *) echo "usage: $0 {all|download|stage|sign-stage|pkg|manifest [pkg-path]|test-mechanics|gpl-check <python>}" >&2; exit 64 ;;
 esac

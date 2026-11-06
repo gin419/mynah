@@ -32,6 +32,10 @@ What it survives:
   (e.g. its weights failing to load) is raised as it is. That happens when the
   language was forced or the file starts in it; a later chunk detected as
   Japanese / Korean keeps its text with the chunk's times instead.
+* **No aligner weights.** Checked before any work (:func:`aligner_missing`):
+  :class:`RecordingUnavailable` with code ``aligner_missing`` naming
+  ``qwen3-aligner``, never the offline-cache error upstream would raise after
+  the first chunk under ``HF_HUB_OFFLINE`` (TASK-182.09).
 * **Cancel.** Checked on every upstream ``chunk_completed`` progress event:
   :class:`Cancelled` at the next chunk boundary; during the speaker step,
   between two pyannote batches (its ``hook``).
@@ -60,6 +64,7 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 SAMPLE_RATE = 16_000
@@ -95,8 +100,13 @@ NOTE_NO_SPEECH = "no_speech"  # nothing was said, so pyannote never ran
 
 
 # Why a recording is unavailable (``RecordingUnavailable.code``): a stable code the
-# endpoint passes on as the 422's ``reason``. TASK-182.09 adds the missing aligner.
+# endpoint passes on as the 422's ``reason``.
 UNAVAILABLE_LANGUAGE = "language"
+# The timestamp aligner's weights are not on this Mac (TASK-182.09). Checked
+# before any work: engines run with HF_HUB_OFFLINE=1, so loading it would
+# otherwise fail as an offline-cache error after the first chunk (a 500).
+UNAVAILABLE_ALIGNER = "aligner_missing"
+ALIGNER_MODEL_ID = "qwen3-aligner"  # its registry id, what `mynah models` calls it
 
 
 class RecordingUnavailable(Exception):
@@ -291,6 +301,34 @@ def _tokenizer_missing(text: str, language: str) -> bool:
     except (RuntimeError, ImportError):
         return True
     return False
+
+
+def aligner_missing(aligner: Any) -> str:
+    """Why the forced aligner behind ``aligner`` cannot load on this Mac, or "".
+
+    Looks where upstream will: a local directory needs its config.json; a repo
+    id Mynah manages (the registry's ``qwen3-aligner``) must be in the HF cache
+    under the same rule `mynah models list` uses for ``present``, so the engine
+    and the app agree on whether it is there. Never touches the network."""
+    if getattr(aligner, "_backend", None) is not None:
+        return ""  # already loaded: the weights are in memory
+    model_path = getattr(aligner, "model_path", None)
+    if not model_path:
+        return ""  # not upstream's ForcedAligner (a test double): nothing to look at
+    model_path = str(model_path)
+    local = Path(model_path).expanduser()
+    if local.exists():
+        return "" if (local / "config.json").exists() else f"{local} has no config.json"
+    from . import paths
+    from .models import registry, status
+
+    spec = next((m for m in registry.all_models() if m.hf_repo == model_path), None)
+    if spec is None:
+        return ""  # a repo Mynah does not manage: left to upstream
+    hf = paths.default_hf_home()
+    if status(spec, hf).present:
+        return ""
+    return f"{spec.hf_repo} is not in {hf / 'hub'}"
 
 
 # --------------------------------------------------------------------------- re-projection
@@ -559,6 +597,18 @@ class RecordingPipeline:
         return cls(Session(model, dtype=dt),
                    ForcedAligner(model_path=aligner_model, dtype=dt, backend="mlx"))
 
+    def require_aligner(self) -> None:
+        """Raise RecordingUnavailable (``UNAVAILABLE_ALIGNER``) when the aligner's
+        weights are not on disk. Cheap (a cache-directory look), so the endpoint
+        calls it again before a job waits its turn."""
+        missing = aligner_missing(self.aligner)
+        if missing:
+            raise RecordingUnavailable(
+                None, missing, code=UNAVAILABLE_ALIGNER,
+                message=(f"Recordings need the timestamp aligner ({ALIGNER_MODEL_ID}), "
+                         "which isn't downloaded on this Mac. Download it in Models, "
+                         f"or run `mynah models download {ALIGNER_MODEL_ID}`."))
+
     def run(self, audio: Any, *, language: Optional[str] = None,
             min_speakers: int = 1, max_speakers: int = 8,
             cancel: Optional[threading.Event] = None,
@@ -567,9 +617,11 @@ class RecordingPipeline:
         """Transcribe ``audio`` (a path, or a 16 kHz mono float32 array).
 
         Raises ValueError (bad speaker counts, before any work), Cancelled,
-        RecordingUnavailable. A missing speaker model is never an error.
+        RecordingUnavailable (also before any work when the aligner's weights
+        are missing). A missing speaker model is never an error.
         """
         config = speaker_config(min_speakers, max_speakers)
+        self.require_aligner()
         watch_speakers = cancel is not None  # pyannote gets a cancel hook only then
         cancel = cancel or threading.Event()
         if cancel.is_set():

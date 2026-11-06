@@ -122,7 +122,8 @@ REGISTRY: list[ModelSpec] = [
         # (the 07-19 wizard false-100% bug). Estimated slightly high for margin.
         approx_bytes=int(1.7 * GB),
         quant="fp16",
-        notes="Forced aligner — only needed for word timestamps / SRT/VTT.",
+        notes="Forced aligner — word timestamps. Required with the meeting "
+              "instance: every recording asks for timestamps (TASK-182.09).",
         license=APACHE2, license_url=APACHE2_URL, attribution=QWEN_CREDIT,
     ),
     ModelSpec(
@@ -192,3 +193,44 @@ def is_selectable(spec: ModelSpec) -> bool:
 
 
 DEFAULT_DICTATION_MODEL = "qwen3-asr-0.6b"
+
+ALIGNER_MODEL = "qwen3-aligner"
+
+# Models an enabled role needs besides the one its instance runs (TASK-182.09,
+# SPEC 7 Q3): recordings are served by the meeting engine and every one asks
+# for timestamps, so the aligner comes with Accurate. Its weights (Apache-2.0)
+# arrive from the mirror like any model; they are never put in the .pkg, and
+# neither is the GPL-3.0 [aligner] extra (DECISIONS §14).
+#
+# A companion is NEEDED, not `required`: in `models list --json`, `required`
+# keeps meaning "an enabled engine runs this model", the set every shipped app
+# gates the service start on (including the restart after an in-place backend
+# update). A companion counted there would leave an Accurate user's updated
+# backend never restarted, for a model only recordings use. The app learns
+# about companions from `needed_by` / `companion_of` instead.
+COMPANIONS: dict[str, tuple[str, ...]] = {"meeting": (ALIGNER_MODEL,)}
+
+
+def companion_of(model_id: str) -> str | None:
+    """The role whose engine needs ``model_id`` besides its own model, or None.
+    Static: says what comes with a role before that role is enabled."""
+    for role, ids in COMPANIONS.items():
+        if model_id in ids:
+            return role
+    return None
+
+
+def needed_models(instances) -> dict[str, str]:
+    """Model id -> role of the enabled instance that needs it, for ``instances``
+    (pass ``cfg.enabled_instances()``). Each instance's own model comes first,
+    then the companions of its role. The one rule behind `needed_by` in
+    `models list --json`, the default `models download` set, the `models remove`
+    guard and doctor's disk sizing, so they cannot disagree. `required` is the
+    subset an instance runs itself (see COMPANIONS)."""
+    out: dict[str, str] = {}
+    for inst in instances:
+        out.setdefault(inst.model, inst.role)
+    for inst in instances:
+        for model_id in COMPANIONS.get(inst.role, ()):
+            out.setdefault(model_id, inst.role)
+    return out
