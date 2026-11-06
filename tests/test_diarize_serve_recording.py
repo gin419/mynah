@@ -434,3 +434,25 @@ def test_a_connected_client_is_never_cancelled_by_the_watch(monkeypatch):
 
     job, req = asyncio.run(go())
     assert req.polls > 3 and not job.cancel.is_set()
+
+
+def test_a_waiting_handler_that_is_itself_cancelled_never_leaves_the_lock_held():
+    async def go():
+        lock = asyncio.Lock()
+        ds.STATE["lock"] = lock
+        await lock.acquire()  # someone else is running
+        job = ds._Job("w")
+        waiter = asyncio.create_task(ds._wait_turn(job))
+        await asyncio.sleep(0.01)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        lock.release()
+        await asyncio.sleep(0.01)
+        return lock.locked()
+
+    saved = ds.STATE["lock"]
+    try:
+        assert asyncio.run(go()) is False
+    finally:
+        ds.STATE["lock"] = saved
