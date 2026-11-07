@@ -152,7 +152,8 @@ def test_main_stores_the_key_stripped(no_serving):
 
 # ------------------------------------------------------- AC 3: all three engines
 def test_an_empty_key_set_is_a_closed_door_on_all_three_engines(monkeypatch):
-    """The ASR engine (upstream mlx_qwen3_asr app, which _engine_serve runs), the
+    """The ASR engine (_engine_serve._build_app, the app the supervisor serves:
+    upstream's mlx_qwen3_asr app plus Mynah's routes and lifespan), the
     meeting engine (diarize_serve) and the FireRed engine (_fire_serve) all refuse
     every keyed route on an empty key set, while all keep /health open. Status
     codes differ by design (upstream answers 401 without a header and 403 for a
@@ -160,11 +161,19 @@ def test_an_empty_key_set_is_a_closed_door_on_all_three_engines(monkeypatch):
     is the one that matters: nobody gets in."""
     import asyncio
 
-    from mlx_qwen3_asr.server import ServerConfig, create_app as asr_app
+    from mlx_qwen3_asr.server import ServerConfig
 
+    import mynah._engine_serve as es
     import mynah.diarize_serve as ds
+    import mynah.silence_guard as sg
 
-    asr = TestClient(asr_app(ServerConfig(api_keys=[])))  # no lifespan: no model
+    # The served app, not bare upstream: a later change to _build_app that adds a
+    # route or middleware in front of upstream's _check_auth is caught here.
+    # silence_guard.install patches upstream's pipeline process-wide; it has no
+    # say in auth, so it is stubbed out rather than left installed for later tests.
+    monkeypatch.setattr(sg, "install", lambda: None)
+    asr = TestClient(es._build_app(ServerConfig(api_keys=[])))  # no lifespan: no model
+    assert asr.get("/mynah/env").status_code == 200  # it is Mynah's app
 
     monkeypatch.setitem(ds.STATE, "api_keys", set())
     monkeypatch.setitem(ds.STATE, "session", _NeverCalled())
