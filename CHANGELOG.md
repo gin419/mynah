@@ -5,6 +5,12 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Security
+- The Accurate (meeting) engine now rejects every request (401) when it has no
+  API key, the same closed door as the dictation engine; it used to read an empty
+  key set as "no auth". Unreachable in practice, since the engine already refuses
+  to start without a key; this is the second lock (TASK-068).
+
 ## [0.3.4] - 2026-11-06
 
 Recordings (TASK-182). The Accurate (meeting) engine can now transcribe a whole

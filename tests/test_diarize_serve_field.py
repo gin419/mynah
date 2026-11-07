@@ -4,6 +4,10 @@ Mynah.app sends `diarize=false` for dictation clips routed to the 1.7B (and
 Sharpen): plain accurate ASR, no pyannote, no 〔发言人N〕 labels landing at the
 cursor. Clients that omit the field (MacWhisper) must keep the labeled
 behavior byte-for-byte. Stubs STATE["session"] so no model loads.
+
+The app is driven through TestClient without main(), so main() never installs a
+key: the `client` fixture installs one and sends it on every request, because an
+empty key set rejects everything (TASK-068).
 """
 import asyncio
 
@@ -33,17 +37,26 @@ class _FakeSession:
         return _FakeResult(diarized=kwargs.get("diarize", False))
 
 
+KEY = "test-diarize-key"
+
+
 @pytest.fixture()
-def client(monkeypatch):
+def api_key(monkeypatch):
+    """What main() would install from --api-key."""
+    monkeypatch.setitem(ds.STATE, "api_keys", {KEY})
+    return KEY
+
+
+@pytest.fixture()
+def client(monkeypatch, api_key):
     fake = _FakeSession()
     monkeypatch.setitem(ds.STATE, "session", fake)
     monkeypatch.setitem(ds.STATE, "lock", asyncio.Lock())
-    monkeypatch.setitem(ds.STATE, "api_keys", set())
     # Bypass the real lifespan (it loads the 1.7B); routes are module-level.
     app = ds.app
     saved = app.router.lifespan_context
     app.router.lifespan_context = None
-    yield TestClient(app), fake
+    yield TestClient(app, headers={"Authorization": f"Bearer {api_key}"}), fake
     app.router.lifespan_context = saved
 
 
