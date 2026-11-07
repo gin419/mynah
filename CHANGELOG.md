@@ -10,6 +10,10 @@ All notable changes to Mynah are documented here. Format loosely follows
   API key, the same closed door as the dictation engine; it used to read an empty
   key set as "no auth". Unreachable in practice, since the engine already refuses
   to start without a key; this is the second lock (TASK-068).
+- The FireRed engine closes the same door: no API key now means every request
+  gets 401, not "no auth", and a key padded with spaces is stored trimmed so it
+  still matches. All three engines now refuse everyone on an empty key set, and
+  the FireRed engine still refuses to start without a key (TASK-189).
 
 ## [0.3.4] - 2026-11-06
 

@@ -345,10 +345,18 @@ def create_app(service_factory: Callable[[], FireService], *, api_keys: set[str]
     _add_env_route(app)
 
     def check_auth(authorization: str | None) -> None:
-        if not api_keys:
-            return
+        """Every route but /health and /mynah/env needs a key from `api_keys`.
+
+        An empty key set is a closed door: it rejects every request, the same as
+        the ASR and meeting engines (TASK-189, after TASK-068). It used to read
+        as "auth disabled", so a FireRed engine that ever ran without a key would
+        have served anyone who reached the port. main() refuses to start keyless;
+        this is the second lock, for any path that builds the app without going
+        through main(). A blank token never matches, even if a blank key ever got
+        into the set.
+        """
         tok = (authorization or "").removeprefix("Bearer ").strip()
-        if tok not in api_keys:
+        if not api_keys or not tok or tok not in api_keys:
             raise HTTPException(status_code=401, detail="invalid api key")
 
     @app.get("/health")
@@ -410,8 +418,8 @@ def create_app(service_factory: Callable[[], FireService], *, api_keys: set[str]
 
 
 _NO_KEY_ERROR = (
-    "refusing to start without an --api-key (an empty key set rejects or exposes "
-    "every request; see mynah._engine_serve). Fix [server].api_key in "
+    "refusing to start without an --api-key (an empty key set rejects every "
+    "request while /health stays green; see mynah._engine_serve). Fix [server].api_key in "
     "~/.mynah/config.toml (or run `mynah rotate-key`) and restart."
 )
 
@@ -429,8 +437,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fallback", choices=FALLBACK_TARGETS, default=FALLBACK_NAME)
     p.add_argument("--fallback-url", default="")  # meeting instance, for qwen3-asr-1.7b
     args = p.parse_args(argv)
+    # The first lock: a keyless FireRed engine dies loudly instead of starting
+    # and refusing 100% of its traffic (check_auth is the second lock, TASK-189).
     if not args.api_key.strip():
         raise SystemExit(f"mynah._fire_serve: {_NO_KEY_ERROR}")
+    # Stored stripped, because check_auth strips the token it compares: a key
+    # padded with whitespace would otherwise never match, and every request
+    # would get 401 while /health stays green (the 08-18 shape again).
+    api_key = args.api_key.strip()
 
     runtime = args.runtime
     name = PRIMARY_NAME_MLX if runtime == "mlx" else PRIMARY_NAME
@@ -449,13 +463,13 @@ def main(argv: list[str] | None = None) -> int:
             tidy_fn = lambda t: tidy_mod.tidy(t, terms)  # noqa: E731
         fwd = None
         if args.fallback == FALLBACK_NAME_17B and args.fallback_url:
-            fwd = build_meeting_forward(args.fallback_url, args.api_key)
+            fwd = build_meeting_forward(args.fallback_url, api_key)
         return FireService(engine, build_qwen_fallback, primary_name=name, tidy=tidy_fn,
                            fallback=args.fallback, forward=fwd)
 
     import uvicorn
     threading.Thread(target=_watch_parent, daemon=True).start()
-    app = create_app(factory, api_keys={args.api_key}, model_name=name)
+    app = create_app(factory, api_keys={api_key}, model_name=name)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0
 
