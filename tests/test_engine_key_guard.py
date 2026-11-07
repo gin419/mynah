@@ -7,8 +7,10 @@ is required") never ran. The result was a process that bound its port, answered
 health checks, and rejected 100% of traffic: "started successfully" by every
 signal the supervisor could see, unusable by every signal that mattered.
 
-`diarize_serve` had the mirror-image bug: its `_check_auth` treats an empty key
-set as "auth disabled", so a keyless meeting engine served everyone.
+`diarize_serve` had the mirror-image bug: its `_check_auth` treated an empty key
+set as "auth disabled", so a keyless meeting engine served everyone. Since
+TASK-068 an empty set rejects everyone there too (test_diarize_serve_auth.py);
+the guard in main() stays the first lock.
 
 Both `main()`s now fail fast, BEFORE the heavy MLX imports — which is also why
 these tests run in milliseconds and need no model weights.
@@ -47,8 +49,9 @@ def test_diarize_serve_refuses_an_empty_key(key):
 
 
 def test_diarize_serve_never_leaves_an_empty_key_set():
-    """`_check_auth` returns early on an empty key set (= no auth at all), so the
-    guard is what keeps the meeting endpoint from serving anonymously."""
+    """main() never starts with an empty key set. (`_check_auth` would now refuse
+    every request on one anyway, TASK-068 — but an engine that starts and
+    refuses everything is its own outage, so main() must still die first.)"""
     from mynah import diarize_serve
 
     with pytest.raises(SystemExit):
