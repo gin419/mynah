@@ -148,10 +148,18 @@ def _to_subtitles(segs: list, fmt: str) -> str:
 
 
 def _check_auth(authorization: str | None) -> None:
-    if not STATE["api_keys"]:
-        return
+    """Every route but /health needs a key from STATE["api_keys"].
+
+    An empty key set is a closed door: it rejects every request, the same as the
+    ASR engine (TASK-068). It used to read as "auth disabled", so a meeting
+    engine that ever ran without a key would have served anyone who reached the
+    port. main() refuses to start keyless; this is the second lock, for any path
+    that builds the app without going through main(). A blank token never
+    matches, even if a blank key ever got into the set.
+    """
+    keys = STATE["api_keys"]
     tok = (authorization or "").removeprefix("Bearer ").strip()
-    if tok not in STATE["api_keys"]:
+    if not keys or not tok or tok not in keys:
         raise HTTPException(status_code=401, detail="invalid api key")
 
 
@@ -613,7 +621,7 @@ async def cancel_recording(request_id: str, request: Request):
 _NO_KEY_ERROR = (
     "refusing to start without an --api-key.\n"
     "An engine with an empty key set does not mean 'auth disabled' — it rejects\n"
-    "EVERY request (401 without a header, 403 with any key) while still binding\n"
+    "EVERY request (401, with or without a key) while still binding\n"
     "its port and answering health checks, so its supervisor sees a 'started'\n"
     "engine that is 100% unusable. That is exactly how 2026-08-18 stayed broken\n"
     "for 39 hours. Fix [server].api_key in ~/.mynah/config.toml (or run\n"
@@ -630,10 +638,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dtype", default="float16")
     args = p.parse_args(argv)
 
-    # Same class of defect as _engine_serve, with the failure mode INVERTED and
-    # therefore worse: `_check_auth` returns early on an empty key set, so a
-    # keyless meeting engine served every request to anyone who could reach the
-    # port. Either way an empty key is never what the operator meant.
+    # Same class of defect as _engine_serve, with the failure mode once INVERTED
+    # and therefore worse: `_check_auth` used to return early on an empty key
+    # set, so a keyless meeting engine served every request to anyone who could
+    # reach the port. `_check_auth` now rejects everyone on an empty set (the
+    # second lock, TASK-068); this check stays the first one, so a keyless engine
+    # dies loudly instead of starting and refusing 100% of its traffic.
     if not args.api_key.strip():
         raise SystemExit(f"mynah.diarize_serve: {_NO_KEY_ERROR}")
 

@@ -59,7 +59,9 @@ def server(monkeypatch):
     where runs records the keyword arguments of every pipeline run."""
     monkeypatch.setenv("MYNAH_SILENCE_GUARD", "0")
     monkeypatch.setitem(ds.STATE, "lock", asyncio.Lock())
-    monkeypatch.setitem(ds.STATE, "api_keys", set())
+    # No main() here, so install the key it would have (an empty key set
+    # rejects every request, TASK-068); the client sends it by default.
+    monkeypatch.setitem(ds.STATE, "api_keys", {"server-key"})
     monkeypatch.setitem(ds.STATE, "jobs", {})
     monkeypatch.setitem(ds.STATE, "session", DictationSession())
     monkeypatch.setitem(ds.STATE, "recording", None)
@@ -90,7 +92,7 @@ def server(monkeypatch):
         ds.STATE["recording"] = pipe
         return eng, pya, runs
 
-    with TestClient(ds.app) as client:
+    with TestClient(ds.app, headers={"Authorization": "Bearer server-key"}) as client:
         yield client, build
 
 
@@ -462,6 +464,7 @@ def test_cancelling_an_unknown_request_is_a_typed_404(server):
 def test_the_cancel_route_needs_the_api_key(server, monkeypatch):
     client, _ = server
     monkeypatch.setitem(ds.STATE, "api_keys", {"k"})
+    del client.headers["Authorization"]  # the fixture's default key
     assert client.post("/v1/recordings/x/cancel").status_code == 401
     assert client.post("/v1/recordings/x/cancel",
                        headers={"Authorization": "Bearer k"}).status_code == 404
