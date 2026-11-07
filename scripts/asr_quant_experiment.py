@@ -18,14 +18,15 @@ the bundled one, run isolated so nothing is imported from the clip folder:
 
     PY="/usr/local/mynah/python/bin/python3 -I"
 
-1) Convert (once; ~5.6 GB for all six quantized variants):
+1) Convert (once; ~6.9 GB for all six quantized variants):
 
     $PY scripts/asr_quant_experiment.py convert            # all models, q8 q4 q4dec
 
 2) Benchmark a folder of clips (wav/m4a/mp3/flac/... - anything ffmpeg reads):
 
     $PY scripts/asr_quant_experiment.py bench --clips ~/clips --out ~/asr-quant-results \
-        [--refs ~/clips-refs] [--drafts ~/clips-refs] [--quiet CLIPSTEM ...] [--repeat 2]
+        [--refs ~/clips-refs] [--drafts ~/clips-refs] [--quiet CLIPSTEM ...] [--repeat 2] \
+        [--fp16-activations]
 
    * Every variant runs in its own fresh subprocess, one model at a time, so
      RSS / Metal peaks are clean. Each model is warmed on the main thread with
@@ -38,6 +39,8 @@ the bundled one, run isolated so nothing is imported from the clip folder:
      <clipstem>.txt per clip, for hand correction into a ground-truth set.
      Existing files are NEVER overwritten, so corrected refs are safe; the
      drafts dir can therefore be the same dir you later pass to --refs.
+   * --fp16-activations: research patch that keeps the decoder in fp16 (see
+     patch_fp16_activations); text was identical on every Phase A clip.
    * --quiet STEM (repeatable) adds a copy of that clip scaled to peak
      --quiet-peak (default 0.04), named "<stem>@quiet", same reference.
 
