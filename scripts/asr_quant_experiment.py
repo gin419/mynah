@@ -326,6 +326,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
               flush=True)
         cmd = [sys.executable, "-I", __file__, "_bench", v, str(variant_path(v, args.weights)),
                str(args.clips), str(res), "--repeat", str(args.repeat), "--quiet-peak", str(args.quiet_peak)]
+        if args.fp16_activations:
+            cmd.append("--fp16-activations")
         for q in args.quiet:
             cmd += ["--quiet", q]
         env = dict(os.environ, HF_HUB_OFFLINE="1")
@@ -369,6 +371,8 @@ def worker_bench(args: argparse.Namespace) -> int:
     rss_before = rss_now()
 
     t0 = time.perf_counter()
+    if args.fp16_activations:
+        patch_fp16_activations(mx.float16)
     session = Session(args.path, dtype=mx.float16)
     mx.eval(session.model.parameters())
     load_s = time.perf_counter() - t0
@@ -397,6 +401,7 @@ def worker_bench(args: argparse.Namespace) -> int:
                       "stable": len(set(texts)) == 1})
     out = {
         "variant": args.variant, "path": args.path, "mlx_qwen3_asr": __version__,
+        "fp16_activations": bool(args.fp16_activations),
         "mlx": mx.__version__, "load_s": load_s, "first_call_s": first_call_s,
         "rss_before_load": rss_before, "rss_after_load": rss_after_load, "peak_rss": peak_rss(),
         "metal_active_after_load": metal_after_load, "metal_peak_load": metal_peak_load,
@@ -405,6 +410,31 @@ def worker_bench(args: argparse.Namespace) -> int:
     }
     Path(args.res).write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n")
     return 0
+
+
+def patch_fp16_activations(dtype) -> None:
+    """Research-only monkeypatch (this process only; site-packages untouched).
+
+    In mlx-qwen3-asr 0.3.5 the audio encoder returns float32 even when the model
+    runs in fp16: its sinusoidal position table is a private float32 attribute
+    that the load-time dtype cast skips, and adding it promotes the stream.
+    The prefill then runs in float32, the KV cache is allocated float32, and every
+    decode step stays float32, so each unquantized fp16 Linear upcasts its whole
+    weight matrix on every token. Casting the encoder output back to the model
+    dtype keeps the decoder in fp16. Quantized layers are hit far less, because
+    quantized_matmul reads packed weights whatever the activation dtype.
+    """
+    from mlx_qwen3_asr.encoder import AudioEncoder
+
+    orig = AudioEncoder.__call__
+
+    def call(self, *a, **k):
+        out = orig(self, *a, **k)
+        if isinstance(out, tuple):
+            return (out[0].astype(dtype),) + tuple(out[1:])
+        return out.astype(dtype)
+
+    AudioEncoder.__call__ = call
 
 
 def write_drafts(out: Path, drafts: Path, variant: str) -> None:
@@ -554,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--repeat", type=int, default=1)
         p.add_argument("--quiet", action="append", default=[])
         p.add_argument("--quiet-peak", type=float, default=0.04)
+        p.add_argument("--fp16-activations", action="store_true")
         return worker_bench(p.parse_args(argv[1:]))
 
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -575,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--quiet", action="append", default=[], metavar="CLIPSTEM")
     b.add_argument("--quiet-peak", type=float, default=0.04)
     b.add_argument("--repeat", type=int, default=1, help="timing repeats per clip (median)")
+    b.add_argument("--fp16-activations", action="store_true",
+                   help="research patch: cast the audio encoder output to fp16 (see patch_fp16_activations)")
     b.add_argument("--force", action="store_true", help="rerun variants that already have results")
     r = sub.add_parser("report", help="re-render tables from saved results")
     r.add_argument("--out", type=Path, required=True)
