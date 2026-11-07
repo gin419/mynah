@@ -161,21 +161,36 @@ def peak_rss() -> int:
     return int(r if sys.platform == "darwin" else r * 1024)
 
 
-def list_clips(clips: Path) -> list[Path]:
+def list_clips(clips: Path, quiet: bool = False) -> list[Path]:
+    """Audio files in `clips`, sorted; byte-identical duplicates are skipped (first name wins)."""
+    import hashlib
+
     files = sorted(p for p in clips.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXT)
     if not files:
         raise SystemExit(f"no audio files in {clips}")
-    return files
+    seen: dict[str, Path] = {}
+    out = []
+    for p in files:
+        h = hashlib.sha1(p.read_bytes()).hexdigest()
+        if h in seen:
+            if not quiet:
+                print(f"  skipping {p.name}: identical to {seen[h].name}", flush=True)
+            continue
+        seen[h] = p
+        out.append(p)
+    return out
 
 
 # --------------------------------------------------------------------------- text metric
 _CJK = r"㐀-䶿一-鿿豈-﫿\U00020000-\U0002a6df"
 _TOKEN = re.compile(rf"[{_CJK}]|[a-z0-9']+")
+_ANNOTATION = re.compile(r"\[[^\]]*\]|<[^>]*>")
 
 
 def tokens(text: str) -> list[str]:
     """CJK chars + lower-cased Latin/digit words; punctuation, case and spaces ignored."""
     t = unicodedata.normalize("NFKC", text or "").lower().replace("’", "'")
+    t = _ANNOTATION.sub(" ", t)  # reference-set markers such as ASCEND's [UNK]
     toks = _TOKEN.findall(t)
     return [x for x in (tok.strip("'") for tok in toks) if x]
 
@@ -345,7 +360,7 @@ def worker_bench(args: argparse.Namespace) -> int:
     from mlx_qwen3_asr.audio import load_audio_np
 
     items = []
-    for p in list_clips(Path(args.clips)):
+    for p in list_clips(Path(args.clips), quiet=True):
         x = load_audio_np(str(p)).astype(np.float32)
         items.append((p.stem, x))
         if p.stem in args.quiet:
