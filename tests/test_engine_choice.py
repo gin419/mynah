@@ -163,13 +163,13 @@ def test_odd_input_does_not_crash():
     assert svc.transcribe(np.array([np.nan] * 100, np.float32))[1] == PRIMARY_NAME
 
 
-def test_http_surface_with_fakes():
+def test_http_surface_with_fakes(fire_key):
     from starlette.testclient import TestClient
     from mynah._fire_serve import create_app
 
     svc = FireService(Spy("你好 world"), None, log=lambda m: None)
-    app = create_app(lambda: svc, api_keys={"k"}, loader=lambda p: _tone(0.3))
-    hdr = {"Authorization": "Bearer k"}
+    app = create_app(lambda: svc, api_keys={fire_key}, loader=lambda p: _tone(0.3))
+    hdr = {"Authorization": f"Bearer {fire_key}"}
     with TestClient(app) as c:
         assert c.get("/v1/models").status_code == 401
         assert c.get("/v1/models", headers=hdr).status_code == 200
@@ -184,16 +184,16 @@ def test_http_surface_with_fakes():
                       files={"file": ("a.wav", b"")}).status_code == 400
 
 
-def test_http_undecodable_audio_is_400_not_a_crash():
+def test_http_undecodable_audio_is_400_not_a_crash(fire_key):
     from starlette.testclient import TestClient
     from mynah._fire_serve import create_app
 
     def bad(_p):
         raise RuntimeError("ffmpeg failed")
 
-    app = create_app(lambda: FireService(Spy("x"), None), api_keys={"k"}, loader=bad)
+    app = create_app(lambda: FireService(Spy("x"), None), api_keys={fire_key}, loader=bad)
     with TestClient(app) as c:
-        r = c.post("/v1/audio/transcriptions", headers={"Authorization": "Bearer k"},
+        r = c.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {fire_key}"},
                    files={"file": ("a.bin", b"garbage")})
         assert r.status_code == 400
         assert c.get("/health").status_code == 200  # still alive

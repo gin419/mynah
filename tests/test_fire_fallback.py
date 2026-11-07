@@ -107,24 +107,24 @@ def test_unknown_target_rejected():
         FireService(Spy(""), None, fallback="gpt")
 
 
-def test_http_off_exception_is_502_not_a_crash():
+def test_http_off_exception_is_502_not_a_crash(fire_key):
     from fastapi.testclient import TestClient
 
-    app = create_app(lambda: svc(Spy(raises=True), "off"), api_keys={"k"}, loader=lambda p: tone())
+    app = create_app(lambda: svc(Spy(raises=True), "off"), api_keys={fire_key}, loader=lambda p: tone())
     with TestClient(app) as c:
-        r = c.post("/v1/audio/transcriptions", headers={"Authorization": "Bearer k"},
+        r = c.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {fire_key}"},
                    files={"file": ("a.wav", b"RIFFxxxx", "audio/wav")})
         assert r.status_code == 502
         assert c.get("/health").status_code == 200  # process still up
 
 
-def test_http_engine_field_says_who_answered():
+def test_http_engine_field_says_who_answered(fire_key):
     from fastapi.testclient import TestClient
 
     app = create_app(lambda: svc(Spy(""), FALLBACK_NAME_17B, forward=Spy("meeting says")),
-                     api_keys={"k"}, loader=lambda p: tone())
+                     api_keys={fire_key}, loader=lambda p: tone())
     with TestClient(app) as c:
-        r = c.post("/v1/audio/transcriptions", headers={"Authorization": "Bearer k"},
+        r = c.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {fire_key}"},
                    files={"file": ("a.wav", b"RIFFxxxx", "audio/wav")})
         assert r.json() == {"text": "meeting says", "engine": FALLBACK_NAME_17B}
 

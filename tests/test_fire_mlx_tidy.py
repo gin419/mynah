@@ -138,7 +138,7 @@ def test_tidy_off_leaves_text():
     assert svc.transcribe(_tone(0.3))[0] == "RAW TEXT"
 
 
-def test_mlx_runs_on_one_thread_for_build_and_inference():
+def test_mlx_runs_on_one_thread_for_build_and_inference(fire_key):
     """MLX binds GPU streams per thread: the factory and every call must share one."""
     import threading
     from fastapi.testclient import TestClient
@@ -156,13 +156,13 @@ def test_mlx_runs_on_one_thread_for_build_and_inference():
         seen["build"] = threading.get_ident()
         return FireService(Eng(), None, log=lambda m: None, primary_name=PRIMARY_NAME_MLX)
 
-    app = create_app(factory, api_keys={"k"}, model_name=PRIMARY_NAME_MLX,
+    app = create_app(factory, api_keys={fire_key}, model_name=PRIMARY_NAME_MLX,
                      loader=lambda p: _tone(0.3))
     with TestClient(app) as c:
-        r = c.post("/v1/audio/transcriptions", headers={"Authorization": "Bearer k"},
+        r = c.post("/v1/audio/transcriptions", headers={"Authorization": f"Bearer {fire_key}"},
                    files={"file": ("a.wav", b"RIFFxxxx", "audio/wav")})
         assert r.status_code == 200 and r.json()["engine"] == PRIMARY_NAME_MLX
-        m = c.get("/v1/models", headers={"Authorization": "Bearer k"}).json()
+        m = c.get("/v1/models", headers={"Authorization": f"Bearer {fire_key}"}).json()
         assert m["data"][0]["id"] == PRIMARY_NAME_MLX
     assert seen["build"] == seen["call"]
 
