@@ -138,6 +138,32 @@ def test_main_still_refuses_to_start_without_a_key(monkeypatch, argv):
     assert ds.STATE["api_keys"] == set()
 
 
+def test_main_stores_the_key_stripped_so_a_padded_key_still_matches(monkeypatch, engine):
+    """_check_auth strips the token it compares, so main() must store the key
+    stripped too: a padded `--api-key " k "` used to install {" k "}, which no
+    request could ever match (401 to everything while /health stays green)."""
+    import sys
+    import types
+
+    client, _ = engine
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=lambda *a, **k: None))
+    monkeypatch.setattr(ds, "_watch_parent", lambda: None)
+    monkeypatch.setitem(ds.STATE, "api_keys", set())
+    monkeypatch.setitem(ds.STATE, "model", ds.STATE.get("model"))
+    monkeypatch.setitem(ds.STATE, "dtype", ds.STATE.get("dtype"))
+    assert ds.main(["--api-key", "  k  ", "--port", "18997"]) == 0
+    assert ds.STATE["api_keys"] == {"k"}
+    assert client.get("/v1/models", headers={"Authorization": "Bearer k"}).status_code == 200
+    assert client.get("/v1/models", headers={"Authorization": "Bearer  k "}).status_code == 200
+
+
+def test_the_no_key_error_does_not_blame_the_meeting_engine_for_08_18():
+    """The 2026-08-18 outage was the dictation engine (403 to every key); the
+    meeting engine's startup error must not read as if it was the one that broke."""
+    assert "dictation engine" in ds._NO_KEY_ERROR
+    assert "401" in ds._NO_KEY_ERROR
+
+
 # ------------------------------------------------------- AC 4: same door as the ASR engine
 def test_an_empty_key_set_is_a_closed_door_on_both_engines(engine, monkeypatch):
     """The ASR engine (upstream mlx_qwen3_asr app, which _engine_serve runs) and

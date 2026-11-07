@@ -623,9 +623,10 @@ _NO_KEY_ERROR = (
     "An engine with an empty key set does not mean 'auth disabled' — it rejects\n"
     "EVERY request (401, with or without a key) while still binding\n"
     "its port and answering health checks, so its supervisor sees a 'started'\n"
-    "engine that is 100% unusable. That is exactly how 2026-08-18 stayed broken\n"
-    "for 39 hours. Fix [server].api_key in ~/.mynah/config.toml (or run\n"
-    "`mynah rotate-key`) and restart the service."
+    "engine that is 100% unusable. That is how the dictation engine stayed\n"
+    "broken for 39 hours on 2026-08-18 (it answered 403 to every key); this\n"
+    "engine would fail the same way. Fix [server].api_key in ~/.mynah/config.toml\n"
+    "(or run `mynah rotate-key`) and restart the service."
 )
 
 
@@ -649,7 +650,10 @@ def main(argv: list[str] | None = None) -> int:
 
     STATE["model"] = args.model
     STATE["dtype"] = args.dtype
-    STATE["api_keys"] = {args.api_key}
+    # Stored stripped, because _check_auth strips the token it compares: a key
+    # padded with whitespace would otherwise never match, and every request
+    # would get 401 while /health stays green (the 08-18 shape again).
+    STATE["api_keys"] = {args.api_key.strip()}
 
     import uvicorn
     threading.Thread(target=_watch_parent, daemon=True).start()
