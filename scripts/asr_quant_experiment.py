@@ -29,7 +29,7 @@ the bundled one, run isolated so nothing is imported from the clip folder:
 
    * Every variant runs in its own fresh subprocess, one model at a time, so
      RSS / Metal peaks are clean. Each model is warmed on the main thread with
-     1 s of audio before timing (MLX per-thread stream gotcha, CLAUDE.md #1).
+     its first clip before timing (MLX per-thread stream gotcha, CLAUDE.md #1).
    * Memory pressure is checked before each variant; the run stops (and keeps
      what it has) if macOS reports CRITICAL pressure.
    * --refs DIR: <clipstem>.txt reference transcripts. Clips with a ref get a
@@ -361,9 +361,10 @@ def worker_bench(args: argparse.Namespace) -> int:
     metal_after_load = mx.get_active_memory()
     metal_peak_load = mx.get_peak_memory()
 
-    # main-thread warmup (also the "first call" number)
+    # Main-thread warmup on the first real clip (1 s of zeros decodes almost no
+    # tokens and left the first timed clips slow). Its time is the "first call".
     t0 = time.perf_counter()
-    session.transcribe(np.zeros(SR, dtype=np.float32))
+    session.transcribe(items[0][1] if items else np.zeros(SR, dtype=np.float32))
     first_call_s = time.perf_counter() - t0
     mx.reset_peak_memory()
 
