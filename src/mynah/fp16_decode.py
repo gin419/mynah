@@ -11,6 +11,8 @@ float32 — each fp16 Linear upcasts its whole weight matrix on every token.
 Measured on a Mac mini M4 16 GB over 50 public clips: casting the encoder
 output back is **3.6x faster for 0.6B and 4.5x for 1.7B**, uses 0.8-1.5 GB less
 memory during inference, and gave **0 text differences** (50 clips x 8 variants).
+Re-measured with this module (47 clips, fresh process each): 0.6B 3.6x, 1.7B 4.0x,
+text byte-identical.
 
 ``install()`` wraps ``mlx_qwen3_asr.encoder.AudioEncoder.__call__`` in place
 (site-packages is untouched): when the encoder hands back float32 features but
@@ -23,8 +25,9 @@ Why this fix point and not casting the position table at load:
   verified (identical text everywhere). The encoder itself keeps running in
   float32 as it always has, so its numerics do not move at all; only the
   hand-off to the decoder changes. Casting ``_pe`` would drop the whole encoder
-  stack to fp16 too — a different, unmeasured numeric path (upstream's own
-  per-layer fp16 clamp shows overflow is a real concern there).
+  stack to fp16 too — a different numeric path that only had a quick 0.6B
+  check, not the 50 x 8 identical-text run (upstream's own per-layer fp16 clamp
+  shows overflow is a real concern there). It was only ~4% faster again.
 * **One choke point covers every caller.** ``transcribe`` (CLI, ``Session``,
   the HTTP server), the speculative draft model, ``streaming`` and the forced
   aligner all call ``model.audio_tower(...)``, i.e. this method. (The aligner
