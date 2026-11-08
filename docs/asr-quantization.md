@@ -2,9 +2,9 @@
 
 Measured 2026-11-08 on a **Mac mini M4, 16 GB** (macOS 26.7.2), which matches the 8–16 GB target Macs. Everything ran locally and nothing left the machine.
 This is research only. The service, the model registry, the mirror and `~/.mynah` were not changed.
-Harness: `scripts/asr_quant_experiment.py`. Raw JSON is outside the repo in `~/.cache/mynah-asr-quant/results-public*/`; every number below is copied from those files.
+Harness: `scripts/asr_quant_experiment.py`. Raw JSON is outside the repo in `~/.cache/mynah-asr-quant/results-*/`; every number below is copied from those files.
 
-**Phase A** (this document) uses public clips that come with reference transcripts. **Phase B**, on Gin's own recordings, has not been run yet (see the end of this document).
+**Phase A** uses public clips that come with reference transcripts. **Phase B** uses Gin's own Voice Memos (no references; aggregate numbers only, for privacy).
 
 ## Facts (verified)
 
@@ -40,7 +40,7 @@ The 4 clips in the `streaming-zipformer-bilingual` repo are byte-identical to th
 
 **Metric.** Text is NFKC-normalised and lower-cased. Punctuation, spaces and reference markers such as ASCEND's `[UNK]` are dropped. It is then split into tokens: single CJK characters plus Latin/digit words. The token edit rate is therefore CER on Chinese, WER on English and MER on mixed text, computed corpus-level. Against references it is an **error rate**; between variants it is **disagreement, not accuracy**.
 
-## Results
+## Results (Phase A)
 
 ### Size, memory, speed
 
@@ -111,7 +111,7 @@ All 50 clips, including the ones without references. This is not accuracy.
 
 **How big a difference is real.** The set is small: one ASCEND mixed clip of about 20 tokens can move that column by 4 points. Differences of 1–2 points in a single column are noise. The useful signal is in the "clips changed" counts and in *what* changed (next section). For example, 1.7B `q4` reading 7.2% against bf16's 7.7% does not mean 4-bit is more accurate.
 
-## Failure modes seen
+## Failure modes seen (Phase A)
 
 * **Language flip on code-switching (0.6B only).** On `ascend-mix-0606` (reference: "然后…高高三是我最胖的时候because I呃do not go out…"):
   * `0.6b-q8` **translated the Chinese half into English**: "Then, but but but, high high school, at that time, because I, um, do not walk around…". This one clip is the entire 18.6% → 22.3% MER jump.
@@ -138,25 +138,97 @@ All 50 clips, including the ones without references. This is not accuracy.
 * **The shipped-path 1.7B bf16 speed (0.806) is the most pressure-sensitive number.** Its 9.4 GB load peak pushes this 16 GB Mac hard. With the fp16 fix it was 0.178. The FireRed doc measured 0.114 for the same model on a faster Mac.
 * **One model per fresh subprocess**, with `HF_HUB_OFFLINE=1` and memory pressure checked before each variant.
 
-## Recommendation
+## Phase B — owner's recordings
+
+Gin's own Voice Memos, run on the same Mac the same day. **Privacy: this section contains aggregate numbers only.** Clips, transcripts, the drafts for correction and per-clip results stay in `~/.cache/mynah-asr-quant/` (`voicememos/`, `results-voicememos*/`). None of it is in the repo.
+
+**The set.** 41 clips, 34.8 min, 16 kHz mono: whole short memos plus 60 s cuts from longer ones.
+* 2 clips are pure digital silence, kept to check for text invented from silence.
+* 5 are naturally quiet (peaks 0.06–0.08).
+* The speech is mostly Mandarin. bf16 1.7B wrote 7,205 tokens, of which only 55 are English words, spread over 12 clips. So code-switching is light here, much lighter than in ASCEND.
+
+**Method.** All 8 variants, one fresh subprocess each, `--fp16-activations` (Phase A showed it changes no text), 1 pass.
+* Memory pressure was NORMAL before and after every variant.
+* There are **no references**, so everything below is disagreement, not accuracy.
+* The bf16 1.7B output was written as 41 draft `.txt` files for Gin to correct into a ground-truth set.
+* Corpus figures cover the 34 clips where bf16 1.7B wrote ≥ 20 tokens.
+* **"Fragile" clips** are the 4 clips where even the two bf16 models disagree by more than 25%. Every variant diverges on them (token counts vary by up to 3× between variants), so they are reported separately.
+
+| variant | speed | Metal peak, inference | no text (of 39 non-silent) | text from digital silence (2 clips) | vs own bf16: corpus · median clip · clips > 5% | vs 1.7b-bf16: corpus · without fragile clips |
+|---|---|---|---|---|---|---|
+| 0.6b-bf16 | 0.055 | 2.80 GB | 4 | none | – | 12.5% · 7.9% |
+| 0.6b-q8 | 0.034 | 1.24 GB | 4 | none | 1.8% · 0.0% · 2 | 12.5% · 7.8% |
+| 0.6b-q4 | 0.025 | 0.86 GB | 4 | **1 of 2** | 16.4% · 6.2% · 21 | 17.9% · 12.7% |
+| 0.6b-q4dec | 0.027 | 1.63 GB | 4 | **2 of 2** | 12.9% · 6.1% · 19 | 14.6% · 9.9% |
+| 1.7b-bf16 | 0.131 | 5.76 GB | 4 | none | – | – |
+| 1.7b-q8 | 0.078 | 2.69 GB | 4 | none | 2.3% · **0.0%** · 3 | 2.3% · **0.2%** |
+| 1.7b-q4 | 0.054 | 1.68 GB | 3 | none | 9.8% · 4.4% · 16 | 9.8% · 5.9% |
+| 1.7b-q4dec | 0.056 | 2.67 GB | 3 | none | 8.8% · 3.6% · 13 | 8.8% · 4.4% |
+
+**Does it confirm Phase A?** The ranking holds, but the margins are wider on long real recordings.
+
+* **`1.7b-q8` is near-identical, not identical.**
+  * 13 of 39 clips changed, but the median clip is unchanged.
+  * Outside the 4 fragile clips, disagreement is 0.2%: a few isolated tokens in 60–100 s clips.
+  * The English-word list changed in 2 clips.
+
+  It is still the safest variant by a wide margin.
+* **`1.7b-q4` / `q4dec` as a 0.6B replacement: supported on closeness, with one new caveat.**
+  * They sit closer to bf16 1.7B than today's 0.6B bf16 does: median clip 3.6–4.4% vs 6.1%, and 4.4–5.9% vs 7.9% outside the fragile clips.
+  * They are as fast (0.054–0.056 vs 0.055 s/s, both with the fix) and smaller (1.15–1.60 vs 1.88 GB).
+  * `q4dec` was the closer of the two again.
+  * **New caveat:** on one clip where every bf16 and 8-bit model wrote nothing, `1.7b-q4dec` produced 46 English words with only 17 distinct (repetitive invented text), and `1.7b-q4` produced 2 words. On a mostly non-speech clip, `1.7b-q4` added about 9 tokens, mostly Latin.
+
+  Without references, "closer to 1.7B bf16" is the best available proxy for accuracy. Gin's corrected drafts would turn it into CER.
+* **`0.6b-q8` language flip: not reproduced.**
+  * 0 of 39 clips changed script: no clip with ≥ 10 tokens shifted its CJK share by ≥ 30 points.
+  * Its English-word list was identical to 0.6B bf16 on every clip.
+  * Disagreement outside the fragile clips was 1.0%.
+
+  Because code-switching is light in this set, this is a weak test of the Phase A failure, which happened on a dense code-switching clip. It lowers the worry, but does not remove it.
+* **`0.6b-q4` / `q4dec`: confirmed not recommended.**
+  * They dropped most of a passage on 2 long clips (token count down to 29–67% of 0.6B bf16).
+  * They invented a short English word from pure digital silence (1 and 2 of the 2 silent clips).
+  * The shipped `silence_guard` skips digitally silent chunks, so the service would catch that particular case. Near-silence and noise would not be caught.
+
+**Other observations:**
+* **No text from any bf16 model on 4 non-silent clips.** Every bf16 and 8-bit variant also returned nothing on them; only the 1.7B 4-bit cases above wrote text. Whether those clips contain speech has not been checked; it needs a listen.
+* **No loops:** no compression-ratio outlier except the repetitive output described above.
+* **Quiet input.** The naturally quiet clips were transcribed by every variant. Two loud speech clips were also scaled to peak 0.04 (about −27 dB):
+  * text moved by 0–6 tokens (≤ 4%) in every variant, bf16 included;
+  * the quantized variants behaved like their bf16;
+  * there were no empty outputs.
+
+  (The run's own `--quiet` copies happened to be of two no-text clips, so the check was redone on two speech clips; those results are in `results-voicememos-quietcheck/`.)
+* **Speed:** bf16 1.7B with the fix ran at 0.131 here vs 0.178 in Phase A. Longer clips spread the per-call cost.
+
+## Recommendation (after Phase A and Phase B)
 
 1. **First, separately from quantization: fix the float32 decode (fp16-activation finding).** It is the biggest speed win: 3.6–4.5× on today's bf16 models, with no text change on this set and about 1 GB less inference memory. It needs no model swap, no download and no registry change. Proposed as its own task: an in-place patch like `silence_guard`, plus an upstream report.
 2. **`1.7b-q8` looks safe to ship.**
-   * Text was identical to bf16 on all 50 clips (one comma differs).
+   * Phase A: text identical to bf16 on all 50 clips (one comma differs).
+   * Phase B: near-identical on Gin's recordings (median clip unchanged; 0.2% outside the 4 fragile clips).
    * Disk 4.70 → 2.17 GB.
    * Load peak 9.4 → 2.2 GB, inference peak 5.7–7.2 → 2.5–2.7 GB.
    * 1.7× faster even after the fp16 fix.
 
    On a 16 GB Mac this matters most for the meeting engine.
-3. **`1.7b-q4` / `1.7b-q4dec` are a promising candidate for dictation, pending Phase B.**
+3. **`1.7b-q4dec` (preferred over `q4`) is a promising replacement for 0.6B bf16 in dictation. Phase B supports it, with one caveat.**
    * At 1.15–1.60 GB they are **smaller than today's 0.6B bf16 (1.88 GB)**.
    * They are about as fast once both have the fp16 fix (0.068–0.075 vs 0.072).
    * Against references they score better than or equal to 0.6B bf16 on every column except English WER (7.2–7.3% vs 8.5% overall).
-   * Cost: 10–14 clips change against bf16 1.7B, including one lost English term ("always" → "OS").
-
-   If Phase B on Gin's code-switching recordings holds up, "1.7B 4-bit for dictation" could replace "0.6B bf16" outright. `q4dec` (the same layout as mlx-community's "4bit") changed fewer clips than `q4` (10 vs 14) for 0.45 GB more.
-4. **`0.6b-q8`: probably acceptable, but not yet.** It changed only 2 of 50 clips, but one of them was the language flip (it translated Chinese into English), which is exactly the failure that would hurt Gin's use case. Check it on Phase B before shipping.
-5. **`0.6b-q4` / `0.6b-q4dec`: not recommended.** They show measurable degradation on every subset (overall 8.5% → 9.4–10.8%; 18–21 clips changed). And 1.7B 4-bit is a better use of the same disk.
+   * On Gin's recordings it is closer to bf16 1.7B than 0.6B bf16 is (4.4% vs 7.9% outside the fragile clips).
+   * Cost: 10–14 clips change against bf16 1.7B in Phase A, including one lost English term ("always" → "OS").
+   * `q4dec` (the same layout as mlx-community's "4bit") stayed closer than `q4` in both phases, for 0.45 GB more.
+   * **Caveat:** on a clip where every bf16 and 8-bit model wrote nothing, it produced repetitive invented English. Before shipping it, Gin should correct some drafts (for real CER), and a check for non-speech / repetition should sit in front of it, as `silence_guard` does for context hints.
+4. **`0.6b-q8`: acceptable as the low-risk way to shrink 0.6B** (−55% disk, 1.6× faster with the fix).
+   * Phase A: one language flip (it translated Chinese into English) on a dense code-switching clip.
+   * Phase B: 0 flips, the English-word list unchanged on every clip, 1.0% disagreement outside the fragile clips. But Gin's memos are light on code-switching.
+   * Keep an eye on code-switching dictation if it ships.
+5. **`0.6b-q4` / `0.6b-q4dec`: not recommended.**
+   * Phase A: measurable degradation on every subset (overall 8.5% → 9.4–10.8%).
+   * Phase B: passages dropped on long clips, and text invented from digital silence.
+   * 1.7B 4-bit is a better use of the same disk.
 
 ### What a swap would touch (when Gin decides)
 
@@ -174,7 +246,7 @@ All 50 clips, including the ones without references. This is not accuracy.
 * **Existing installs:** the old bf16 cache stays on disk unless it is removed.
 * **The `--dtype float16` engine flag** has no effect on quantized layers, and the unquantized tensors of these checkpoints are already fp16.
 
-## Phase B (prepared, not run)
+## Rerunning on other recordings or with corrected drafts
 
 On Sheffield, or after copying recordings here, using any folder of wav/m4a/etc. files:
 
@@ -187,7 +259,11 @@ $PY scripts/asr_quant_experiment.py bench --clips ~/asr-clips --out ~/asr-quant-
 $PY scripts/asr_quant_experiment.py report --out ~/asr-quant-results --refs ~/asr-clips-refs
 ```
 
-On Sheffield the default HF cache must already hold both Qwen3-ASR models, because the script never downloads. Phase B should put the most weight on the code-switching clips and the 5–6 real quiet clips from the FireRed comparison.
+On Sheffield the default HF cache must already hold both Qwen3-ASR models, because the script never downloads. A rerun should put the most weight on dense code-switching clips and the 5–6 real quiet clips from the FireRed comparison.
+
+For the Voice Memos set: copy the drafts you have corrected (from `~/.cache/mynah-asr-quant/voicememos/drafts/`) into a separate folder, say `voicememos/refs/`, then run
+`$PY scripts/asr_quant_experiment.py report --out ~/.cache/mynah-asr-quant/results-voicememos --refs ~/.cache/mynah-asr-quant/voicememos/refs`.
+Do not point `--refs` at the drafts folder itself: an uncorrected draft scores bf16 1.7B as perfect.
 
 ## Reproduce Phase A
 
