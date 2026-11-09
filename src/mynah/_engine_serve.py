@@ -99,6 +99,39 @@ def _add_env_route(app) -> None:
         }
 
 
+def _trim_bearer(value: bytes) -> bytes:
+    """`Bearer <token>` with the whitespace around the token removed."""
+    value = value.strip()
+    scheme, sep, token = value.partition(b" ")
+    if sep and scheme.lower() == b"bearer":
+        return scheme + b" " + token.strip()
+    return value
+
+
+class _TrimBearer:
+    """Compare the bearer token trimmed, the way the other two engines do.
+
+    Upstream's `_check_auth` takes everything after the first space as the key,
+    so `Bearer  key` (or a key the client read with a stray space) is a 403
+    here while `_fire_serve` and `diarize_serve` strip the token and accept it.
+    The app sends the [server].api_key string as it reads it from config.toml,
+    untrimmed, so a padded key in the file would still have failed dictation
+    alone after config.load() started trimming its side (TASK-192). Pure ASGI:
+    it rewrites only the Authorization header and leaves the rest untouched.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "headers": [
+                (k, _trim_bearer(v) if k == b"authorization" else v)
+                for k, v in scope["headers"]
+            ]}
+        await self.app(scope, receive, send)
+
+
 def _build_app(config):
     from mlx_qwen3_asr.server import create_app
 
@@ -107,6 +140,7 @@ def _build_app(config):
     _silence_guard()  # no context-hint text out of silent chunks (TASK-177)
     app = create_app(config)
     _add_env_route(app)
+    app.add_middleware(_TrimBearer)
     original_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
@@ -152,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
     # here, before the heavy MLX imports, so the failure is instant and loud.
     if not args.api_key.strip():
         raise SystemExit(f"mynah._engine_serve: {_NO_KEY_ERROR}")
+    # Stored trimmed, like _fire_serve and diarize_serve (TASK-192). The
+    # supervisor already passes config.load()'s trimmed key; this covers a
+    # hand-run engine, whose argv never went through config.load().
+    api_key = args.api_key.strip()
 
     from mlx_qwen3_asr.server import ServerConfig
     import uvicorn
@@ -159,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     config = ServerConfig(
         host=args.host,
         port=args.port,
-        api_keys=[args.api_key] if args.api_key else [],
+        api_keys=[api_key],
         model=args.model,
         dtype=args.dtype,
         rate_limit=args.rate_limit,

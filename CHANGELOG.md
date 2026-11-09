@@ -15,6 +15,14 @@ All notable changes to Mynah are documented here. Format loosely follows
   still matches. All three engines now refuse everyone on an empty key set, and
   the FireRed engine still refuses to start without a key (TASK-189).
 
+### Fixed
+- An `api_key` in config.toml with spaces around it now works on every engine.
+  It is trimmed once when the config is read, so the supervisor's health check
+  and all three engines use the same key, and the dictation engine now ignores
+  spaces around the key a client sends, as the other two already did. Before,
+  such a key worked on the FireRed and Accurate engines but was refused by
+  dictation (TASK-192).
+
 ## [0.3.4] - 2026-11-06
 
 Recordings (TASK-182). The Accurate (meeting) engine can now transcribe a whole
