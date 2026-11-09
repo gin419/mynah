@@ -22,6 +22,11 @@ All notable changes to Mynah are documented here. Format loosely follows
   spaces around the key a client sends, as the other two already did. Before,
   such a key worked on the FireRed and Accurate engines but was refused by
   dictation (TASK-192).
+- Mynah now refuses to load a config whose `api_key` is not a quoted string, or
+  contains a non-ASCII or control character (for example a full-width space
+  typed by an input method). No engine could ever accept such a key, and before
+  this the health check could pass while every request from the app failed
+  (TASK-192).
 
 ## [0.3.4] - 2026-11-06
 
