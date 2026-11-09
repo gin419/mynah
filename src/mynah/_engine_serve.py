@@ -109,11 +109,17 @@ def _trim_bearer(value: bytes) -> bytes:
 
 
 class _TrimBearer:
-    """Compare the bearer token trimmed, the way the other two engines do.
+    """Compare the bearer token trimmed, as the other two engines also do.
 
     Upstream's `_check_auth` takes everything after the first space as the key,
     so `Bearer  key` (or a key the client read with a stray space) is a 403
     here while `_fire_serve` and `diarize_serve` strip the token and accept it.
+    Not an exact copy of theirs: those match a case-sensitive `Bearer ` prefix,
+    while this keeps upstream's case-insensitive scheme (`bearer key` was already
+    accepted here) and trims the header ends too. Over real HTTP the ends are
+    already trimmed by h11, so the only remaining difference is that scheme case,
+    which predates TASK-192. ASCII whitespace only (bytes.strip()); config.load()
+    trims the same set, so the probe and the app see the same key.
     The app sends the [server].api_key string as it reads it from config.toml,
     untrimmed, so a padded key in the file would still have failed dictation
     alone after config.load() started trimming its side (TASK-192). Pure ASGI:

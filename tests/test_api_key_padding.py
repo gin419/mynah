@@ -9,8 +9,11 @@ and 403'd on the third.
 The fix trims the key ONCE, in config.load(), so the supervisor's probe and the
 --api-key argv of every engine carry the same string; each engine's main() keeps
 its own trim for a hand-run engine; and the dictation app compares the bearer
-token trimmed, like the other two, because Mynah.app sends the config value as
-it reads it from the file, untrimmed.
+token trimmed (as the other two do, though not byte-for-byte: it keeps
+upstream's case-insensitive scheme), because Mynah.app sends the config value as
+it reads it from the file, untrimmed. config.load() trims ASCII whitespace only,
+the same set HTTP trims, and refuses a non-string or non-ASCII key outright, so
+the probe can never pass on a key the app's requests would fail with.
 
 The end-to-end test runs the real path with a temp config: config.load() ->
 ServeInstance.start() builds each engine's argv (Popen captured) -> that argv
@@ -91,6 +94,41 @@ def test_a_blank_key_is_still_a_config_error(tmp_home, blank):
         config.load()
 
 
+@pytest.mark.parametrize("value", ["12345", "true", '["a"]'])
+def test_a_key_that_is_not_a_string_is_a_config_error(tmp_home, value):
+    """No silent str() coercion: the app's parser only reads a quoted key."""
+    from mynah import config
+
+    _write(f"[server]\napi_key = {value}\n")
+    with pytest.raises(config.ConfigError, match="quoted string"):
+        config.load()
+
+
+@pytest.mark.parametrize("key", [
+    "\\u3000padded-key",   # full-width space (CJK IME), leading
+    "padded-key\\u00a0",   # no-break space, trailing
+    "padded\\u3000key",    # inside
+    "padded-k\\u00e9y",    # any other non-ASCII
+    "padded\\tkey",        # a control character inside
+])
+def test_a_non_ascii_or_control_char_in_the_key_is_a_config_error(tmp_home, key):
+    """str.strip() would eat U+3000/U+00A0 and green the probe while the app,
+    which sends the key untrimmed, 403s on every engine (HTTP trims ASCII only).
+    Such a key could never match anywhere, so refuse it loudly at load."""
+    from mynah import config
+
+    _write(f'[server]\napi_key = "{key}"\n')
+    with pytest.raises(config.ConfigError, match="non-ASCII or control"):
+        config.load()
+
+
+def test_only_ascii_whitespace_is_trimmed(tmp_home):
+    from mynah import config
+
+    _write('[server]\napi_key = " \\t\\r\\n padded key \\n"\n')
+    assert config.load().server.api_key == "padded key"  # an inner space is kept
+
+
 # ------------------------------------------------- _engine_serve.main stores trimmed
 def test_engine_serve_main_stores_the_key_trimmed(monkeypatch):
     """Like _fire_serve and diarize_serve: a hand-run engine never saw config.load."""
@@ -168,6 +206,7 @@ def test_a_padded_key_authenticates_the_same_on_all_three_engines_and_the_probe(
 
     monkeypatch.setattr(fs, "_watch_parent", lambda: None)
     assert fs.main(argv["mynah._fire_serve"]) == 0
+    assert served["app"] is not ds.app  # else the "fire" rows re-test diarize
     fire = TestClient(served["app"])  # not entered: the lifespan (engine load) never runs
 
     by_port = {
