@@ -201,12 +201,19 @@ def load() -> Config:
     # No key = an engine that answers 403 to everything while looking "up". The
     # supervisor's own health probe uses this same value, so a blank key also
     # makes the supervisor mistake its healthy engine for a wedged one.
-    if not str(server.api_key or "").strip():
+    api_key = str(server.api_key or "").strip()
+    if not api_key:
         raise ConfigError(
             f"[server].api_key is missing or empty in {p} — an engine started "
             f"without a key rejects every request with 403. Set it by hand, or "
             f"run `mynah rotate-key` (config intact) / `mynah init --force`."
         )
+    # Trimmed ONCE, here, for every consumer (TASK-192): the supervisor's health
+    # probe, the --api-key argv of all three engines, `mynah status`, doctor and
+    # the meeting flow all read cfg.server.api_key. A key pasted with a stray
+    # space used to reach the dictation engine as-is while the FireRed and
+    # meeting engines trimmed it: it worked on two engines and 403'd on the third.
+    server = replace(server, api_key=api_key)
     cleanup = CleanupCfg(**_pick(data.get("cleanup", {}), CleanupCfg))
     diar = DiarizationCfg(**_pick(data.get("diarization", {}), DiarizationCfg))
     mdl = ModelsCfg(**_pick(data.get("models", {}), ModelsCfg))
