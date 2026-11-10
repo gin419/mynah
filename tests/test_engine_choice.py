@@ -247,9 +247,13 @@ def _cfg_text(hf):
 
 
 def _seed(hf, repo_id, size):
-    snap = hf / "hub" / ("models--" + repo_id.replace("/", "--")) / "snapshots" / "abc"
+    """A model Mynah finished downloading: weights plus the completion marker
+    (TASK-172) — without it a cache this far under its estimate is partial."""
+    cdir = hf / "hub" / ("models--" + repo_id.replace("/", "--"))
+    snap = cdir / "snapshots" / "abc"
     snap.mkdir(parents=True)
     (snap / "w.bin").write_bytes(b"\0" * size)
+    (cdir / ".mynah-complete").write_text("")
 
 
 def _use(cli, capsys, model_id):
