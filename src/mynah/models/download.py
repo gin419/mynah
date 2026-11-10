@@ -49,30 +49,121 @@ def _dir_size(path: Path) -> int:
     return total
 
 
+# Completion bookkeeping (TASK-172). Both files live INSIDE the repo cache dir,
+# so `remove()` (an rmtree of that dir) clears them with the weights.
+#
+#   .mynah-downloading  written before a download that starts from an incomplete
+#                       cache; it stays behind if the download is cancelled,
+#                       killed or fails, so that cache can never read as present.
+#   .mynah-complete     written only after a download has fully finished:
+#                       snapshot_download() returned, or the mirror tarball was
+#                       verified, extracted and swapped in.
+#
+# A multi-file model used to read as present once snapshots/ had a file and half
+# the estimated bytes were down — FireRed did that mid-download (736 MB of
+# ~1.3 GB), so a cancelled download looked installed to every client that
+# trusts `present` (doctor, supervisor start, the recording aligner gate).
+COMPLETE_MARKER = ".mynah-complete"
+DOWNLOADING_MARKER = ".mynah-downloading"
+_MARKERS = frozenset({COMPLETE_MARKER, DOWNLOADING_MARKER})
+
+# A cache without either marker was written by an older Mynah or by another
+# huggingface_hub client (Mynah reuses the user's own cache). It is accepted
+# only when nothing about it looks unfinished and it holds at least this share
+# of the estimate: every registry estimate sits at 0.95–1.09 of the real repo
+# size (measured 2026-11-11), while a half-done multi-file download does not.
+LEGACY_MIN_FRACTION = 0.9
+
+
+def _has_incomplete_blobs(cdir: Path) -> bool:
+    # huggingface_hub streams each file into blobs/<sha>.incomplete and renames
+    # it on completion; one still there means a transfer is running or died.
+    blobs = cdir / "blobs"
+    try:
+        return blobs.is_dir() and any(blobs.glob("*.incomplete"))
+    except OSError:
+        return True
+
+
+def _snapshot_is_whole(snap: Path) -> bool:
+    """snapshots/ holds at least one file and no dangling symlink (a snapshot
+    link whose blob is missing is a file that never finished arriving)."""
+    seen = False
+    try:
+        for p in snap.rglob("*"):
+            if p.is_symlink():
+                if not p.exists():
+                    return False
+                seen = True
+            elif p.is_file():
+                seen = True
+    except OSError:
+        return False
+    return seen
+
+
+def _begin_download(cdir: Path) -> None:
+    """Flag `cdir` as being downloaded: not present until _mark_complete()."""
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / COMPLETE_MARKER).unlink(missing_ok=True)
+    (cdir / DOWNLOADING_MARKER).write_text("", encoding="utf-8")
+
+
+def _mark_complete(cdir: Path) -> None:
+    """Record that `cdir` holds a finished download. Call only once it does."""
+    (cdir / COMPLETE_MARKER).write_text("", encoding="utf-8")
+    (cdir / DOWNLOADING_MARKER).unlink(missing_ok=True)
+
+
 def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
+    """Is `spec` fully downloaded? Plus the bytes on disk (for progress bars).
+
+    ``present`` is true only for a complete model:
+      * snapshots/ holds files, every snapshot symlink resolves, and no
+        blobs/*.incomplete is left; and
+      * no ``.mynah-downloading`` marker (a download is running, or was
+        cancelled/failed partway); and
+      * either the ``.mynah-complete`` marker (written when a download finished)
+        or — for a cache without markers (older Mynah, or another HF client) —
+        at least LEGACY_MIN_FRACTION of the estimated size. A legacy cache that
+        passes gets the marker backfilled (best effort; never creates dirs).
+
+    ``on_disk_bytes`` is reported whatever ``present`` says, so a cancelled
+    download shows the bytes it left behind.
+    """
     cdir = _repo_cache_dir(hf_home, spec.hf_repo)
     snap = cdir / "snapshots"
-    present = snap.exists() and any(snap.iterdir()) if snap.exists() else False
-    size = _dir_size(cdir)
+    cache_bytes = _dir_size(cdir)
+    size = cache_bytes
     # An in-progress mirror download stages the compressed tarball beside the
     # cache dir (which doesn't exist until extraction). Count the larger of the
     # two so the app's byte-poll progress bar advances during the download and
-    # a resume restarts from its true offset instead of 0. Side-effect-free.
+    # a resume restarts from its true offset instead of 0. The staging file
+    # never flips `present` — that hinges on the extracted snapshots/ dir.
     staging = _staging_path(hf_home, spec)
     try:
         if staging.exists():
             size = max(size, staging.stat().st_size)
     except OSError:
         pass
-    # Guard against a *partially* downloaded multi-GB model reading as present:
-    # require a real fraction of the expected size, not just ">1MB" (which a
-    # half-fetched 2.4GB model trivially passes mid-download). Estimates are
-    # close in practice (measured within ~10%), so 0.5× is a safe floor. The
-    # staging file never flips `present` — that hinges on the extracted
-    # snapshots/ dir, so a staged-but-unextracted tarball still reads missing.
-    min_bytes = max(1_000_000, int(0.5 * spec.approx_bytes))
-    if size < min_bytes:
-        present = False
+
+    present = (snap.is_dir()
+               and not (cdir / DOWNLOADING_MARKER).exists()
+               and not _has_incomplete_blobs(cdir)
+               and _snapshot_is_whole(snap))
+    if present:
+        if (cdir / COMPLETE_MARKER).exists():
+            # Finished download. Keep the old floor as a guard against weights
+            # deleted by hand afterwards (real sizes are >= 0.95 of estimate).
+            present = cache_bytes >= max(1_000_000, int(0.5 * spec.approx_bytes))
+        else:
+            present = cache_bytes >= max(1_000_000,
+                                         int(LEGACY_MIN_FRACTION * spec.approx_bytes))
+            if present:
+                try:
+                    (cdir / COMPLETE_MARKER).write_text("", encoding="utf-8")
+                except OSError:
+                    pass  # read-only cache: still present, just not recorded
     return CacheStatus(spec=spec, present=present, local_path=str(cdir) if present else None,
                        on_disk_bytes=size)
 
@@ -170,8 +261,15 @@ def download(spec: ModelSpec, hf_home: Path, token: str | None = None) -> str:
     if token:
         kwargs["token"] = token
 
+    cdir = _repo_cache_dir(hf_home, spec.hf_repo)
+    # A complete model being re-fetched (verify / upstream update) stays present
+    # if that fetch fails; anything else is flagged so a cancel or crash part
+    # way through can never read as installed.
+    if not status(spec, hf_home).present:
+        _begin_download(cdir)
     try:
         path = snapshot_download(**kwargs)
+        _mark_complete(cdir)
         return path
     except GatedRepoError as exc:
         raise _gated_error(spec) from exc
@@ -453,20 +551,31 @@ def download_from_mirror(spec: ModelSpec, base_url: str, hf_home: Path, *,
     snap = cache_dir / "snapshots"
     already_present = snap.exists() and any(snap.iterdir())
 
+    def _no_markers(member, dest_path):
+        # A tarball packed from a cache that has our markers must not carry
+        # them in: an early-extracted `.mynah-complete` would make a half-
+        # extracted cache read as present. Ours are written after the swap.
+        if Path(member.name).name in _MARKERS:
+            return None
+        return tarfile.data_filter(member, dest_path)
+
     if already_present:
         tmp_root = hub / (cache_dir.name + ".new")
         shutil.rmtree(tmp_root, ignore_errors=True)
         try:
             tmp_root.mkdir(parents=True)
             with tarfile.open(staging, mode="r:gz") as tf:
-                tf.extractall(tmp_root, filter="data")
+                tf.extractall(tmp_root, filter=_no_markers)
             extracted = tmp_root / cache_dir.name
-            if not extracted.exists():
+            if not (extracted / "snapshots").is_dir():
                 staging.unlink(missing_ok=True)
                 raise MirrorError(
                     f"mirror tarball for '{spec.id}' did not contain "
                     f"'{cache_dir.name}/' — check how it was packed "
                     f"(tar -C <hf_home>/hub {cache_dir.name})")
+            # Marked before the swap, so the cache that appears under the real
+            # name is already a finished one.
+            _mark_complete(extracted)
             shutil.rmtree(cache_dir, ignore_errors=True)
             extracted.rename(cache_dir)
         except (tarfile.TarError, OSError) as exc:
@@ -475,20 +584,29 @@ def download_from_mirror(spec: ModelSpec, base_url: str, hf_home: Path, *,
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
     else:
+        # Extracting in place takes a while for GBs: flag the dir first, so a
+        # status() poll (or a kill) mid-extraction never reads it as present.
         try:
+            _begin_download(cache_dir)
             with tarfile.open(staging, mode="r:gz") as tf:
-                # filter="data" (Python 3.12+) blocks path-traversal / device
+                # The data filter (Python 3.12+) blocks path-traversal / device
                 # members from a malformed or hostile tarball.
-                tf.extractall(hub, filter="data")
+                tf.extractall(hub, filter=_no_markers)
         except (tarfile.TarError, OSError) as exc:
             shutil.rmtree(cache_dir, ignore_errors=True)
             staging.unlink(missing_ok=True)
             raise MirrorError(f"mirror tarball for '{spec.id}' failed to extract: {exc}") from exc
-        if not cache_dir.exists():
+        if not snap.is_dir():
+            shutil.rmtree(cache_dir, ignore_errors=True)
             staging.unlink(missing_ok=True)
             raise MirrorError(
                 f"mirror tarball for '{spec.id}' did not contain '{cache_dir.name}/' "
                 f"— check how it was packed (tar -C <hf_home>/hub {cache_dir.name})")
+
+        try:
+            _mark_complete(cache_dir)
+        except OSError as exc:
+            raise MirrorError(f"cannot record '{spec.id}' as complete: {exc}") from exc
 
     staging.unlink(missing_ok=True)
     if log:
