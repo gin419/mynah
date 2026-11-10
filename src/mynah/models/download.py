@@ -75,22 +75,48 @@ _MARKERS = frozenset({COMPLETE_MARKER, DOWNLOADING_MARKER})
 LEGACY_MIN_FRACTION = 0.9
 
 
-def _has_incomplete_blobs(cdir: Path) -> bool:
-    # huggingface_hub streams each file into blobs/<sha>.incomplete and renames
-    # it on completion; one still there means a transfer is running or died.
+def _has_live_incomplete_blobs(cdir: Path) -> bool:
+    """A blobs/*.incomplete whose finished blob is NOT there: a transfer that is
+    running, or that died before that file arrived.
+
+    huggingface_hub streams each file into blobs/<sha>.incomplete (1.23+:
+    blobs/<sha>.<8 hex>.incomplete, unique per process) and renames it to
+    blobs/<sha> when done. It deletes its temp file only in a `finally:`, which
+    a SIGTERM (how the app cancels a download) skips — so a cancelled-then-
+    resumed download leaves an orphan beside the finished blob for good, and
+    the shipped mirror tarballs for the aligner and pyannote carry one. An
+    orphan whose blobs/<sha> exists is stale and must not hide a whole model.
+    """
     blobs = cdir / "blobs"
     try:
-        return blobs.is_dir() and any(blobs.glob("*.incomplete"))
+        if not blobs.is_dir():
+            return False
+        for p in blobs.glob("*.incomplete"):
+            if not (blobs / p.name.split(".", 1)[0]).exists():
+                return True
     except OSError:
         return True
+    return False
 
 
-def _snapshot_is_whole(snap: Path) -> bool:
-    """snapshots/ holds at least one file and no dangling symlink (a snapshot
-    link whose blob is missing is a file that never finished arriving)."""
+def _snapshot_is_whole(cdir: Path) -> bool:
+    """The snapshot refs/main points at holds at least one file and no dangling
+    symlink (a snapshot link whose blob is missing is a file that never finished
+    arriving). Other snapshots are not looked at: snapshot_download only ever
+    rebuilds the refs/main one, and an LM Studio import can leave an extra
+    snapshot linking into ~/.lmstudio that may dangle later. Without refs/main
+    (or when it names a snapshot that is not there) every snapshot is checked."""
+    snaps = cdir / "snapshots"
+    root = snaps
+    try:
+        ref = (cdir / "refs" / "main").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        ref = ""
+    if ref not in ("", ".", "..") and "/" not in ref and (snaps / ref).is_dir():
+        root = snaps / ref
     seen = False
     try:
-        for p in snap.rglob("*"):
+        for p in root.rglob("*"):
             if p.is_symlink():
                 if not p.exists():
                     return False
@@ -119,14 +145,16 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
     """Is `spec` fully downloaded? Plus the bytes on disk (for progress bars).
 
     ``present`` is true only for a complete model:
-      * snapshots/ holds files, every snapshot symlink resolves, and no
-        blobs/*.incomplete is left; and
+      * the refs/main snapshot holds files and every symlink in it resolves;
       * no ``.mynah-downloading`` marker (a download is running, or was
         cancelled/failed partway); and
-      * either the ``.mynah-complete`` marker (written when a download finished)
-        or — for a cache without markers (older Mynah, or another HF client) —
-        at least LEGACY_MIN_FRACTION of the estimated size. A legacy cache that
-        passes gets the marker backfilled (best effort; never creates dirs).
+      * either the ``.mynah-complete`` marker (written when a download finished;
+        it outranks a live blobs/*.incomplete, which then is a re-fetch of a
+        whole model) or — for a cache without markers (older Mynah, or another
+        HF client) — no live blobs/*.incomplete and at least
+        LEGACY_MIN_FRACTION of the estimated size. A legacy cache that passes
+        gets the marker backfilled (best effort; never creates dirs).
+        Orphaned .incomplete files beside their finished blob never count.
 
     ``on_disk_bytes`` is reported whatever ``present`` says, so a cancelled
     download shows the bytes it left behind.
@@ -147,12 +175,16 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
     except OSError:
         pass
 
+    complete = (cdir / COMPLETE_MARKER).exists()
+    # A live .incomplete next to a finished marker is a re-fetch of a model
+    # that is already whole (download() does not flag those), so the marker
+    # outranks it; without the marker it means the cache is still filling.
     present = (snap.is_dir()
                and not (cdir / DOWNLOADING_MARKER).exists()
-               and not _has_incomplete_blobs(cdir)
-               and _snapshot_is_whole(snap))
+               and (complete or not _has_live_incomplete_blobs(cdir))
+               and _snapshot_is_whole(cdir))
     if present:
-        if (cdir / COMPLETE_MARKER).exists():
+        if complete:
             # Finished download. Keep the old floor as a guard against weights
             # deleted by hand afterwards (real sizes are >= 0.95 of estimate).
             present = cache_bytes >= max(1_000_000, int(0.5 * spec.approx_bytes))
@@ -555,7 +587,10 @@ def download_from_mirror(spec: ModelSpec, base_url: str, hf_home: Path, *,
         # A tarball packed from a cache that has our markers must not carry
         # them in: an early-extracted `.mynah-complete` would make a half-
         # extracted cache read as present. Ours are written after the swap.
-        if Path(member.name).name in _MARKERS:
+        # Same for a leftover blobs/*.incomplete (the aligner and pyannote
+        # tarballs carry one, up to 134 MB): never useful, only misleading.
+        name = Path(member.name).name
+        if name in _MARKERS or name.endswith(".incomplete"):
             return None
         return tarfile.data_filter(member, dest_path)
 
