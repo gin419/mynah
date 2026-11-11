@@ -1164,7 +1164,11 @@ def cmd_config_repair(args) -> int:
     else:
         print("could not recover the old api key — a NEW one was minted. "
               "Copy it from config.toml into VoiceInk / MacWhisper.")
-    print("Settings you had customised are in the old file; `mynah restart` to apply.")
+    if res["settings_reset"]:
+        # No restart: the running service reloads config.toml on its own.
+        print("all other settings are back to their defaults, and the running service "
+              "picks that up by itself within seconds"
+              + (f" — your old settings are in {res['moved_to']}." if res["moved_to"] else "."))
     return 0
 
 

@@ -164,7 +164,8 @@ def test_healthy_config_is_left_untouched(tmp_home, capsys):
 
     assert rc == 0 and res == {
         "ok": True, "action": "none", "config_path": str(paths.config_path()),
-        "moved_to": None, "key_kept": True, "source": None, "reason": None, "error": None,
+        "moved_to": None, "key_kept": True, "source": None, "settings_reset": False,
+        "reason": None, "error": None,
     }
     assert paths.config_path().read_bytes() == before
     assert paths.config_path().stat().st_mtime_ns == mtime
@@ -295,6 +296,35 @@ def test_a_failed_repair_reports_ok_false_and_exit_1(tmp_home, monkeypatch, caps
     assert res["key_kept"] is None and "disk full" in res["error"]
     assert paths.config_path().read_bytes() == original  # nothing replaced
     assert FILE_KEY not in out
+    # Nothing was replaced, so the aside copy is taken back: no key-bearing
+    # litter, and retries don't pile up -1, -2, ... copies.
+    assert res["moved_to"] is None and res["settings_reset"] is False
+    assert _asides() == []
+    for _ in range(2):
+        assert config_repair.repair(supervisor_key=lambda: None)["moved_to"] is None
+    assert _asides() == []
+
+
+def test_a_replace_that_does_not_read_back_keeps_and_reports_the_aside(tmp_home, monkeypatch):
+    """Once config.toml WAS replaced, the aside holds the only copy of the old bytes."""
+    from mynah import config, config_repair
+
+    original = _broken()
+    _write_config(original)
+    real_load = config.load
+
+    def tampered_load(*a, **k):
+        cfg = real_load(*a, **k)  # raises on the broken file, as the health checks expect
+        cfg.server.api_key = "sk-mynah-test-not-what-was-written"
+        return cfg
+
+    # Only the read-back after the replace gets far enough to see a "different" key.
+    monkeypatch.setattr(config, "load", tampered_load)
+    res = config_repair.repair(supervisor_key=lambda: None)
+    assert res["action"] == "failed" and res["ok"] is False
+    assert res["settings_reset"] is True
+    assert res["moved_to"] and [str(a) for a in _asides()] == [res["moved_to"]]
+    assert _asides()[0].read_text(encoding="utf-8") == original
 
 
 # ------------------------------------------------------------------- supervisor source guards
@@ -341,6 +371,15 @@ def test_child_of_a_different_parent_is_ignored(tmp_home):
         args_of=_args(SUP_KEY, str(tmp_home)), ppid_of=lambda pid: 1) is None
 
 
+def test_child_whose_parent_cannot_be_read_is_ignored(tmp_home):
+    """An unknown parent proves nothing: the pid may have been reused."""
+    from mynah import config_repair
+
+    _write_supervisor([os.getpid()])
+    assert config_repair.key_from_supervisor(
+        args_of=_args(SUP_KEY, str(tmp_home)), ppid_of=lambda pid: None) is None
+
+
 def test_non_engine_process_is_ignored(tmp_home):
     from mynah import config_repair
 
@@ -376,3 +415,125 @@ def test_config_repair_is_published_for_feature_detection():
     from mynah import appapi
 
     assert "config repair" in appapi.version_info()["commands"]
+
+
+# ------------------------------------------------------------------- review follow-ups
+def test_repair_says_settings_reset_live_and_never_asks_for_a_restart(tmp_home, capsys):
+    """The supervisor reloads config.toml by itself: the defaults apply at once."""
+    from mynah import cli
+
+    _write_config(_broken())
+    rc, res, _ = _run_json(capsys)
+    assert rc == 0 and res["action"] == "repaired" and res["settings_reset"] is True
+
+    _write_config(_broken())
+    assert cli.main(["config", "repair"]) == 0
+    human = capsys.readouterr().out
+    assert "restart" not in human
+    assert "defaults" in human and "config.toml.broken-" in human
+
+
+@pytest.mark.parametrize("key", ["paired", "mynah", "home", "config", "toml", "broken"])
+def test_a_short_key_never_mangles_the_fixed_fields(tmp_home, key, capsys):
+    """Only free text is scrubbed; action/source/paths are ours, never the key's."""
+    from mynah import config, paths
+
+    _write_config(f'[server]\napi_key = "{key}"\n{BROKEN_TAIL}')
+    rc, res, _ = _run_json(capsys)
+    assert rc == 0
+    assert res["action"] == "repaired" and res["source"] == "broken_file"
+    assert res["config_path"] == str(paths.config_path())
+    assert res["moved_to"].startswith(str(paths.home()) + "/config.toml.broken-")
+    fixed = {k: v for k, v in res.items() if k not in ("reason", "error")}
+    assert "<redacted>" not in json.dumps(fixed)
+    assert config.load().server.api_key == key
+
+
+def test_free_text_fields_are_still_scrubbed():
+    from mynah import config_repair
+
+    res = config_repair._redact(
+        {"action": "repaired", "reason": f"bad {FILE_KEY} here", "error": f"x{SUP_KEY}"},
+        {FILE_KEY, SUP_KEY})
+    assert res == {"action": "repaired", "reason": "bad <redacted> here", "error": "x<redacted>"}
+
+
+def test_server_lookalikes_inside_a_prompt_are_not_a_key():
+    from mynah import config_repair
+
+    fake = 'api_key = "sk-mynah-from-prompt"'
+    basic = f'[cleanup]\nsystem_prompt = """\n[server]\n{fake}\n"""\n'
+    assert config_repair.key_from_text(basic + BROKEN_TAIL) is None
+    literal = f"[cleanup]\nsystem_prompt = '''\n[server]\n{fake}\n'''\n"
+    assert config_repair.key_from_text(literal + BROKEN_TAIL) is None
+    # A real key plus a look-alike in a prompt is NOT ambiguous: the real one wins.
+    real = f'[server]\napi_key = "{FILE_KEY}"\n'
+    assert config_repair.key_from_text(real + basic + BROKEN_TAIL) == FILE_KEY
+    # An escaped quote does not close the prompt early.
+    tricky = '[cleanup]\np = """ say \\""" ok\n[server]\n' + fake + '\n"""\n'
+    assert config_repair.key_from_text(tricky) is None
+    # A multi-line string that opens and closes on one line carries nothing over.
+    oneliner = f'[cleanup]\np = """x"""\n[server]\napi_key = "{FILE_KEY}"\n'
+    assert config_repair.key_from_text(oneliner + BROKEN_TAIL) == FILE_KEY
+    # A quote run inside a single-line string or comment opens nothing.
+    quoted = f'[cleanup]\np = "a \'\'\' b" # """\n[server]\napi_key = "{FILE_KEY}"\n'
+    assert config_repair.key_from_text(quoted + BROKEN_TAIL) == FILE_KEY
+
+
+def test_a_damaged_header_makes_its_lines_untrusted():
+    from mynah import config_repair
+
+    cut = '[cleanup\napi_key = "sk-mynah-cleanup-key"\n'
+    assert config_repair.key_from_text('[server]\nhost = "127.0.0.1"\n' + cut) is None
+    assert config_repair.key_from_text(f'[server]\napi_key = "{FILE_KEY}"\n' + cut) == FILE_KEY
+    assert config_repair.key_from_text(f'[server] # note\napi_key = "{FILE_KEY}"\n') == FILE_KEY
+    assert config_repair.key_from_text(f'[server.sub]\napi_key = "{FILE_KEY}"\n') is None
+
+
+def test_a_concurrent_repair_waits_and_then_finds_nothing_to_do(tmp_home):
+    """The second click re-checks under the lock and keeps the first one's key."""
+    import threading
+
+    from mynah import config, config_repair
+
+    _write_config(_broken('api_key = "'))  # nothing recoverable: each run would mint a key
+    out: dict = {}
+    with config_repair._RepairLock():
+        t = threading.Thread(
+            target=lambda: out.update(config_repair.repair(supervisor_key=lambda: None)))
+        t.start()
+        time.sleep(0.2)
+        assert t.is_alive()  # blocked on the lock
+        config.init(force=True)  # the first repair finishing while the second waits
+        first = config.load().server.api_key
+    t.join(5)
+    assert out["action"] == "none" and out["ok"] is True
+    assert config.load().server.api_key == first
+    assert _asides() == []
+
+
+def test_a_held_lock_times_out_into_a_clean_failure(tmp_home):
+    from mynah import config_repair, paths
+
+    _write_config(_broken())
+    original = paths.config_path().read_bytes()
+    with config_repair._RepairLock():
+        res = config_repair.repair(supervisor_key=lambda: None, lock_timeout_s=0.1)
+    assert res["action"] == "failed" and "another config repair" in res["error"]
+    assert paths.config_path().read_bytes() == original and _asides() == []
+
+
+def test_a_file_changed_mid_repair_is_never_replaced(tmp_home):
+    from mynah import config_repair, paths
+
+    _write_config(_broken())
+    edited = '[server]\napi_key = "sk-mynah-test-edited"\n'
+
+    def editor_writes_meanwhile():
+        paths.config_path().write_text(edited, encoding="utf-8")
+        return None
+
+    res = config_repair.repair(supervisor_key=editor_writes_meanwhile)
+    assert res["action"] == "failed" and "changed while" in res["error"]
+    assert paths.config_path().read_text(encoding="utf-8") == edited
+    assert res["moved_to"] is None and _asides() == []
