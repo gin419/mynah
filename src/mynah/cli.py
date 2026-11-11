@@ -6,6 +6,7 @@
     mynah transcribe <file> [--role --context --diarize -f --clean --summary -o]
     mynah clean <textfile|-> [-o]
     mynah doctor | install-launchd | uninstall-launchd | rotate-key
+    mynah config repair [--json]
 """
 from __future__ import annotations
 
@@ -1134,6 +1135,39 @@ def cmd_rotate_key(args) -> int:
     return 0
 
 
+def cmd_config_repair(args) -> int:
+    """Rebuild an unusable config.toml, keeping the api key in use (TASK-204).
+
+    The app's Health "Make a new settings file" calls `mynah config repair --json`.
+    Unlike `init`, this never prints the key — only whether it was kept and
+    where it came from. Exit 0 when the config is usable afterwards (repaired,
+    created, or already fine), 1 when the repair failed.
+    """
+    from . import config_repair
+    res = config_repair.repair()
+    if getattr(args, "json", False):
+        print(json.dumps(res))
+        return 0 if res["ok"] else 1
+    if not res["ok"]:
+        _err(f"repair failed: {res['error']}")
+        return 1
+    if res["action"] == "none":
+        print(f"config at {res['config_path']} loads fine — nothing to repair.")
+        return 0
+    if res["moved_to"]:
+        print(f"moved the unreadable config aside: {res['moved_to']}")
+    print(f"wrote a fresh default config: {res['config_path']}")
+    if res["key_kept"]:
+        where = {"supervisor": "the running service", "broken_file": "the old file"}
+        print(f"kept the api key in use (from {where.get(res['source'], res['source'])}); "
+              f"your apps keep working.")
+    else:
+        print("could not recover the old api key — a NEW one was minted. "
+              "Copy it from config.toml into VoiceInk / MacWhisper.")
+    print("Settings you had customised are in the old file; `mynah restart` to apply.")
+    return 0
+
+
 def cmd_supervise(args) -> int:
     from .supervisor import supervise
     try:
@@ -1285,6 +1319,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("rotate-key", help="generate a new api key")
     s.set_defaults(func=cmd_rotate_key)
+
+    s = sub.add_parser("config", help="repair the config file")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
+    csub = s.add_subparsers(dest="config_cmd", required=True)
+    cr = csub.add_parser("repair", help="rebuild an unreadable config.toml, keeping the api key in use "
+                                        "(the old file is kept as config.toml.broken-<time>)")
+    cr.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                    help="machine-readable output (never contains the key)")
+    cr.set_defaults(func=cmd_config_repair)
 
     s = sub.add_parser("_supervise", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_supervise)

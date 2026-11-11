@@ -278,6 +278,9 @@ def init(force: bool = False) -> Config:
 def render_default(api_key: str) -> str:
     """Render the default config.toml text (prompts inline as multi-line strings)."""
     cu = CleanupCfg()
+    # A TOML basic string: a kept key (`mynah config repair`) may carry a quote
+    # or backslash that a minted one never does. A no-op for new_api_key().
+    api_key = api_key.replace("\\", "\\\\").replace('"', '\\"')
     # Pin the cleanup model to the Enhance instance's HF repo. Leaving it blank
     # makes clients auto-resolve from mlx_lm's /v1/models — but that lists the
     # WHOLE HF cache, so once other (ASR) models are cached the first entry is an
