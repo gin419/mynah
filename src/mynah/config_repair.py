@@ -30,10 +30,18 @@ What a repair does:
   3. Copy the broken file to `config.toml.broken-<UTC timestamp>` (0600; an
      existing aside file is never overwritten — a `-1`, `-2`, … suffix is added),
      then atomically replace config.toml with a fresh default config carrying
-     that key. There is never a moment without a config.toml on disk.
+     that key. There is never a moment without a config.toml on disk. Repairs
+     are serialised by a lock and re-check the file under it, and a file that
+     changed since it was read is never replaced.
+
+Everything else in the new file is the stock default, and the running supervisor
+reloads config.toml on its own — so a repair reverts any customised engine, port,
+model or instance LIVE (`settings_reset: true`); the old values stay in the aside
+file.
 
 The result is a plain dict for `--json`. It NEVER contains the key itself — only
-whether it was kept and where it came from.
+whether it was kept and where it came from. Its free-text fields (reason, error)
+are additionally scrubbed of every key candidate.
 """
 from __future__ import annotations
 
@@ -156,10 +164,15 @@ def proc_args(pid: int) -> ProcArgs | None:
 
 
 def proc_ppid(pid: int) -> int | None:
-    """Parent pid of `pid` (None when unknown). `ps -o ppid=` prints no argv."""
+    """Parent pid of `pid` (None when unknown). `ps -o ppid=` prints no argv.
+
+    /bin/ps by absolute path: a Finder-launched app hands its CLI children
+    launchd's bare PATH, and an unknown parent makes the caller distrust the pid.
+    """
     import subprocess
+    ps = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
     try:
-        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+        out = subprocess.run([ps, "-o", "ppid=", "-p", str(pid)],
                              capture_output=True, text=True, timeout=5)
         tok = out.stdout.strip()
         return int(tok) if tok.isdigit() else None
@@ -203,9 +216,8 @@ def key_from_supervisor(*, args_of: Callable[[int], ProcArgs | None] = proc_args
         argv, env = got
         if not any(m in argv for m in _ENGINE_MODULES):
             continue  # pid reused by something else, or the keyless enhance child
-        parent = ppid_of(pid)
-        if parent is not None and parent != st.pid:
-            continue  # not this supervisor's child
+        if ppid_of(pid) != st.pid:
+            continue  # not this supervisor's child — or unknown, which proves nothing
         if stamp_var in env and env[stamp_var] != home:
             continue  # another Mynah instance's engine (no stamp = older engine, still ours)
         key = clean_key(_argv_key(argv))
@@ -215,32 +227,104 @@ def key_from_supervisor(*, args_of: Callable[[int], ProcArgs | None] = proc_args
 
 
 # ----------------------------------------------------------------------------- broken file
-_HEADER_RE = re.compile(r"^\s*\[\s*([A-Za-z0-9_.\-\"' ]+?)\s*\]\s*(#.*)?$")
 _KEY_LINE_RE = re.compile(r"^\s*api_key\s*=")
+
+_ML_BASIC, _ML_LITERAL = '"""', "'''"
+
+
+def _scan_line(line: str, state: str | None) -> str | None:
+    """Carry TOML string state across one line.
+
+    `state` is None (outside any string) or the delimiter of the multi-line
+    string the line starts inside. Comments and single-line strings end at the
+    end of the line, so only a multi-line string carries over. This is what
+    keeps a `[server]` / `api_key = ...` look-alike INSIDE a prompt body from
+    being read as structure.
+    """
+    i, n = 0, len(line)
+    while i < n:
+        if state is not None:
+            if state == _ML_BASIC and line[i] == "\\":
+                i += 2  # an escaped character (incl. a quote) never closes the string
+                continue
+            if line.startswith(state, i):
+                # The closing delimiter may carry up to two extra quotes of content.
+                j = i
+                while j < n and j - i < 5 and line[j] == state[0]:
+                    j += 1
+                i, state = j, None
+                continue
+            i += 1
+            continue
+        c = line[i]
+        if c == "#":
+            break
+        if line.startswith(_ML_BASIC, i) or line.startswith(_ML_LITERAL, i):
+            state = line[i:i + 3]
+            i += 3
+            continue
+        if c == '"':
+            i += 1
+            while i < n and line[i] != '"':
+                i += 2 if line[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "'":
+            close = line.find("'", i + 1)
+            i = n if close < 0 else close + 1
+            continue
+        i += 1
+    return state
+
+
+def _table_name(line: str) -> str | None:
+    """The name of a `[table]` header line, or None when it is not a clean one.
+
+    Parsed by tomllib on its own, so `[server] # note` and `["server"]` read as
+    `server`, while a damaged header (`[cleanup` — a dropped bracket is a likely
+    way to break the file) or `[server.sub]` yields None: "some section we
+    cannot vouch for", whose key lines are not trusted.
+    """
+    if line.startswith("[["):
+        return None  # array of tables — never [server]
+    try:
+        doc = tomllib.loads(line)
+    except tomllib.TOMLDecodeError:
+        return None
+    if len(doc) == 1:
+        ((name, body),) = doc.items()
+        if body == {}:
+            return name
+    return None
 
 
 def key_from_text(text: str) -> str | None:
     """A cleanly readable `[server] api_key = ...` line in a broken file, or None.
 
-    Each candidate line is parsed ON ITS OWN by tomllib, so escapes and trailing
-    comments read exactly as `load()` would have read them; a damaged line
-    (unterminated string, …) simply yields nothing. Two different readable keys
+    Lines are walked with their TOML string state, so text inside a multi-line
+    prompt is never mistaken for a header or a key. A section header that does
+    not parse cleanly makes the following lines untrusted until the next clean
+    header. Each candidate line is parsed ON ITS OWN by tomllib, so escapes and
+    trailing comments read exactly as `load()` would have read them; a damaged
+    line (unterminated string, …) yields nothing. Two different readable keys
     under [server] is ambiguous and yields nothing too.
     """
-    section = ""
+    section: str | None = ""
+    state: str | None = None
     found: set[str] = set()
     for line in text.splitlines():
-        if line.lstrip().startswith("[["):
-            section = "[[array]]"
-            continue
-        m = _HEADER_RE.match(line)
-        if m:
-            section = m.group(1).strip().strip("\"'")
+        in_string = state is not None
+        state = _scan_line(line, state)
+        if in_string:
+            continue  # this line starts inside a multi-line string: content, not structure
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = _table_name(stripped)
             continue
         if section != "server" or not _KEY_LINE_RE.match(line):
             continue
         try:
-            value = tomllib.loads(line.strip()).get("api_key")
+            value = tomllib.loads(stripped).get("api_key")
         except tomllib.TOMLDecodeError:
             continue
         key = clean_key(value)
@@ -285,86 +369,185 @@ def write_aside(cfg_path: Path, data: bytes, *, now: float | None = None) -> Pat
 
 
 # ----------------------------------------------------------------------------- repair
-def _redact(value: Any, secrets: set[str]) -> Any:
-    """Belt and braces: no string in the result may contain a key."""
-    if isinstance(value, str):
-        for s in secrets:
-            if s and s in value:
-                value = value.replace(s, "<redacted>")
-        return value
-    if isinstance(value, dict):
-        return {k: _redact(v, secrets) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact(v, secrets) for v in value]
-    return value
+# Free-text fields: the only ones that could ever echo file content. Every other
+# field is built here from fixed words and paths, never from the key — so it is
+# never rewritten (a short key like "paired" must not turn "repaired" into
+# "re<redacted>", nor mark which part of a path it matches).
+_FREE_TEXT = ("reason", "error")
+
+
+def _redact(result: dict[str, Any], secrets: set[str]) -> dict[str, Any]:
+    """Belt and braces: no free-text field may contain a key."""
+    for field in _FREE_TEXT:
+        value = result.get(field)
+        if isinstance(value, str):
+            for s in sorted(secrets, key=len, reverse=True):
+                if s and s in value:
+                    value = value.replace(s, "<redacted>")
+            result[field] = value
+    return result
+
+
+def _lock_path() -> Path:
+    return paths.run_dir() / "config-repair.lock"
+
+
+class _RepairLock:
+    """One repair at a time (flock on run/config-repair.lock).
+
+    Two overlapping repairs (a double click, a retry while the first is still
+    running) would otherwise each read the same broken bytes and, with no key to
+    recover, each mint a DIFFERENT key — the user copies the first, the file
+    holds the second. Serialised, the second one re-checks under the lock, finds
+    the file the first one wrote, and reports "none".
+    """
+
+    def __init__(self, timeout_s: float = 30.0) -> None:
+        self.timeout_s = timeout_s
+        self._fh = None
+
+    def __enter__(self) -> "_RepairLock":
+        import fcntl
+
+        paths.ensure_dirs()
+        fh = open(_lock_path(), "a")
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    fh.close()
+                    raise TimeoutError("another config repair is still running") from None
+                time.sleep(0.05)
+        self._fh = fh
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        import fcntl
+
+        if self._fh is not None:
+            try:
+                fcntl.flock(self._fh, fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+
+
+def _current_bytes(p: Path) -> bytes | None:
+    try:
+        return p.read_bytes()
+    except FileNotFoundError:
+        return None
 
 
 def repair(*, supervisor_key: Callable[[], str | None] = key_from_supervisor,
-           now: float | None = None) -> dict[str, Any]:
+           now: float | None = None, lock_timeout_s: float = 30.0) -> dict[str, Any]:
     """Rebuild config.toml if it is unusable, keeping the key in use.
 
     Result (never contains the key):
-      ok          bool   — False only when the repair itself failed (see error)
-      action      str    — "none" (config was fine, nothing touched)
-                           | "repaired" (broken file moved aside, new config written)
-                           | "created" (there was no config.toml; a new one was written)
-                           | "failed"
-      config_path str
-      moved_to    str|null — the aside file, for "repaired"
-      key_kept    bool|null — true: clients keep working with no change;
-                              false: a NEW key was minted (clients need it);
-                              null: unknown because the repair failed
-      source      str|null — "supervisor" | "broken_file" | "generated"; null for "none"/"failed"
-      reason      str|null — why the old file was unusable
-      error       str|null — what went wrong, for "failed"
+      ok             bool   — False only when the repair itself failed (see error)
+      action         str    — "none" (config was fine, nothing touched)
+                              | "repaired" (broken file moved aside, new config written)
+                              | "created" (there was no config.toml; a new one was written)
+                              | "failed"
+      config_path    str
+      moved_to       str|null — the aside file holding the old bytes. Set for
+                                "repaired"; for "failed" only in the rare case
+                                config.toml WAS replaced but did not read back
+                                (the old file then exists only there). A failure
+                                before the replace removes its aside copy again.
+      key_kept       bool|null — true: clients keep working with no change;
+                                 false: a NEW key was minted (clients need it);
+                                 null: unknown because the repair failed
+      source         str|null — "supervisor" | "broken_file" | "generated"; null for "none"/"failed"
+      settings_reset bool  — true when config.toml was rewritten with the stock
+                             defaults. The running supervisor reloads the file by
+                             itself within a tick, so any engine / port / model /
+                             instance the user had customised reverts LIVE, no
+                             restart needed (their old settings are in moved_to).
+      reason         str|null — why the old file was unusable
+      error          str|null — what went wrong, for "failed"
     """
     p = paths.config_path()
     result: dict[str, Any] = {
         "ok": True, "action": "none", "config_path": str(p), "moved_to": None,
-        "key_kept": True, "source": None, "reason": None, "error": None,
+        "key_kept": True, "source": None, "settings_reset": False,
+        "reason": None, "error": None,
     }
-    secrets: set[str] = set()
-    try:
-        existed = p.exists()
-        broken: bytes | None = None
-        if existed:
-            try:
-                config_mod.load()
-                return result  # healthy: nothing to do
-            except Exception as exc:  # noqa: BLE001 — TOMLDecodeError, ConfigError, odd shapes
-                result["reason"] = f"{type(exc).__name__}: {exc}"
-            broken = p.read_bytes()
 
-        text_key = key_from_text(broken.decode("utf-8", "replace")) if broken is not None else None
+    def _healthy() -> bool:
+        if not p.exists():
+            return False
         try:
-            key = clean_key(supervisor_key())
-        except Exception:  # noqa: BLE001 — a failed lookup is "no evidence", not a failed repair
-            key = None
-        source = SOURCE_SUPERVISOR if key else None
-        if key is None and text_key:
-            key, source = text_key, SOURCE_BROKEN_FILE
-        if text_key:
-            secrets.add(text_key)
-        if key is None:
-            key, source = new_api_key(), SOURCE_GENERATED
-        secrets.add(key)
+            config_mod.load()
+            return True
+        except Exception as exc:  # noqa: BLE001 — TOMLDecodeError, ConfigError, odd shapes
+            result["reason"] = f"{type(exc).__name__}: {exc}"
+            return False
 
-        text = config_mod.render_default(key)
-        # Prove the new file reads back to the same key BEFORE it replaces anything.
-        parsed = tomllib.loads(text).get("server", {}).get("api_key")
-        if clean_key(parsed) != key:
-            raise config_mod.ConfigError("the rebuilt config would not keep the key; nothing was written")
+    secrets: set[str] = set()
+    aside: Path | None = None
+    replaced = False
+    try:
+        # Fast path, no side effects at all: a healthy file is not even locked.
+        if _healthy():
+            return result
+        with _RepairLock(lock_timeout_s):
+            # Re-check under the lock: a repair that finished while we waited
+            # has already fixed it, and must not be redone with a different key.
+            result["reason"] = None
+            if _healthy():
+                return result
+            broken = _current_bytes(p)
+            existed = broken is not None
 
-        paths.ensure_dirs()
-        if broken is not None:
-            result["moved_to"] = str(write_aside(p, broken, now=now))
-        paths.atomic_write_text(p, text, mode=0o600)
-        if config_mod.load().server.api_key != key:
-            raise config_mod.ConfigError("the rebuilt config does not read back the same key")
+            text_key = key_from_text(broken.decode("utf-8", "replace")) if broken is not None else None
+            try:
+                key = clean_key(supervisor_key())
+            except Exception:  # noqa: BLE001 — a failed lookup is "no evidence", not a failed repair
+                key = None
+            source = SOURCE_SUPERVISOR if key else None
+            if key is None and text_key:
+                key, source = text_key, SOURCE_BROKEN_FILE
+            if text_key:
+                secrets.add(text_key)
+            if key is None:
+                key, source = new_api_key(), SOURCE_GENERATED
+            secrets.add(key)
 
-        result.update(action="repaired" if existed else "created",
-                      key_kept=source != SOURCE_GENERATED, source=source)
+            text = config_mod.render_default(key)
+            # Prove the new file reads back to the same key BEFORE it replaces anything.
+            parsed = tomllib.loads(text).get("server", {}).get("api_key")
+            if clean_key(parsed) != key:
+                raise config_mod.ConfigError("the rebuilt config would not keep the key; nothing was written")
+
+            paths.ensure_dirs()
+            if broken is not None:
+                aside = write_aside(p, broken, now=now)
+                result["moved_to"] = str(aside)
+            # Last look before the replace: someone (an editor, `mynah init`)
+            # may have written the file since we read it. Their bytes win.
+            if _current_bytes(p) != broken:
+                raise config_mod.ConfigError(
+                    "config.toml changed while it was being repaired; nothing was replaced — try again")
+            paths.atomic_write_text(p, text, mode=0o600)
+            replaced = True
+            if config_mod.load().server.api_key != key:
+                raise config_mod.ConfigError("the rebuilt config does not read back the same key")
+
+            result.update(action="repaired" if existed else "created", settings_reset=True,
+                          key_kept=source != SOURCE_GENERATED, source=source)
     except Exception as exc:  # noqa: BLE001 — the app needs a sentence, not a traceback
+        if aside is not None and not replaced:
+            # config.toml still holds the original: the copy is clutter that
+            # carries the key, and each retry would add another. Take it back.
+            try:
+                aside.unlink()
+                result["moved_to"] = None
+            except OSError:
+                pass  # still on disk, so moved_to keeps saying where
         result.update(ok=False, action="failed", key_kept=None, source=None,
-                      error=f"{type(exc).__name__}: {exc}")
+                      settings_reset=replaced, error=f"{type(exc).__name__}: {exc}")
     return _redact(result, secrets)
