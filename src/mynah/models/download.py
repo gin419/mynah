@@ -29,6 +29,10 @@ class CacheStatus:
     # Bytes held by legacy weights on disk, whether or not they are still in
     # use — what deleting them would free once the current ones are whole.
     legacy_on_disk_bytes: int = 0
+    # Set only beside legacy_repo: everything the unfinished current weights
+    # hold (cache dir PLUS staging tarball; on_disk_bytes counts the larger of
+    # the two, for progress). What `remove --partial` frees.
+    partial_bytes: int = 0
 
 
 def legacy_variants(spec: ModelSpec) -> list[ModelSpec]:
@@ -180,6 +184,7 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
             cur.present = True
             cur.local_path = old.local_path
             cur.serving_repo = cur.legacy_repo = v.hf_repo
+            cur.partial_bytes = _bytes_held(hf_home, spec)
             return cur
     return cur
 
