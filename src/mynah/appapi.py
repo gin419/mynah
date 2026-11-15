@@ -172,11 +172,21 @@ def models_report() -> dict[str, Any]:
             # Mynah-built, mirror-only repo with no Hugging Face page).
             # `upgrade_available`: present only through weights an older
             # Mynah downloaded; downloading the model fetches the current ones.
-            # `legacy_on_disk_bytes`: what those older weights take on disk.
+            # `legacy_on_disk_bytes`: what those older weights take on disk
+            # (a half-downloaded earlier build's staging tarball included);
+            # `legacy_approx_bytes`: the earlier build's full size, for a
+            # progress bar while a download falls back to it (0: none).
+            # `hf_download_repo`: what a HuggingFace download of this model
+            # fetches (`models download --legacy-build` for a mirror-only
+            # model: its earlier build), null when Hugging Face has nothing.
             "source_repo": spec.upstream_repo,
             "mirror_only": spec.mirror_only,
             "upgrade_available": st.legacy_repo is not None,
             "legacy_on_disk_bytes": st.legacy_on_disk_bytes,
+            "legacy_approx_bytes": sum(lg.approx_bytes for lg in spec.legacy_repos[:1]),
+            "hf_download_repo": (spec.hf_repo if not spec.mirror_only
+                                 else (spec.legacy_repos[0].hf_repo if spec.legacy_repos
+                                       else None)),
         })
     # free_gb must never take down the whole report (the app's first-run wizard
     # dies with the greyed-out Download button if this JSON fails to parse).

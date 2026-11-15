@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from argparse import Namespace
 from dataclasses import replace
 from pathlib import Path
 
@@ -149,36 +148,8 @@ def test_mirror_looks_the_8bit_tarball_up_under_its_own_key(tmp_path, monkeypatc
         dl.download_from_mirror(SPEC, "https://mirror.invalid", tmp_path)
 
 
-def test_cli_fetches_mirror_only_from_the_mirror_without_hf_fallback(
-        tmp_path, monkeypatch, capsys):
-    from mynah import cli, config
-
-    monkeypatch.setenv("MYNAH_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("MYNAH_MODEL_SOURCE", "official")
-    monkeypatch.delenv("MYNAH_MODEL_MIRROR", raising=False)
-    config.init()
-    seen = {}
-
-    def fake_mirror(spec, base, hf, **kw):
-        seen["base"] = base
-        raise MirrorError("unreachable")
-
-    def no_hf(*a, **kw):
-        raise AssertionError("no HuggingFace fallback for a mirror-only model")
-
-    monkeypatch.setattr(cli, "download_from_mirror", fake_mirror, raising=False)
-    monkeypatch.setattr(cli, "download", no_hf, raising=False)
-    import mynah.models as models_pkg
-    monkeypatch.setattr(models_pkg, "download_from_mirror", fake_mirror)
-    monkeypatch.setattr(models_pkg, "download", no_hf)
-    # The base the config template ships, even with source = official.
-    cfg = config.load()
-    cfg.models.mirror_base_url = ""
-    monkeypatch.setattr(config, "load", lambda *a, **k: cfg)
-    rc = cli.cmd_models(Namespace(models_cmd="download", id="qwen3-asr-1.7b", all=False,
-                                  role=None, no_fallback=False, json=False))
-    assert rc == 1
-    assert seen["base"] == config.DEFAULT_MIRROR_BASE_URL
+# The CLI's download order (8-bit from Mynah's mirror, else fp16 as before) is
+# pinned in tests/test_asr_8bit_fallback.py.
 
 
 # ------------------------------------------------------------------ removing
@@ -228,3 +199,89 @@ def test_models_report_carries_the_additive_keys(tmp_path, monkeypatch):
     assert m["upgrade_available"] in (True, False)
     assert isinstance(m["legacy_on_disk_bytes"], int)
     json.dumps(rep)
+
+
+# ------------------------------------------- half-downloaded earlier build (L1)
+def test_half_downloaded_fp16_tarball_is_counted_as_legacy_bytes(tmp_path):
+    staging = _repo_cache_dir(tmp_path, OLD).parent / (
+        _repo_cache_dir(tmp_path, OLD).name + ".incomplete.tar.gz")
+    staging.parent.mkdir(parents=True)
+    with open(staging, "wb") as f:
+        f.truncate(7_000_000)
+    st = status(SPEC, tmp_path)
+    assert st.present is False
+    assert st.legacy_on_disk_bytes == 7_000_000
+    assert st.on_disk_bytes == 0
+    # ...and deleting the model frees it.
+    res = remove(SPEC, tmp_path)
+    assert res.freed_bytes == 7_000_000 and not staging.exists()
+
+
+# ------------------------------------------------------------- app report keys
+def test_models_report_tells_the_app_how_to_reach_hf(tmp_path, monkeypatch):
+    from mynah import appapi
+
+    monkeypatch.setenv("MYNAH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    rows = {m["id"]: m for m in appapi.models_report()["models"]}
+    acc, fast = rows["qwen3-asr-1.7b"], rows["qwen3-asr-0.6b"]
+    assert acc["mirror_only"] is True
+    assert acc["hf_download_repo"] == "Qwen/Qwen3-ASR-1.7B", "HF serves the fp16 build"
+    assert acc["legacy_approx_bytes"] == REAL.legacy_repos[0].approx_bytes
+    assert fast["mirror_only"] is False
+    assert fast["hf_download_repo"] == "Qwen/Qwen3-ASR-0.6B"
+    assert fast["legacy_approx_bytes"] == 0
+
+
+# ------------------------------------------------- engine defaults (L3)
+def test_recording_pipeline_default_follows_the_registry(tmp_path, monkeypatch):
+    from mynah import recording_pipeline as rp
+
+    real = registry.get("qwen3-asr-1.7b")
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    # Nothing on disk: the 8-bit name, so a load error names what to fetch.
+    assert rp.default_model() == real.hf_repo
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    # Only the fp16 build an older Mynah downloaded: that one, hub online.
+    _cache(tmp_path, real.legacy_repos[0].hf_repo, real.legacy_repos[0].approx_bytes)
+    assert rp.default_model() == "Qwen/Qwen3-ASR-1.7B"
+    import os
+    assert "HF_HUB_OFFLINE" not in os.environ
+    # The 8-bit build whole: it wins, loaded with the hub offline.
+    _cache(tmp_path, real.hf_repo, real.approx_bytes)
+    assert rp.default_model() == real.hf_repo
+    assert os.environ.get("HF_HUB_OFFLINE") == "1"
+
+
+def test_engine_entry_points_take_no_hardcoded_fp16_default():
+    import inspect
+
+    from mynah import diarize_serve, recording_pipeline
+    for mod in (diarize_serve, recording_pipeline):
+        assert '"Qwen/Qwen3-ASR-1.7B"' not in inspect.getsource(mod), mod.__name__
+
+
+# ------------------------------------------------- quantize_asr pin (L2)
+def _quantize_module():
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "scripts" / "quantize_asr.py"
+    spec = importlib.util.spec_from_file_location("quantize_asr_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_quantize_defaults_to_the_pinned_revision_the_notices_name():
+    from mynah.models import notices
+    from mynah.models.registry import QWEN_17B_REVISION, QWEN_17B_SOURCE
+
+    q = _quantize_module()
+    assert "TASK-210" in q.__doc__ and "TASK-212" not in q.__doc__
+    assert q.QWEN_17B_SOURCE == QWEN_17B_SOURCE
+    assert q.check_pin(QWEN_17B_SOURCE, QWEN_17B_REVISION, False) is None
+    assert q.check_pin(QWEN_17B_SOURCE, None, False)
+    assert q.check_pin(QWEN_17B_SOURCE, "main", False)
+    assert q.check_pin(QWEN_17B_SOURCE, "main", True) is None
+    assert q.check_pin("/some/local/dir", None, False) is None
+    assert QWEN_17B_REVISION[:7] in notices.render_notices()

@@ -44,7 +44,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import recording_pipeline as rp
 
 STATE: dict = {
-    "session": None, "model": "Qwen/Qwen3-ASR-1.7B", "dtype": "float16",
+    # "model" is set by main(): the --model the supervisor passes, else what
+    # the registry's Accurate model serves on this Mac (TASK-210).
+    "session": None, "model": None, "dtype": "float16",
     "lock": None, "api_keys": set(),
     # Recording mode (TASK-182.07): the pipeline on the loaded session, built on
     # the first recording; and every recording queued or running, by request id.
@@ -494,6 +496,7 @@ async def lifespan(app: FastAPI):
     _silence_guard()  # no context-hint text out of silent chunks (TASK-177)
     dt = {"float16": mx.float16, "float32": mx.float32, "bfloat16": mx.bfloat16}.get(
         STATE["dtype"], mx.float16)
+    STATE["model"] = STATE["model"] or rp.default_model()
     print(f"[mynah.diarize] loading {STATE['model']} (dtype={STATE['dtype']})...", flush=True)
     STATE["session"] = Session(STATE["model"], dtype=dt)
     STATE["lock"] = asyncio.Lock()
@@ -635,7 +638,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8767)
     p.add_argument("--api-key", dest="api_key", default="")
-    p.add_argument("--model", default="Qwen/Qwen3-ASR-1.7B")
+    p.add_argument("--model", default=None,
+                   help="repo to load (default: what the registry's Accurate model serves here)")
     p.add_argument("--dtype", default="float16")
     args = p.parse_args(argv)
 
@@ -648,7 +652,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.api_key.strip():
         raise SystemExit(f"mynah.diarize_serve: {_NO_KEY_ERROR}")
 
-    STATE["model"] = args.model
+    STATE["model"] = args.model or rp.default_model()
     STATE["dtype"] = args.dtype
     # Stored stripped, because _check_auth strips the token it compares: a key
     # padded with whitespace would otherwise never match, and every request

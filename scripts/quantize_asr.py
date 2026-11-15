@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """Quantize a Qwen3-ASR checkpoint to MLX 8-bit and lay it out as a HF cache repo.
 
-This is how Mynah builds the weights behind ``qwen3-asr-1.7b`` (TASK-212): the
+This is how Mynah builds the weights behind ``qwen3-asr-1.7b`` (TASK-210): the
 upstream ``Qwen/Qwen3-ASR-1.7B`` (Apache-2.0) with every Linear and Embedding
 quantized to 8 bits (affine, group 64), everything else (norms, convolutions,
 biases) kept in float16 — the dtype the engines run in. ``mlx_qwen3_asr`` loads
 the result as is: it sees ``*.scales`` tensors, reads
 ``quantization_config.json`` and builds the matching quantized layers.
 
-    # 1. convert (plain model dir; deterministic for the same inputs + MLX)
-    python scripts/quantize_asr.py convert \\
-        --src Qwen/Qwen3-ASR-1.7B --revision 7278e1e70fe206f11671096ffdd38061171dd6e5 \\
-        --out ~/.cache/mynah-asr-quant/1.7b-q8
+    # 1. convert (plain model dir; deterministic for the same inputs + MLX).
+    #    --src / --revision default to the registry's pin (QWEN_17B_SOURCE @
+    #    QWEN_17B_REVISION), the revision the NOTICES name; another revision
+    #    of that repo is refused unless --unpinned.
+    python scripts/quantize_asr.py convert --out ~/.cache/mynah-asr-quant/1.7b-q8
 
-    # 2. lay it out as the HF cache dir the registry names, under a staging
-    #    HF_HOME, so scripts/pack_mirror.py --hf-home can pack it
+    # 2. lay it out as the HF cache dir the registry names (--repo defaults to
+    #    it), under a staging HF_HOME, so scripts/pack_mirror.py --hf-home can
+    #    pack it
     python scripts/quantize_asr.py install \\
         --model-dir ~/.cache/mynah-asr-quant/1.7b-q8 \\
-        --hf-home ~/.cache/mynah-asr-quant/hf-home --repo <registry hf_repo>
+        --hf-home ~/.cache/mynah-asr-quant/hf-home
 
 Owning the conversion means Mynah must say it changed the weights (Apache-2.0
 §4(b)); the model card written here and ``notices._modifications`` both do.
@@ -42,6 +44,26 @@ COPY_FILES = ("config.json", "generation_config.json", "preprocessor_config.json
               "chat_template.json")
 LICENSE_TEXT = (Path(__file__).resolve().parent.parent / "src" / "mynah" / "assets"
                 / "licenses" / "Apache-2.0.txt")
+
+# The registry pins the upstream snapshot the build is made from; the notices
+# and the model card name it, so the script defaults to (and holds to) it.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from mynah.models.registry import (  # noqa: E402
+    QWEN_17B_8BIT_REPO, QWEN_17B_REVISION, QWEN_17B_SOURCE)
+
+
+def check_pin(src: str, revision: str | None, unpinned: bool) -> str | None:
+    """Why converting `src` at `revision` would not be the build the notices
+    describe, or None. Only the registry's source repo is pinned; a local dir
+    or another repo is the caller's business."""
+    if src != QWEN_17B_SOURCE or unpinned:
+        return None
+    if revision != QWEN_17B_REVISION:
+        return (f"{src} must be converted at the pinned revision {QWEN_17B_REVISION} "
+                f"(got {revision or 'none'}): the NOTICES and model card name it. "
+                f"Pass --unpinned to build another revision on purpose, and update "
+                f"QWEN_17B_REVISION in src/mynah/models/registry.py to match.")
+    return None
 
 
 def _sha256(path: Path) -> str:
@@ -91,6 +113,10 @@ def convert(args: argparse.Namespace) -> int:
     from mlx.utils import tree_flatten
     from mlx_qwen3_asr.load_models import load_model
 
+    why = check_pin(args.src, args.revision, args.unpinned)
+    if why:
+        print(why, file=sys.stderr)
+        return 2
     src_dir = _resolve_src(args.src, args.revision)
     out = Path(args.out).expanduser()
     if out.exists():
@@ -182,14 +208,19 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("convert", help="quantize a checkpoint into a plain model dir")
-    c.add_argument("--src", default="Qwen/Qwen3-ASR-1.7B")
-    c.add_argument("--revision", default=None)
+    c.add_argument("--src", default=QWEN_17B_SOURCE)
+    c.add_argument("--revision", default=QWEN_17B_REVISION,
+                   help=f"upstream snapshot (default and required for {QWEN_17B_SOURCE}: "
+                        f"the registry's pin {QWEN_17B_REVISION[:7]})")
+    c.add_argument("--unpinned", action="store_true",
+                   help="allow another revision of the pinned repo")
     c.add_argument("--out", required=True)
     c.add_argument("--force", action="store_true")
     i = sub.add_parser("install", help="lay a converted dir out as a HF cache repo")
     i.add_argument("--model-dir", required=True)
     i.add_argument("--hf-home", required=True)
-    i.add_argument("--repo", required=True)
+    i.add_argument("--repo", default=QWEN_17B_8BIT_REPO,
+                   help=f"cache repo name (default: the registry's {QWEN_17B_8BIT_REPO})")
     i.add_argument("--force", action="store_true")
     args = ap.parse_args()
     return convert(args) if args.cmd == "convert" else install(args)

@@ -362,9 +362,7 @@ def _models_download_logger():
 
 
 def cmd_models(args) -> int:
-    from .models import (registry, status as model_status, download, GatedModelError,
-                         resolve_token, download_from_mirror, cleanup_staging,
-                         resolve_source, MirrorError)
+    from .models import registry, status as model_status, GatedModelError, resolve_token, resolve_source
     cfg = _optional_config()
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
@@ -437,54 +435,14 @@ def cmd_models(args) -> int:
         token = resolve_token(cfg.diarization.token if cfg else None)
         source, mirror_base = resolve_source(cfg)
         log = _models_download_logger()
+        no_fallback = getattr(args, "no_fallback", False)
+        legacy_build = getattr(args, "legacy_build", False)
         rc = 0
         for spec in specs:
-            use_mirror, base = source == "mirror" and bool(mirror_base), mirror_base
-            if spec.mirror_only and not use_mirror:
-                # Only the mirror has these weights (TASK-210): fetch them from
-                # it even when downloads otherwise go to HuggingFace.
-                use_mirror, base = True, mirror_base or config_mod.DEFAULT_MIRROR_BASE_URL
-            via = f" via mirror" if use_mirror else ""
-            print(f"\n==> downloading {spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB){via}...")
-            log(f"==> download {spec.id} ({spec.hf_repo}) source={source or 'official'}"
-                f"{' mirror=' + base if via else ''}")
-            no_fallback = getattr(args, "no_fallback", False) or spec.mirror_only
             try:
-                if use_mirror:
-                    try:
-                        path = download_from_mirror(spec, base, hf, log=log)
-                    except MirrorError as mexc:
-                        if no_fallback:
-                            # The app drives the HF fallback itself (probe HF
-                            # reachability, then ask the user) — don't silently
-                            # try HF here, which on a blocked network just fails
-                            # again with a confusing "both sources failed".
-                            log(f"mirror failed ({mexc}); --no-fallback set, not trying HuggingFace")
-                            raise MirrorError(str(mexc)) from mexc
-                        print(f"    mirror unavailable ({mexc}); falling back to HuggingFace",
-                              file=sys.stderr)
-                        log(f"mirror failed ({mexc}); falling back to HuggingFace")
-                        try:
-                            path = download(spec, hf, token=token if spec.gated else None)
-                            # The mirror left a partial staging tarball; HF wrote
-                            # the real cache dir, so drop the now-useless partial.
-                            cleanup_staging(spec, hf)
-                        except GatedModelError:
-                            raise
-                        except Exception as hexc:  # noqa: BLE001
-                            # Both sources failed. Name both — a China user who
-                            # only sees the bare HF timeout has no idea the
-                            # mirror was even tried (or how to report it).
-                            log(f"HuggingFace fallback also failed: {hexc}")
-                            raise RuntimeError(
-                                f"both download sources failed:\n"
-                                f"      mirror {base}: {mexc}\n"
-                                f"      HuggingFace ({spec.hf_repo}): {hexc}\n"
-                                f"      Check your network connection, then retry; "
-                                f"if the mirror URL is unreachable, report it."
-                            ) from hexc
-                else:
-                    path = download(spec, hf, token=token if spec.gated else None)
+                path = _download_model(spec, hf, source=source, mirror_base=mirror_base,
+                                       token=token, no_fallback=no_fallback,
+                                       legacy_build=legacy_build, log=log)
                 print(f"    done: {path}")
                 log(f"done: {spec.id} → {path}")
             except GatedModelError as exc:
@@ -497,6 +455,118 @@ def cmd_models(args) -> int:
                 rc = 1
         return rc
     return 0
+
+
+def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallback: bool,
+                    legacy_build: bool, log) -> str:
+    """Download one model; return its local path.
+
+    A model whose current weights are Mynah's own build (registry
+    `mirror_only`, TASK-210) is fetched from Mynah's default mirror whatever
+    the source setting: no other place holds it, and Hugging Face is never
+    asked for its name. If that build cannot be had, for any reason (the
+    manifest lacks it, the mirror is unreachable, the tarball is corrupt), the
+    model's earlier build (the fp16 weights every Mynah before TASK-210
+    downloaded, which the engine still runs on) is fetched instead, exactly as
+    before: the configured source with its usual HuggingFace fallback. The
+    user always ends up with a working model. `legacy_build` skips straight to
+    the earlier build (the app's "Try HuggingFace instead?").
+    """
+    from .models import download_from_mirror, legacy_variants, status as model_status
+    from .models import MirrorManifestError, cleanup_staging
+
+    earlier = legacy_variants(spec)
+    if not spec.mirror_only:
+        return _download_as_before(spec, hf, source=source, mirror_base=mirror_base,
+                                   token=token, no_fallback=no_fallback, log=log)
+    default_base = config_mod.DEFAULT_MIRROR_BASE_URL
+    mirror_down = None  # the default mirror's manifest would not even load
+    if not (legacy_build and earlier):
+        print(f"\n==> downloading {spec.id} (Mynah's build {spec.hf_repo}, "
+              f"~{spec.approx_gb:.1f} GB) via Mynah's mirror...")
+        log(f"==> download {spec.id} ({spec.hf_repo}) mirror-only build, "
+            f"mirror={default_base} (source={source or 'official'})")
+        try:
+            return download_from_mirror(spec, default_base, hf, log=log)
+        except Exception as exc:  # noqa: BLE001 - any failure: fall back
+            if not earlier:
+                raise
+            if isinstance(exc, MirrorManifestError):
+                mirror_down = exc
+            # The partial 8-bit tarball would only hold disk the earlier build
+            # needs; the next attempt starts the 8-bit download over.
+            cleanup_staging(spec, hf)
+            print(f"    Mynah's build is not available ({exc}); downloading the "
+                  f"earlier build {earlier[0].hf_repo} instead", file=sys.stderr)
+            log(f"mirror-only build failed ({exc}); falling back to {earlier[0].hf_repo}")
+        old = earlier[0]
+        if model_status(old, hf).present:
+            # The earlier build is already here and is what the engine runs:
+            # nothing to fetch, and the model works.
+            print(f"    keeping the earlier build already on this Mac ({old.hf_repo}); "
+                  f"the next download tries Mynah's build again", file=sys.stderr)
+            log(f"kept the earlier build {old.hf_repo} already on disk")
+            return model_status(old, hf).local_path or ""
+    else:
+        log(f"--legacy-build: skipping {spec.hf_repo}, fetching {earlier[0].hf_repo}")
+    old = earlier[0]
+    same_mirror = (mirror_base or "").rstrip("/") == default_base.rstrip("/")
+    return _download_as_before(old, hf, source=source, mirror_base=mirror_base, token=token,
+                               no_fallback=no_fallback, log=log,
+                               mirror_failed=mirror_down if same_mirror else None,
+                               label=f"{spec.id} (earlier build {old.hf_repo})")
+
+
+def _download_as_before(spec, hf, *, source: str, mirror_base: str, token, no_fallback: bool,
+                        log, mirror_failed=None, label: str = "") -> str:
+    """The configured source: the mirror (when set) with the HuggingFace
+    fallback unless `no_fallback`, else HuggingFace. `mirror_failed` is that
+    mirror's error from a moment ago (its manifest would not load): it is not
+    asked again."""
+    from .models import (GatedModelError, MirrorError, cleanup_staging, download,
+                         download_from_mirror)
+
+    use_mirror = source == "mirror" and bool(mirror_base)
+    via = " via mirror" if use_mirror else ""
+    print(f"\n==> downloading {label or spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB){via}...")
+    log(f"==> download {spec.id} ({spec.hf_repo}) source={source or 'official'}"
+        f"{' mirror=' + mirror_base if via else ''}")
+    if not use_mirror:
+        return download(spec, hf, token=token if spec.gated else None)
+    try:
+        if mirror_failed is not None:
+            raise mirror_failed
+        return download_from_mirror(spec, mirror_base, hf, log=log)
+    except MirrorError as mexc:
+        if no_fallback:
+            # The app drives the HF fallback itself (probe HF reachability,
+            # then ask the user) — don't silently try HF here, which on a
+            # blocked network just fails again with a confusing "both sources
+            # failed".
+            log(f"mirror failed ({mexc}); --no-fallback set, not trying HuggingFace")
+            raise MirrorError(str(mexc)) from mexc
+        print(f"    mirror unavailable ({mexc}); falling back to HuggingFace", file=sys.stderr)
+        log(f"mirror failed ({mexc}); falling back to HuggingFace")
+        try:
+            path = download(spec, hf, token=token if spec.gated else None)
+            # The mirror left a partial staging tarball; HF wrote the real
+            # cache dir, so drop the now-useless partial.
+            cleanup_staging(spec, hf)
+            return path
+        except GatedModelError:
+            raise
+        except Exception as hexc:  # noqa: BLE001
+            # Both sources failed. Name both — a China user who only sees the
+            # bare HF timeout has no idea the mirror was even tried (or how to
+            # report it).
+            log(f"HuggingFace fallback also failed: {hexc}")
+            raise RuntimeError(
+                f"both download sources failed:\n"
+                f"      mirror {mirror_base}: {mexc}\n"
+                f"      HuggingFace ({spec.hf_repo}): {hexc}\n"
+                f"      Check your network connection, then retry; "
+                f"if the mirror URL is unreachable, report it."
+            ) from hexc
 
 
 def _remove_blocker(spec, cfg) -> tuple[str, str] | None:
@@ -1236,6 +1306,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--no-fallback", action="store_true",
                    help="mirror only — do NOT auto-fall back to HuggingFace on failure "
                         "(the app orchestrates the HF fallback itself, gated on a reachability probe)")
+    d.add_argument("--legacy-build", action="store_true",
+                   help="for a model whose current weights only Mynah's mirror has (e.g. "
+                        "qwen3-asr-1.7b), fetch its earlier build (Qwen/Qwen3-ASR-1.7B, fp16) "
+                        "through the configured source instead; other models are unaffected")
     rm = msub.add_parser("remove", help="delete ONE downloaded model from the HF cache "
                                         "(disabling an instance does NOT free disk)")
     rm.add_argument("id", help="a registry id (see `mynah models list`)")

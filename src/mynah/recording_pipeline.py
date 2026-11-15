@@ -68,8 +68,28 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 SAMPLE_RATE = 16_000
-DEFAULT_MODEL = "Qwen/Qwen3-ASR-1.7B"
+# The registry id whose weights this pipeline loads when no --model is named.
+DEFAULT_MODEL_ID = "qwen3-asr-1.7b"
 DEFAULT_ALIGNER = "Qwen/Qwen3-ForcedAligner-0.6B"
+
+
+def default_model() -> str:
+    """The repo to load when no model is named: whatever the registry's
+    Accurate model serves on this Mac (TASK-210) — Mynah's 8-bit build when
+    it is whole, else the earlier fp16 build an older Mynah downloaded, else
+    the 8-bit name (so a load error names the weights to fetch). The 8-bit
+    build exists only on Mynah's mirror, so it is loaded with the hub offline:
+    nobody else's repo of that name may stand in for it."""
+    import os
+
+    from . import paths
+    from .models import registry, serving_repo
+
+    spec = registry.get(DEFAULT_MODEL_ID)
+    repo = serving_repo(spec, paths.default_hf_home())
+    if spec.mirror_only and repo == spec.hf_repo:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    return repo
 
 SENTENCE_END = frozenset("。！？!?…")
 CLOSERS = frozenset("”’」』）》】〕)\"'")
@@ -581,7 +601,7 @@ class RecordingPipeline:
         self._load_speaker_pipeline = load_speaker_pipeline or _default_speaker_pipeline
 
     @classmethod
-    def load(cls, model: str = DEFAULT_MODEL, *, aligner_model: str = DEFAULT_ALIGNER,
+    def load(cls, model: str | None = None, *, aligner_model: str = DEFAULT_ALIGNER,
              dtype: str = "float16") -> "RecordingPipeline":
         import mlx.core as mx
         from mlx_qwen3_asr.forced_aligner import ForcedAligner
@@ -594,7 +614,7 @@ class RecordingPipeline:
         silence_guard()   # skip digitally silent chunks (TASK-177)
         dt = {"float16": mx.float16, "float32": mx.float32,
               "bfloat16": mx.bfloat16}.get(dtype, mx.float16)
-        return cls(Session(model, dtype=dt),
+        return cls(Session(model or default_model(), dtype=dt),
                    ForcedAligner(model_path=aligner_model, dtype=dt, backend="mlx"))
 
     def require_aligner(self) -> None:
@@ -741,7 +761,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                      "speakers, as JSON. Takes no hint or vocabulary, by design."))
     p.add_argument("audio", help="audio file (anything ffmpeg reads)")
     p.add_argument("-o", "--output", required=True, help="JSON file to write")
-    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--model", default=None,
+                   help="repo to load (default: what the registry's Accurate model serves here)")
     p.add_argument("--language", default=None, help="force a language (default: detect)")
     p.add_argument("--min-speakers", type=int, default=1)
     p.add_argument("--max-speakers", type=int, default=8)
@@ -762,6 +783,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         p.error(f"no such audio file: {audio}")
 
     _ensure_pyannote_token()
+    args.model = args.model or default_model()
     pipe = RecordingPipeline.load(args.model)
     t_loaded = time.monotonic()
     try:

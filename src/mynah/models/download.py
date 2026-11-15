@@ -170,8 +170,7 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
     """
     cur = _status_current(spec, hf_home)
     legacy = legacy_variants(spec)
-    legacy_bytes = sum(_dir_size(_repo_cache_dir(hf_home, v.hf_repo)) for v in legacy)
-    cur.legacy_on_disk_bytes = legacy_bytes
+    cur.legacy_on_disk_bytes = sum(_bytes_held(hf_home, v) for v in legacy)
     if cur.present:
         cur.serving_repo = spec.hf_repo
         return cur
@@ -183,6 +182,20 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
             cur.serving_repo = cur.legacy_repo = v.hf_repo
             return cur
     return cur
+
+
+def _bytes_held(hf_home: Path, spec: ModelSpec) -> int:
+    """Everything `spec`'s weights hold on disk: the cache dir plus a mirror
+    staging tarball beside it (a half-downloaded earlier build is otherwise
+    invisible, TASK-210 L1). What removing them would free."""
+    held = _dir_size(_repo_cache_dir(hf_home, spec.hf_repo))
+    try:
+        staging = _staging_path(hf_home, spec)
+        if staging.exists():
+            held += staging.stat().st_size
+    except OSError:
+        pass
+    return held
 
 
 def serving_repo(spec: ModelSpec, hf_home: Path) -> str:
@@ -372,7 +385,8 @@ def download(spec: ModelSpec, hf_home: Path, token: str | None = None) -> str:
         # worst somebody else's repo of that name.
         raise MirrorOnlyError(
             f"'{spec.id}' ({spec.hf_repo}) is only on Mynah's model mirror, not "
-            f"on Hugging Face. Set the download source to the mirror and retry.")
+            f"on Hugging Face. `mynah models download {spec.id}` fetches it from "
+            f"the mirror, or its earlier build when the mirror cannot serve it.")
     from huggingface_hub import snapshot_download
     from huggingface_hub.utils import GatedRepoError, HfHubHTTPError
 
@@ -428,6 +442,11 @@ class MirrorError(RuntimeError):
     """A self-hosted mirror download failed — the caller should fall back to HF."""
 
 
+class MirrorManifestError(MirrorError):
+    """The mirror's manifest.json could not be read at all (mirror unreachable),
+    so asking the same mirror for another tarball a moment later is pointless."""
+
+
 def resolve_source(cfg) -> tuple[str, str]:
     """Resolve the model download source: (source, mirror_base_url).
 
@@ -469,7 +488,7 @@ def _fetch_manifest(base_url: str, *, retries: int = 3, base_delay: float = 0.5,
                 log(f"manifest fetch attempt {i + 1}/{retries} failed: {exc}")
             if i + 1 < retries:
                 time.sleep(base_delay * (i + 1))
-    raise MirrorError(f"cannot read mirror manifest ({manifest_url}): {last}")
+    raise MirrorManifestError(f"cannot read mirror manifest ({manifest_url}): {last}")
 
 
 def _sha256_file(path: Path) -> str:
