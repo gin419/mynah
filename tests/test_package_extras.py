@@ -4,7 +4,7 @@ Only the aligner's Apache-2.0 weights are used, and they arrive from the mirror.
 Its Python extra (nagisa, soynlp) is GPL-3.0 and must stay out of the payload.
 These tests pin that without building a .pkg:
 
-* the extras package-backend.sh installs are exactly diarize and fire, and CI
+* the extras package-backend.sh installs are exactly diarize and fire-mlx, and CI
   installs the same ones;
 * walking uv.lock from mynah with those extras never reaches nagisa or soynlp;
 * the build's own guard (`gpl-check`) fails an interpreter that can import
@@ -29,8 +29,8 @@ def _pkg_extras() -> list[str]:
     return m.group(1).split(",")
 
 
-def test_the_pkg_installs_only_diarize_and_fire():
-    assert _pkg_extras() == ["diarize", "fire"]
+def test_the_pkg_installs_only_diarize_and_fire_mlx():
+    assert _pkg_extras() == ["diarize", "fire-mlx"]
     text = SCRIPT.read_text()
     assert '"$ROOT[$PKG_EXTRAS]"' in text, "pip must install exactly PKG_EXTRAS"
     installs = [ln for ln in text.splitlines()
@@ -72,7 +72,8 @@ def _reachable(lock: dict, root: str, extras: list[str]) -> set[str]:
 def test_uv_lock_with_the_pkg_extras_never_reaches_the_gpl_modules():
     lock = tomllib.loads((ROOT / "uv.lock").read_text())
     shipped = _reachable(lock, "mynah", _pkg_extras())
-    assert {"pyannote-audio", "sherpa-onnx", "mlx-qwen3-asr"} <= shipped
+    assert {"pyannote-audio", "mlx-audio", "mlx-qwen3-asr"} <= shipped
+    assert "sherpa-onnx" not in shipped
     assert not shipped & GPL, f"the .pkg would ship {shipped & GPL}"
     # The walk does find them through [aligner], so it is not vacuous.
     assert GPL <= _reachable(lock, "mynah", ["aligner"])

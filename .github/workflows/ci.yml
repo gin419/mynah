@@ -52,7 +52,7 @@ jobs:
       # release would ship — and this repo has already shipped one version whose
       # uv.lock lagged pyproject.toml (0.2.3, fixed in a follow-up commit).
       #
-      # `--extra diarize --extra fire` MIRRORS PKG_EXTRAS in scripts/package-backend.sh (pinned
+      # `--extra diarize --extra fire-mlx` MIRRORS PKG_EXTRAS in scripts/package-backend.sh (pinned
       # by tests/test_package_extras.py) — the extras the
       # shipped .pkg actually installs. Not --all-extras, and the first CI run
       # is why: --all-extras additionally pulls `aligner`, whose transitive
@@ -65,7 +65,7 @@ jobs:
       # redistribution check, so it must see exactly the redistributed set.
       # If package-backend.sh ever changes its extras, change them here too.
       - name: Install dependencies (same extras the .pkg ships)
-        run: uv sync --frozen --extra diarize --extra fire --extra dev
+        run: uv sync --frozen --extra diarize --extra fire-mlx --extra dev
 
       - name: pytest
-        run: uv run --frozen --extra diarize --extra fire --extra dev pytest -q
+        run: uv run --frozen --extra diarize --extra fire-mlx --extra dev pytest -q

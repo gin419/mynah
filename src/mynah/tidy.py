@@ -1,8 +1,7 @@
 """Deterministic text tidy for FireRedASR2 output ("整理大小写与标点").
 
-FireRedASR2 (sherpa-onnx build) emits English in ALL CAPS and almost no
-punctuation; the MLX build lower-cases everything. This module repairs that
-with plain rules — no model, no network, no randomness.
+The MLX build emits lowercase English with almost no punctuation. This module
+repairs that with plain rules — no model, no network, no randomness.
 
 Hard guarantees (tested):
   * Chinese characters and digits are NEVER changed, reordered or removed.
