@@ -13,7 +13,6 @@ why. `load()` now raises `ConfigError` for an empty document or a missing/blank
 """
 from __future__ import annotations
 
-import sys
 import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -61,14 +60,6 @@ class ServerCfg:
 
 
 FALLBACK_CHOICES = ("qwen3-asr-0.6b", "qwen3-asr-1.7b", "off")
-
-# The ONNX FireRed build is gone. A config that still names that engine or
-# model id is pointed at the default dictation model, not the MLX weights
-# (the user may not have them). Other unknown engines are left alone.
-_REMOVED_FIRERED_ENGINE = "fireredasr-sherpa"
-_REMOVED_FIRERED_MODEL = "fireredasr2-aed"
-_REMOVED_FIRERED_FALLBACK_ENGINE = "qwen3-mlx"
-_REMOVED_FIRERED_FALLBACK_MODEL = "qwen3-asr-0.6b"
 
 # What config.load() trims off [server].api_key (TASK-192): the whitespace HTTP
 # itself treats as padding, and nothing wider.
@@ -260,43 +251,9 @@ def load() -> Config:
         instances.append(InstanceCfg(**_pick(raw, InstanceCfg)))
     if not instances:
         instances = default_instances()
-    instances = _retire_removed_firered(instances)
 
     return Config(server=server, instances=instances, cleanup=cleanup, diarization=diar,
                   models=mdl, paths=pth)
-
-
-def _is_removed_firered(inst: InstanceCfg) -> bool:
-    return inst.engine == _REMOVED_FIRERED_ENGINE or inst.model == _REMOVED_FIRERED_MODEL
-
-
-def _retire_removed_firered(instances: list[InstanceCfg]) -> list[InstanceCfg]:
-    """Rewrite a removed ONNX FireRed selection to Qwen3-ASR 0.6B.
-
-    In memory always, so the supervisor does not look up a deleted engine.
-    Persisted with set_instance_fields, which edits the file in place and does
-    not call load() (no recursion). One stderr line either way.
-    """
-    if not any(_is_removed_firered(inst) for inst in instances):
-        return instances
-    engine, model = _REMOVED_FIRERED_FALLBACK_ENGINE, _REMOVED_FIRERED_FALLBACK_MODEL
-    out = [
-        replace(inst, engine=engine, model=model) if _is_removed_firered(inst) else inst
-        for inst in instances
-    ]
-    saved = True
-    for inst in instances:
-        if not _is_removed_firered(inst):
-            continue
-        try:
-            set_instance_fields(inst.role, {"engine": engine, "model": model})
-        except (ConfigError, OSError):
-            saved = False
-    msg = "the ONNX FireRed engine was removed; dictation fell back to Qwen3-ASR 0.6B"
-    if not saved:
-        msg += " (config file was not updated)"
-    print(msg, file=sys.stderr)
-    return out
 
 
 def _pick(raw: dict, cls) -> dict:

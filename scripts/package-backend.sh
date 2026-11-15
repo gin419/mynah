@@ -37,7 +37,7 @@ PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/
 INSTALL_ROOT="/usr/local/mynah"        # fixed on-disk location
 # The ONLY extras the .pkg installs. Never [aligner] (nagisa, soynlp: GPL-3.0,
 # DECISIONS §14); tests/test_package_extras.py pins this line and walks uv.lock.
-PKG_EXTRAS="diarize,fire-mlx"
+PKG_EXTRAS="diarize,fire"
 # Modules of the GPL-3.0 [aligner] extra that must not import in the payload.
 GPL_MODULES="nagisa soynlp"
 PKG_ID="ai.mynah.backend"
@@ -89,8 +89,8 @@ stage() {
 
   log "installing mynah + deps into the bundled interpreter"
   "$PY" -m pip install --upgrade pip >/dev/null
-  # [fire-mlx] adds the mlx-audio runtime for the OPTIONAL FireRedASR2 engine;
-  # its weights stay an on-demand download, never shipped in the pkg.
+  # [fire] adds the sherpa-onnx runtime (~12 MB) for the OPTIONAL FireRedASR2 engine;
+  # its 1.3 GB weights stay an on-demand download, never shipped in the pkg.
   # [diarize] is required: the default config enables diarize=true on the
   # meeting engine, and pyannote/torch live only in that extra — a pkg built
   # without it ships the silent meeting-500 trap. Constraints come from
@@ -106,7 +106,7 @@ stage() {
   log "installing mynah[$PKG_EXTRAS] (the only extras the pkg ships)"
   "$PY" -m pip install "$ROOT[$PKG_EXTRAS]" -c "$BUILD/constraints.txt"
   log "smoke-testing the staged interpreter (mynah + torch + pyannote import)"
-  "$PY" -c "import mynah, torch, pyannote.audio, mlx_audio" \
+  "$PY" -c "import mynah, torch, pyannote.audio, sherpa_onnx" \
     || { echo "staged interpreter failed the import smoke test" >&2; exit 1; }
   # The [aligner] extra (nagisa, soynlp: GPL-3.0) must never ship (DECISIONS §14).
   # Only the aligner's Apache-2.0 weights are used, fetched from the mirror; a
@@ -222,7 +222,7 @@ PLIST
   # full stack — a signature that breaks torch/mlx should fail the build here,
   # not on a user's machine.
   log "post-sign smoke test (hardened runtime live)"
-  "$STAGE$INSTALL_ROOT/python/bin/python3" -c "import mynah, torch, pyannote.audio, mlx_audio" \
+  "$STAGE$INSTALL_ROOT/python/bin/python3" -c "import mynah, torch, pyannote.audio, sherpa_onnx" \
     || { echo "signed interpreter failed the import smoke test" >&2; exit 1; }
   log "stage deep-signed"
 }
