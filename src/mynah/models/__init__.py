@@ -3,6 +3,7 @@ from .download import (  # noqa: F401
     CacheStatus,
     GatedModelError,
     MirrorError,
+    MirrorManifestError,
     MirrorOnlyError,
     RemoveResult,
     UnsafeCachePath,

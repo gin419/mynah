@@ -79,8 +79,9 @@ QWEN_CREDIT = "Qwen · Alibaba"
 FIRERED_CREDIT = "FireRedASR2 · Xiaohongshu FireRedTeam (ONNX int8 conversion by k2-fsa / sherpa-onnx)"
 # Mynah's own 8-bit build of Qwen3-ASR-1.7B (TASK-210): built by
 # scripts/quantize_asr.py from QWEN_17B_SOURCE at QWEN_17B_REVISION and served
-# from the mirror only. The namespace is a placeholder until Gin decides where
-# (if anywhere) on Hugging Face it is published; it only names the cache dir.
+# from the mirror only: Gin decided (2026-11-15) not to publish it on Hugging
+# Face, so the name only names the cache dir and is never asked of the hub.
+# When the mirror cannot serve it, downloads fall back to the fp16 legacy build.
 QWEN_17B_SOURCE = "Qwen/Qwen3-ASR-1.7B"
 QWEN_17B_REVISION = "7278e1e70fe206f11671096ffdd38061171dd6e5"
 QWEN_17B_8BIT_REPO = "mynah-ai/Qwen3-ASR-1.7B-8bit"
