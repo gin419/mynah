@@ -1,0 +1,269 @@
+{
+ "version": "v1",
+ "salt": "mynah-bench-v1",
+ "subsets": {
+  "cs_ascend": {
+   "slice": "A",
+   "metric": "MER",
+   "cs": true,
+   "desc": "ASCEND test+validation (HK zh-en code-switching)"
+  },
+  "cs_yodas": {
+   "slice": "A",
+   "metric": "MER",
+   "cs": true,
+   "desc": "CS-YODAS-zh clean/test (YouTube zh-en, caption refs)"
+  },
+  "mtg_ali_near": {
+   "slice": "B",
+   "metric": "CER",
+   "desc": "AliMeeting Test, headset near-field"
+  },
+  "mtg_ali_far": {
+   "slice": "B",
+   "metric": "CER",
+   "desc": "AliMeeting Test, far-field array ch0"
+  },
+  "mtg_aishell4": {
+   "slice": "B",
+   "metric": "CER",
+   "desc": "AISHELL-4 test, far-field array ch0"
+  },
+  "long_ali": {
+   "slice": "B",
+   "metric": "CER",
+   "long": true,
+   "desc": "AliMeeting Test, 2 whole sessions far-field ch0"
+  },
+  "read_aishell1": {
+   "slice": "C",
+   "metric": "CER",
+   "desc": "AISHELL-1 test (read Mandarin)"
+  },
+  "read_fleurs": {
+   "slice": "C",
+   "metric": "CER",
+   "desc": "FLEURS cmn_hans_cn test (read Mandarin)"
+  },
+  "en_libri_clean": {
+   "slice": "D",
+   "metric": "WER",
+   "desc": "LibriSpeech test-clean"
+  },
+  "en_libri_other": {
+   "slice": "D",
+   "metric": "WER",
+   "desc": "LibriSpeech test-other"
+  }
+ },
+ "sources": {
+  "ascend": {
+   "repo": "CAiRE/ASCEND",
+   "rev": "737e9800ae31be9932ba8464c80366559bd28424",
+   "files": {
+    "test": "main/test-00000-of-00001.parquet",
+    "validation": "main/validation-00000-of-00001.parquet"
+   },
+   "text_col": "transcription",
+   "subsets": {
+    "cs_ascend": null
+   },
+   "t2s": true,
+   "licence": "CC-BY-SA-4.0",
+   "page": "https://huggingface.co/datasets/CAiRE/ASCEND",
+   "split": "test + validation",
+   "downloads": [
+    {
+     "url": "https://huggingface.co/datasets/CAiRE/ASCEND/resolve/737e9800ae31be9932ba8464c80366559bd28424/main/test-00000-of-00001.parquet",
+     "sha256": "a4c81d2b5ed6124f052089a695972808c16e0ce0c365ec9773c5d1a8fcf043a7",
+     "bytes": 105756434
+    },
+    {
+     "url": "https://huggingface.co/datasets/CAiRE/ASCEND/resolve/737e9800ae31be9932ba8464c80366559bd28424/main/validation-00000-of-00001.parquet",
+     "sha256": "3bdec53d2abfd3dd4f0d86a6df4e27e60f20660edc9b66055ae0ef8ec05cf7e2",
+     "bytes": 106532266
+    }
+   ],
+   "utterances": 2445,
+   "hours": {
+    "cs_ascend": 1.841
+   }
+  },
+  "yodas": {
+   "repo": "georgechang8/code_switch_yodas_zh",
+   "rev": "6def75d98d5081bbe9aab08bcc48d9741ab6e7e9",
+   "files": {
+    "test": "clean/test-00000-of-00001.parquet"
+   },
+   "text_col": "text",
+   "subsets": {
+    "cs_yodas": null
+   },
+   "t2s": true,
+   "licence": "CC-BY-3.0",
+   "page": "https://huggingface.co/datasets/georgechang8/code_switch_yodas_zh",
+   "split": "clean/test",
+   "downloads": [
+    {
+     "url": "https://huggingface.co/datasets/georgechang8/code_switch_yodas_zh/resolve/6def75d98d5081bbe9aab08bcc48d9741ab6e7e9/clean/test-00000-of-00001.parquet",
+     "sha256": "74d989330344d774c63ab03975b65b5b942a14bd99c8dba44f7c04c5e4ce2147",
+     "bytes": 253090235
+    }
+   ],
+   "utterances": 3802,
+   "hours": {
+    "cs_yodas": 2.192
+   }
+  },
+  "librispeech": {
+   "urls": {
+    "en_libri_clean": [
+     "https://openslr.elda.org/resources/12/test-clean.tar.gz",
+     "https://openslr.trmal.net/resources/12/test-clean.tar.gz"
+    ],
+    "en_libri_other": [
+     "https://openslr.elda.org/resources/12/test-other.tar.gz",
+     "https://openslr.trmal.net/resources/12/test-other.tar.gz"
+    ]
+   },
+   "subsets": {
+    "en_libri_clean": 0.5,
+    "en_libri_other": 0.5
+   },
+   "licence": "CC-BY-4.0",
+   "page": "https://www.openslr.org/12/",
+   "split": "test-clean, test-other",
+   "downloads": [
+    {
+     "url": "https://openslr.elda.org/resources/12/test-clean.tar.gz",
+     "sha256": "39fde525e59672dc6d1551919b1478f724438a95aa55f874b576be21967e6c23",
+     "bytes": 346663984
+    },
+    {
+     "url": "https://openslr.elda.org/resources/12/test-other.tar.gz",
+     "sha256": "d09c181bba5cf717b3dee7d4d592af11a3ee3a09e08ae025c5506f6ebe961c29",
+     "bytes": 328757843
+    }
+   ],
+   "utterances": 518,
+   "hours": {
+    "en_libri_clean": 0.5,
+    "en_libri_other": 0.501
+   }
+  },
+  "fleurs": {
+   "repo": "google/fleurs",
+   "rev": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+   "audio": "data/cmn_hans_cn/audio/test.tar.gz",
+   "tsv": "data/cmn_hans_cn/test.tsv",
+   "subsets": {
+    "read_fleurs": 1.0
+   },
+   "licence": "CC-BY-4.0",
+   "page": "https://huggingface.co/datasets/google/fleurs",
+   "split": "cmn_hans_cn test",
+   "downloads": [
+    {
+     "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cmn_hans_cn/test.tsv",
+     "sha256": "5734461648f816181d7dab5fc79204b18c4b9bc2cd5138225b25c72d18385d21",
+     "bytes": 491487
+    },
+    {
+     "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cmn_hans_cn/audio/test.tar.gz",
+     "sha256": "09d19ad18f5d7e91076880807e866cd16abd924c7052b55f71cdae91714fc166",
+     "bytes": 525346466
+    }
+   ],
+   "utterances": 311,
+   "hours": {
+    "read_fleurs": 1.001
+   }
+  },
+  "aishell1": {
+   "urls": [
+    "https://openslr.elda.org/resources/33/data_aishell.tgz",
+    "https://openslr.trmal.net/resources/33/data_aishell.tgz"
+   ],
+   "subsets": {
+    "read_aishell1": 1.0
+   },
+   "licence": "Apache-2.0",
+   "page": "https://www.openslr.org/33/",
+   "split": "test (20 speakers)",
+   "downloads": [
+    {
+     "url": "https://openslr.elda.org/resources/33/data_aishell.tgz",
+     "sha256": "a4a0313cde0a933e0e01a451f77de0a23d6c942f4694af5bb7f40b9dc38143fe",
+     "bytes": 15582913665
+    }
+   ],
+   "utterances": 710,
+   "hours": {
+    "read_aishell1": 1.001
+   }
+  },
+  "aishell4": {
+   "urls": [
+    "https://openslr.elda.org/resources/111/test.tar.gz",
+    "https://openslr.trmal.net/resources/111/test.tar.gz"
+   ],
+   "subsets": {
+    "mtg_aishell4": 1.0
+   },
+   "licence": "CC-BY-SA-4.0",
+   "page": "https://www.openslr.org/111/",
+   "split": "test",
+   "downloads": [
+    {
+     "url": "https://openslr.elda.org/resources/111/test.tar.gz",
+     "sha256": "7e5d306b5f18ab66fcd7e0380c90979b47fd9576bfa8e67e6353bdec7c14a35a",
+     "bytes": 5241010904
+    }
+   ],
+   "utterances": 865,
+   "hours": {
+    "mtg_aishell4": 1.021
+   }
+  },
+  "alimeeting": {
+   "urls": [
+    "https://speech-lab-share-data.oss-cn-shanghai.aliyuncs.com/AliMeeting/openlr/Test_Ali.tar.gz"
+   ],
+   "subsets": {
+    "mtg_ali_near": 2.0,
+    "mtg_ali_far": 1.5,
+    "long_ali": 2
+   },
+   "licence": "CC-BY-SA-4.0",
+   "page": "https://www.openslr.org/119/",
+   "split": "Test_Ali",
+   "downloads": [
+    {
+     "url": "https://speech-lab-share-data.oss-cn-shanghai.aliyuncs.com/AliMeeting/openlr/Test_Ali.tar.gz",
+     "sha256": "42407625b774a44fe34f2f25ca99116f090bec901f5ab81196b89f683a8b7bfa",
+     "bytes": 9555497666
+    }
+   ],
+   "utterances": 4510,
+   "hours": {
+    "long_ali": 1.087,
+    "mtg_ali_near": 2.006,
+    "mtg_ali_far": 1.507
+   }
+  }
+ },
+ "hours": {
+  "cs_ascend": 1.841,
+  "cs_yodas": 2.192,
+  "mtg_ali_near": 2.006,
+  "mtg_ali_far": 1.507,
+  "mtg_aishell4": 1.021,
+  "long_ali": 1.087,
+  "read_aishell1": 1.001,
+  "read_fleurs": 1.001,
+  "en_libri_clean": 0.5,
+  "en_libri_other": 0.501
+ },
+ "total_hours": 12.657,
+ "utterances": 13161
+}
