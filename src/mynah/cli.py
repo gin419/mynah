@@ -487,7 +487,7 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
         log(f"==> download {spec.id} ({spec.hf_repo}) mirror-only build, "
             f"mirror={default_base} (source={source or 'official'})")
         try:
-            return download_from_mirror(spec, default_base, hf, log=log)
+            path = download_from_mirror(spec, default_base, hf, log=log)
         except Exception as exc:  # noqa: BLE001 - any failure: fall back
             if not earlier:
                 raise
@@ -499,6 +499,11 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
             print(f"    Mynah's build is not available ({exc}); downloading the "
                   f"earlier build {earlier[0].hf_repo} instead", file=sys.stderr)
             log(f"mirror-only build failed ({exc}); falling back to {earlier[0].hf_repo}")
+        else:
+            # Outside the try: a hiccup while tidying up must never send a
+            # finished download down the fallback path.
+            _drop_earlier_build(spec, hf, log=log)
+            return path
         old = earlier[0]
         if model_status(old, hf).present:
             # The earlier build is already here and is what the engine runs:
@@ -515,6 +520,46 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
                                no_fallback=no_fallback, log=log,
                                mirror_failed=mirror_down if same_mirror else None,
                                label=f"{spec.id} (earlier build {old.hf_repo})")
+
+
+def _drop_earlier_build(spec, hf, *, log) -> int:
+    """Delete `spec`'s earlier build now that its current weights are here.
+
+    Gin's decision (2026-11-15): once the 8-bit Accurate build is downloaded
+    AND whole, the old 4.7 GB fp16 cache goes automatically; until then the
+    fp16 build keeps serving. Called only right after the current weights
+    arrived from the mirror (sha256-verified against the manifest when it
+    lists one); remove_legacy() checks again that they are whole on disk and
+    deletes nothing otherwise, so a download that fell back to the earlier
+    build (which then IS the model) never reaches this, and an uncertain
+    state keeps both builds.
+
+    A meeting engine already running on the fp16 weights is unaffected:
+    macOS keeps an unlinked file's data for every process that still has it
+    open or mapped, and the engine loads and warms its weights at start. It
+    switches to the 8-bit build on its next start (`mynah restart`, a crash,
+    the next login); nothing restarts it here, because no hook knows whether
+    a meeting is being transcribed right now.
+
+    Never raises: the download succeeded, and an earlier build left behind
+    only costs disk (`models remove` still frees it). Returns bytes freed."""
+    from .models import remove_legacy
+
+    if not spec.legacy_repos:
+        return 0
+    try:
+        res = remove_legacy(spec, hf)
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        print(f"    could not delete the earlier build ({exc}); it stays on disk "
+              f"until `mynah models remove {spec.id}`", file=sys.stderr)
+        log(f"earlier build of {spec.id} not deleted: {exc}")
+        return 0
+    if not res.removed:
+        return 0
+    print(f"    deleted the earlier build ({res.path}), freed {_human_bytes(res.freed_bytes)}; "
+          f"the engine switches to {spec.hf_repo} on its next start")
+    log(f"deleted earlier build of {spec.id}: {res.path}, freed {res.freed_bytes} bytes")
+    return res.freed_bytes
 
 
 def _download_as_before(spec, hf, *, source: str, mirror_base: str, token, no_fallback: bool,
@@ -620,14 +665,19 @@ def _models_remove(args, cfg, hf) -> int:
     promised "frees disk space" for an action that freed none — the only way to
     actually reclaim anything was `uninstall --models`, all five models at once.
 
+    `--partial` deletes only an unfinished download of the current weights
+    (never an earlier build the model still runs on, never whole weights), so
+    the required/running refusals do not apply to it.
+
     Exit codes: 0 removed (or already absent), 2 unknown id, 3 refused
     (required/running), 1 the delete itself failed. In --json mode the `error`
     field is the contract; stdout carries the JSON object and nothing else.
     """
-    from .models import registry, remove as remove_model, UnsafeCachePath
+    from .models import registry, remove as remove_model, remove_partial, UnsafeCachePath
 
     json_mode = getattr(args, "json", False)
     force = bool(getattr(args, "force", False))
+    partial = bool(getattr(args, "partial", False))
 
     try:
         spec = registry.get(args.id)
@@ -641,7 +691,9 @@ def _models_remove(args, cfg, hf) -> int:
         return 2
 
     warning = ""
-    blocker = _remove_blocker(spec, cfg)
+    # --partial (TASK-210) deletes only an unfinished download of the current
+    # weights: nothing an engine runs on, so neither hazard applies.
+    blocker = None if partial else _remove_blocker(spec, cfg)
     if blocker:
         code, detail = blocker
         if not force:
@@ -665,7 +717,7 @@ def _models_remove(args, cfg, hf) -> int:
             print("!" * 72, file=sys.stderr)
 
     try:
-        res = remove_model(spec, hf)
+        res = remove_partial(spec, hf) if partial else remove_model(spec, hf)
     except (UnsafeCachePath, OSError) as exc:
         detail = f"{spec.id}: {exc}"
         if json_mode:
@@ -675,19 +727,23 @@ def _models_remove(args, cfg, hf) -> int:
         return 1
 
     if not res.removed:
+        note = "no unfinished download" if partial else "not present"
         if json_mode:
-            print(json.dumps({"removed": None, "freed_bytes": 0, "note": "not present"}))
+            print(json.dumps({"removed": None, "freed_bytes": 0, "note": note}))
         else:
-            print(f"{spec.id}: not present — nothing to remove.")
+            print(f"{spec.id}: {note} — nothing to remove.")
         return 0
 
     payload = {"removed": spec.id, "freed_bytes": res.freed_bytes, "path": res.path}
+    if partial:
+        payload["partial"] = True
     if warning:
         payload["warning"] = warning
     if json_mode:
         print(json.dumps(payload))
     else:
-        print(f"removed {spec.id} — freed {_human_bytes(res.freed_bytes)}")
+        what = f"the unfinished download of {spec.id}" if partial else spec.id
+        print(f"removed {what} — freed {_human_bytes(res.freed_bytes)}")
         print(f"  {res.path}")
     return 0
 
@@ -1323,6 +1379,10 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--force", action="store_true",
                     help="delete even if an enabled instance still references the model, "
                          "or its engine is still running (that role will fail to start)")
+    rm.add_argument("--partial", action="store_true",
+                    help="delete only an unfinished download of the model's current weights; "
+                         "an earlier build it still runs on (e.g. qwen3-asr-1.7b's fp16 one) "
+                         "stays, and whole current weights are left alone")
     us = msub.add_parser("use", help="choose the dictation engine/model (must be downloaded)")
     us.add_argument("id", help="a selectable registry id (see `mynah models list --json`)")
     us.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
