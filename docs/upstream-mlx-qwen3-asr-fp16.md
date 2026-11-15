@@ -2,7 +2,7 @@
 
 > **Draft — not posted.** Target: <https://github.com/moona3k/mlx-qwen3-asr/issues>.
 > Whether and when to post is the owner's call. Mynah ships its own workaround
-> meanwhile (`src/mynah/fp16_decode.py`, TASK-193).
+> meanwhile (`src/mynah/fp16_decode.py`, TASK-212).
 
 ---
 

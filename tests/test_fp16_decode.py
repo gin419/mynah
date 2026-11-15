@@ -1,4 +1,4 @@
-"""fp16 decode fix (TASK-193) — zero model weights.
+"""fp16 decode fix (TASK-212) — zero model weights.
 
 The real upstream ``AudioEncoder`` is built with a tiny config and random
 weights, then cast to fp16 exactly the way ``load_models`` casts a loaded model
