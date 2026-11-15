@@ -10,6 +10,16 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class LegacyRepo:
+    """Weights a model id used to download, still accepted when they are the
+    only ones on disk (TASK-210): an install that updated its backend keeps
+    working on them until the current weights arrive. Never downloaded."""
+    hf_repo: str
+    approx_bytes: int
+    quant: str = "fp16"
+
+
+@dataclass(frozen=True)
 class ModelSpec:
     id: str  # stable local id, referenced from config.toml
     engine: str  # backend id, e.g. "qwen3-mlx"
@@ -31,10 +41,32 @@ class ModelSpec:
     # default set referenced by enabled instances on a fresh install.
     advanced: bool = False
     display_name: str = ""  # human label for the app UI (additive)
+    # Weights Mynah converted itself (TASK-210). `source_repo` is the upstream
+    # repo they were made from, the one licence notices and links name;
+    # `modification` says what Mynah changed (Apache-2.0 §4(b)).
+    source_repo: str = ""
+    modification: str = ""
+    # Only Mynah's mirror carries these weights: never fetched from Hugging
+    # Face (the downloader refuses, and engines load them with the hub
+    # offline), so nobody else's repo of the same name can ever stand in.
+    mirror_only: bool = False
+    # Key of the tarball in the mirror's manifest.json; defaults to `id`. A
+    # model that changes weights takes a new key, so backends already shipped
+    # keep finding the tarball they know under the old one.
+    mirror_key: str = ""
+    legacy_repos: tuple[LegacyRepo, ...] = ()
 
     @property
     def approx_gb(self) -> float:
         return self.approx_bytes / 1_000_000_000
+
+    @property
+    def manifest_key(self) -> str:
+        return self.mirror_key or self.id
+
+    @property
+    def upstream_repo(self) -> str:
+        return self.source_repo or self.hf_repo
 
 
 GB = 1_000_000_000
@@ -45,6 +77,19 @@ CCBY4 = "CC-BY-4.0"
 CCBY4_URL = "https://creativecommons.org/licenses/by/4.0/"
 QWEN_CREDIT = "Qwen · Alibaba"
 FIRERED_CREDIT = "FireRedASR2 · Xiaohongshu FireRedTeam (ONNX int8 conversion by k2-fsa / sherpa-onnx)"
+# Mynah's own 8-bit build of Qwen3-ASR-1.7B (TASK-210): built by
+# scripts/quantize_asr.py from QWEN_17B_SOURCE at QWEN_17B_REVISION and served
+# from the mirror only. The namespace is a placeholder until Gin decides where
+# (if anywhere) on Hugging Face it is published; it only names the cache dir.
+QWEN_17B_SOURCE = "Qwen/Qwen3-ASR-1.7B"
+QWEN_17B_REVISION = "7278e1e70fe206f11671096ffdd38061171dd6e5"
+QWEN_17B_8BIT_REPO = "mynah-ai/Qwen3-ASR-1.7B-8bit"
+QWEN_17B_8BIT_MOD = ("Quantized by Mynah: every Linear and Embedding weight converted "
+                     "to 8-bit (MLX affine quantization, group size 64); all other "
+                     "tensors cast to float16; the tied lm_head is not stored (rebuilt "
+                     "from the token embedding at load). Config, tokenizer and "
+                     "processor files unchanged. Built from revision "
+                     f"{QWEN_17B_REVISION[:7]} with scripts/quantize_asr.py.")
 FIRERED_MLX_CREDIT = ("FireRedASR2 · Xiaohongshu FireRedTeam (MLX conversion by mlx-community; "
                       "runtime mlx-audio, MIT)")
 
@@ -104,12 +149,27 @@ REGISTRY: list[ModelSpec] = [
         id="qwen3-asr-1.7b",
         display_name="Qwen3-ASR 1.7B (accurate)",
         engine="qwen3-mlx",
-        hf_repo="Qwen/Qwen3-ASR-1.7B",
+        hf_repo=QWEN_17B_8BIT_REPO,
         role="meeting",
-        approx_bytes=int(4.7 * GB),
-        quant="fp16",
-        notes="Accurate meetings / mixed CN-EN (RTF ~0.27).",
-        license=APACHE2, license_url=APACHE2_URL, attribution=QWEN_CREDIT,
+        # Measured 2026-11-15: the 8-bit snapshot is 2,174,384,569 bytes (one
+        # 2,169,903,339-byte model.safetensors + config/tokenizer/licence) and
+        # its mirror tarball about the same (8-bit weights barely compress).
+        # Keep >= real so the app's byte poll never reads 100% early.
+        approx_bytes=int(2.2 * GB),
+        quant="8bit",
+        notes="Accurate meetings / mixed CN-EN. Mynah's 8-bit build: same text "
+              "as fp16 on 129 public clips but one comma; ~2.2 GB to load "
+              "instead of 9.4 GB peak.",
+        license=APACHE2, license_url=APACHE2_URL,
+        attribution=f"{QWEN_CREDIT} · 8-bit quant by Mynah",
+        source_repo=QWEN_17B_SOURCE,
+        modification=QWEN_17B_8BIT_MOD,
+        mirror_only=True,
+        mirror_key="qwen3-asr-1.7b-8bit",
+        # The fp16 weights every install before TASK-210 downloaded (HF repo
+        # 4,698,521,512 bytes). Still served by the mirror under the old key
+        # for backends already shipped.
+        legacy_repos=(LegacyRepo(QWEN_17B_SOURCE, int(4.7 * GB), "fp16"),),
     ),
     ModelSpec(
         id="qwen3-aligner",

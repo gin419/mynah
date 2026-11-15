@@ -6,7 +6,7 @@ repos (pyannote) get a clear, actionable message instead of a raw traceback.
 from __future__ import annotations
 
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .registry import ModelSpec, get
@@ -17,7 +17,26 @@ class CacheStatus:
     spec: ModelSpec
     present: bool
     local_path: str | None
+    # Bytes of the CURRENT weights (plus a staging tarball): what a download
+    # progress bar measures. Legacy weights are counted separately below.
     on_disk_bytes: int
+    # The repo an engine should load: spec.hf_repo when its weights are whole,
+    # else a whole legacy repo (TASK-210), else None (nothing usable).
+    serving_repo: str | None = None
+    # Set when the model is present ONLY through legacy weights: an upgrade
+    # (the current weights) is available to download.
+    legacy_repo: str | None = None
+    # Bytes held by legacy weights on disk, whether or not they are still in
+    # use — what deleting them would free once the current ones are whole.
+    legacy_on_disk_bytes: int = 0
+
+
+def legacy_variants(spec: ModelSpec) -> list[ModelSpec]:
+    """`spec` as it was under each legacy repo, for the cache helpers below."""
+    return [replace(spec, hf_repo=lg.hf_repo, approx_bytes=lg.approx_bytes,
+                    quant=lg.quant, legacy_repos=(), mirror_only=False,
+                    source_repo="", modification="", mirror_key="")
+            for lg in spec.legacy_repos]
 
 
 def _repo_cache_dir(hf_home: Path, repo_id: str) -> Path:
@@ -142,7 +161,40 @@ def _mark_complete(cdir: Path) -> None:
 
 
 def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
-    """Is `spec` fully downloaded? Plus the bytes on disk (for progress bars).
+    """Is `spec` usable on this Mac? The current weights when they are whole;
+    otherwise whole legacy weights (TASK-210: an install that updated its
+    backend keeps working on what it has until the current weights arrive).
+
+    ``on_disk_bytes`` always describes the CURRENT weights, so a download's
+    progress poll is never fooled by a legacy copy beside it.
+    """
+    cur = _status_current(spec, hf_home)
+    legacy = legacy_variants(spec)
+    legacy_bytes = sum(_dir_size(_repo_cache_dir(hf_home, v.hf_repo)) for v in legacy)
+    cur.legacy_on_disk_bytes = legacy_bytes
+    if cur.present:
+        cur.serving_repo = spec.hf_repo
+        return cur
+    for v in legacy:
+        old = _status_current(v, hf_home)
+        if old.present:
+            cur.present = True
+            cur.local_path = old.local_path
+            cur.serving_repo = cur.legacy_repo = v.hf_repo
+            return cur
+    return cur
+
+
+def serving_repo(spec: ModelSpec, hf_home: Path) -> str:
+    """The repo id an engine should load for `spec` on this Mac: the current
+    weights when whole, else whole legacy weights, else spec.hf_repo (so the
+    error, if any, names the weights that are missing)."""
+    return status(spec, hf_home).serving_repo or spec.hf_repo
+
+
+def _status_current(spec: ModelSpec, hf_home: Path) -> CacheStatus:
+    """Are `spec`'s own weights (spec.hf_repo) fully downloaded? Plus the bytes
+    on disk (for progress bars).
 
     ``present`` is true only for a complete model:
       * the refs/main snapshot holds files and every symlink in it resolves;
@@ -197,7 +249,7 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
                 except OSError:
                     pass  # read-only cache: still present, just not recorded
     return CacheStatus(spec=spec, present=present, local_path=str(cdir) if present else None,
-                       on_disk_bytes=size)
+                       on_disk_bytes=size, serving_repo=spec.hf_repo if present else None)
 
 
 class UnsafeCachePath(RuntimeError):
@@ -252,7 +304,35 @@ def remove(spec: ModelSpec, hf_home: Path) -> RemoveResult:
 
     A model that is not on disk is not an error: reports removed=False and 0
     bytes, so re-running (or racing two clients) is safe.
+
+    Legacy weights of the same model (TASK-210) go too: deleting a model means
+    every copy of it Mynah put on disk.
     """
+    res = _remove_one(spec, hf_home)
+    for v in legacy_variants(spec):
+        old = _remove_one(v, hf_home)
+        res = RemoveResult(removed=res.removed or old.removed,
+                           path=res.path or old.path,
+                           freed_bytes=res.freed_bytes + old.freed_bytes)
+    return res
+
+
+def remove_legacy(spec: ModelSpec, hf_home: Path) -> RemoveResult:
+    """Delete only `spec`'s legacy weights, and only once its current weights
+    are whole — never leaves the model missing. Not called automatically:
+    whether to reclaim the old copy is the user's call."""
+    if not _status_current(spec, hf_home).present:
+        return RemoveResult(removed=False, path=None, freed_bytes=0)
+    res = RemoveResult(removed=False, path=None, freed_bytes=0)
+    for v in legacy_variants(spec):
+        old = _remove_one(v, hf_home)
+        res = RemoveResult(removed=res.removed or old.removed,
+                           path=res.path or old.path,
+                           freed_bytes=res.freed_bytes + old.freed_bytes)
+    return res
+
+
+def _remove_one(spec: ModelSpec, hf_home: Path) -> RemoveResult:
     cache_dir = _validated_cache_dir(hf_home, spec)
     # Derive staging from the VALIDATED dir, so it inherits the same boundary.
     staging = _staging_for(cache_dir)
@@ -278,11 +358,21 @@ class GatedModelError(RuntimeError):
     """Raised when a gated repo cannot be accessed — carries user guidance."""
 
 
+class MirrorOnlyError(RuntimeError):
+    """A mirror-only model was asked of Hugging Face, which does not have it."""
+
+
 def download(spec: ModelSpec, hf_home: Path, token: str | None = None) -> str:
     """Download `spec` into the HF cache; return the local snapshot path.
 
     For gated repos, raise GatedModelError with instructions on 401/gated.
     """
+    if spec.mirror_only:
+        # Never ask HF for a name it does not hold for us: at best a 404, at
+        # worst somebody else's repo of that name.
+        raise MirrorOnlyError(
+            f"'{spec.id}' ({spec.hf_repo}) is only on Mynah's model mirror, not "
+            f"on Hugging Face. Set the download source to the mirror and retry.")
     from huggingface_hub import snapshot_download
     from huggingface_hub.utils import GatedRepoError, HfHubHTTPError
 
@@ -296,8 +386,9 @@ def download(spec: ModelSpec, hf_home: Path, token: str | None = None) -> str:
     cdir = _repo_cache_dir(hf_home, spec.hf_repo)
     # A complete model being re-fetched (verify / upstream update) stays present
     # if that fetch fails; anything else is flagged so a cancel or crash part
-    # way through can never read as installed.
-    if not status(spec, hf_home).present:
+    # way through can never read as installed. Judged on the current weights:
+    # legacy ones beside them do not make this download a re-fetch.
+    if not _status_current(spec, hf_home).present:
         _begin_download(cdir)
     try:
         path = snapshot_download(**kwargs)
@@ -544,9 +635,10 @@ def download_from_mirror(spec: ModelSpec, base_url: str, hf_home: Path, *,
     import tarfile
 
     manifest = _fetch_manifest(base_url, log=log)
-    entry = (manifest.get("models") or {}).get(spec.id) or manifest.get(spec.id)
+    key = spec.manifest_key
+    entry = (manifest.get("models") or {}).get(key) or manifest.get(key)
     if not entry or not entry.get("file"):
-        raise MirrorError(f"'{spec.id}' not found in mirror manifest")
+        raise MirrorError(f"'{spec.id}' ('{key}') not found in mirror manifest")
     fn = entry["file"]
     file_url = fn if fn.startswith(("http://", "https://")) else f"{base_url}/{fn}"
     expected = (entry.get("sha256") or "").lower()

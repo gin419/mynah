@@ -56,13 +56,16 @@ def _hf_url(hf_repo: str) -> str:
 def _modifications(spec: registry.ModelSpec) -> str:
     """Human note on modifications, derived from the registry (Apache §4 / CC 'indicate changes').
 
-    Mynah does not alter the model weights — it repackages the HuggingFace cache
-    directory into a tarball for mirror/offline delivery. Any quantization is an
-    upstream property (already credited in the attribution), surfaced here from
-    the registry ``quant`` field so a new quantized model is described too.
+    Mostly Mynah does not alter the weights — it repackages the HuggingFace
+    cache directory into a tarball for mirror/offline delivery, and any
+    quantization is upstream's (credited in the attribution). Weights Mynah
+    converted itself carry a ``modification`` in the registry, and the notice
+    then says plainly that Mynah modified them (Apache-2.0 §4(b), TASK-210).
     """
-    base = ("No modification to the weights by Mynah; redistributed as published, "
-            "repackaged (tar/tar.gz) for mirror/offline delivery.")
+    repack = "repackaged (tar/tar.gz) for mirror/offline delivery."
+    if spec.modification:
+        return f"MODIFIED BY MYNAH. {spec.modification} Then {repack}"
+    base = f"No modification to the weights by Mynah; redistributed as published, {repack}"
     quant = (spec.quant or "").strip().lower()
     if quant and quant not in ("fp16", "none", ""):
         return f"Upstream weights are {spec.quant} quantized (see Attribution). {base}"
@@ -101,13 +104,22 @@ def render_notices() -> str:
         "edit by hand; edit src/mynah/models/registry.py instead.",
         "",
     ]
+    from .download import legacy_variants
+
     for spec in registry.all_models():
         out.append(_RULE)
         out.append(f"{spec.id}  ({spec.role})")
-        out.append(f"  Source:        {_hf_url(spec.hf_repo)}")
+        out.append(f"  Source:        {_hf_url(spec.upstream_repo)}")
+        if spec.upstream_repo != spec.hf_repo:
+            where = "Mynah's model mirror" if spec.mirror_only else _hf_url(spec.hf_repo)
+            out.append(f"  Mynah build:   {spec.hf_repo} (distributed from {where})")
         out.append(f"  License:       {spec.license}  —  {spec.license_url}")
         out.append(f"  Attribution:   {spec.attribution}")
         out.append(f"  Modifications: {_modifications(spec)}")
+        # Weights this id used to ship, still on the mirror for older Mynah
+        # versions, so they keep their notice too.
+        for old in legacy_variants(spec):
+            out.append(f"  Earlier build: {_hf_url(old.hf_repo)}  —  {_modifications(old)}")
         out.append("")
     out.append(_RULE)
     return "\n".join(out) + "\n"

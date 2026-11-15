@@ -30,8 +30,11 @@ def test_notices_covers_every_registry_model():
     assert models, "registry is unexpectedly empty"
 
     for spec in models:
-        hf_url = f"https://huggingface.co/{spec.hf_repo}"
+        # The source is the upstream repo; a Mynah-built repo (TASK-210) is
+        # named beside it, not linked as if Hugging Face had it.
+        hf_url = f"https://huggingface.co/{spec.upstream_repo}"
         assert hf_url in text, f"NOTICES missing source URL for {spec.id}"
+        assert spec.hf_repo in text, f"NOTICES missing the repo {spec.id} ships"
         assert spec.attribution, f"registry model {spec.id} has no attribution"
         assert spec.attribution in text, f"NOTICES missing attribution for {spec.id}"
         assert spec.license_url, f"registry model {spec.id} has no license_url"
