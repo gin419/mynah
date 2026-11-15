@@ -6,7 +6,7 @@ amplified 16x (peak 0.9) transcribed in full. Quiet input is a trigger for a
 silent failure, so engines that need it run their audio through
 `normalise_level` first.
 
-No MLX / sherpa imports here: this module must stay importable (and testable)
+No engine-runtime imports here: this module must stay importable (and testable)
 on any machine.
 """
 from __future__ import annotations

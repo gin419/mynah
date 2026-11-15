@@ -1,5 +1,9 @@
 # FireRedASR2-AED: ONNX vs MLX build, with Qwen3-ASR as reference
 
+The ONNX build is no longer shipped. The only FireRed engine is
+`fireredasr2-aed-mlx` (MLX). The table below stays as the record of why that
+build was kept.
+
 Measured 2026-10-18 on this Apple Silicon Mac, all local. Nothing left the machine.
 Harness and raw JSON were kept outside the repo (scratch); numbers below are copied from them.
 
