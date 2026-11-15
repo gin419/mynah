@@ -282,6 +282,11 @@ def build_qwen_fallback() -> Engine:
     from mlx_qwen3_asr.session import Session
 
     from huggingface_hub import snapshot_download
+
+    from .fp16_decode import install as fp16_decode
+    # FireRed runs as its own process, so the patch the other engines install
+    # never reaches this fallback; it has to be installed here too.
+    fp16_decode()  # decoder in fp16, not float32 (TASK-212)
     snapshot_download(FALLBACK_HF_REPO, local_files_only=True)  # raises if not cached
     session = Session(FALLBACK_HF_REPO, dtype=mx.float16)
 
