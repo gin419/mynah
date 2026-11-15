@@ -817,3 +817,13 @@
 - **测试**:`tests/test_diarize_serve_recording.py`(真 FastAPI app + 真 `RecordingPipeline` + 上游真分块循环,只伪造模型),
   `tests/test_recording_pipeline.py` 新增 6 条(强制语言、误判块、强制日文、说话人阶段取消、取消不在 CPU 重试、无 hook 的管线),
   `tests/test_appapi.py` 一条(`version --json` 的 `features`)。
+
+## 27. FireRed 只保留 MLX 版(2026-11-15)
+
+- **决定**:不再发布 sherpa-onnx / int8 ONNX 版 FireRed。注册表删除 `fireredasr2-aed`
+  (引擎 `fireredasr-sherpa`)。唯一的 FireRed 引擎是 `fireredasr2-aed-mlx`
+  (`fireredasr-mlx`,显示名 "FireRed ASR 2 (MLX)"),仍是高级、可选、不进 `--all`。
+  pkg 的 extra 从 `fire` 改为 `fire-mlx`(`mlx-audio`)。
+- **回落**:配置里若还有该 ONNX 引擎或模型 id,读配置时改成默认听写 Qwen3-ASR 0.6B
+  (`qwen3-mlx` / `qwen3-asr-0.6b`)并写回文件。不改指向 MLX 权重——用户机器上未必有。
+  其它未知引擎不动。

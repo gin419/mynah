@@ -54,8 +54,8 @@ diarize = true
 
 [[instances]]
 role = "fire"
-engine = "fireredasr-sherpa"
-model = "fireredasr2-aed"
+engine = "fireredasr-mlx"
+model = "fireredasr2-aed-mlx"
 port = 18768
 fallback = "off"
 '''

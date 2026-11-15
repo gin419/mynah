@@ -23,11 +23,9 @@ dependencies = [
 diarize = ["mlx-qwen3-asr[diarize]>=0.3.5"]
 aligner = ["mlx-qwen3-asr[aligner]>=0.3.5"]
 mic     = ["mlx-qwen3-asr[mic]>=0.3.5"]
-# Runtime for the optional FireRedASR2-AED engine (sherpa-onnx, Apache-2.0, ~12 MB
-# of wheels). The 1.3 GB model weights are NOT here: they are an on-demand download.
-fire    = ["sherpa-onnx>=1.12.0"]
-# Runtime for the optional MLX build of FireRedASR2-AED (mlx-audio, MIT). Not in the
-# pkg by default: it raises transformers 5.13 -> 5.17 (mlx-audio needs >=5.14).
+# Runtime for the optional FireRedASR2-AED engine (mlx-audio, MIT). The weights
+# are an on-demand download, not this extra. The pkg installs it
+# (scripts/package-backend.sh PKG_EXTRAS).
 fire-mlx = ["mlx-audio>=0.5.9"]
 dev     = ["pytest>=8", "ruff>=0.6"]
 

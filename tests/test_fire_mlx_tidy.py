@@ -168,18 +168,21 @@ def test_mlx_runs_on_one_thread_for_build_and_inference(fire_key):
 
 
 # -------------------------------------------------------- registry / backends
-def test_registry_has_two_distinct_firered_entries():
+def test_registry_has_the_mlx_firered_entry():
     from mynah.backends import get_backend
     from mynah.models import registry
 
-    o, m = registry.get("fireredasr2-aed"), registry.get("fireredasr2-aed-mlx")
-    assert o.display_name == "FireRed ASR 2 (ONNX)" and m.display_name == "FireRed ASR 2 (MLX)"
+    m = registry.get("fireredasr2-aed-mlx")
+    assert m.display_name == "FireRed ASR 2 (MLX)"
     assert m.engine == "fireredasr-mlx" and m.advanced and registry.is_selectable(m)
     assert m.hf_repo == "mlx-community/FireRedASR2-AED-mlx"
     assert m.license == "Apache-2.0" and "FireRed" in m.attribution and "mlx-community" in m.attribution
     assert m.approx_bytes >= 4_565_783_672 + 335_000  # measured: weights + small files
     assert get_backend("fireredasr-mlx").id == "fireredasr-mlx"
-    assert get_backend("fireredasr-sherpa").id == "fireredasr-sherpa"
+    with pytest.raises(KeyError):
+        get_backend("fireredasr-sherpa")
+    with pytest.raises(KeyError):
+        registry.get("fireredasr2-aed")
     assert "fireredasr2-aed-mlx" not in [x.id for x in registry.by_role("dictation")]
 
 
@@ -211,6 +214,14 @@ def test_mlx_backend_command_line(monkeypatch):
     cmd = got["cmd"]
     assert cmd[cmd.index("--runtime") + 1] == "mlx" and cmd[cmd.index("--dtype") + 1] == "float16"
     assert cmd[-2:] == ["--tidy", "off"] and got["env"]["HF_HUB_OFFLINE"] == "1"
+
+
+def test_sherpa_runtime_is_rejected_by_argparse():
+    from mynah._fire_serve import main
+
+    with pytest.raises(SystemExit) as ei:
+        main(["--runtime", "sherpa", "--api-key", "k"])
+    assert ei.value.code != 0
 
 
 def test_runtime_missing_message_for_mlx(monkeypatch):
@@ -265,7 +276,6 @@ def test_tidy_default_follows_engine():
     from mynah.config import InstanceCfg
 
     assert InstanceCfg(role="d", engine="fireredasr-mlx").tidy_effective is True
-    assert InstanceCfg(role="d", engine="fireredasr-sherpa").tidy_effective is True
     assert InstanceCfg(role="d", engine="qwen3-mlx").tidy_effective is False
     assert InstanceCfg(role="d", engine="fireredasr-mlx", tidy_text=False).tidy_effective is False
 
