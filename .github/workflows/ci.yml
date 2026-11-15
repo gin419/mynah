@@ -6,7 +6,10 @@ name: CI
 # main without a single automated run.
 on:
   push:
-    branches: [main]
+    # feature/fp16-decode-fix is listed once so this branch gets a gate before
+    # it merges. Drop that name when the branch lands on main; other feature
+    # branches stay off this paid macos-15 job.
+    branches: [main, feature/fp16-decode-fix]
   pull_request:
 
 concurrency:
