@@ -141,9 +141,11 @@ class _TrimBearer:
 def _build_app(config):
     from mlx_qwen3_asr.server import create_app
 
+    from .fp16_decode import install as _fp16_decode
     from .silence_guard import install as _silence_guard
 
     _silence_guard()  # no context-hint text out of silent chunks (TASK-177)
+    _fp16_decode()  # decoder in fp16, not float32 (TASK-212)
     app = create_app(config)
     _add_env_route(app)
     app.add_middleware(_TrimBearer)

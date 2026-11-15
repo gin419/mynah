@@ -165,13 +165,16 @@ def test_an_empty_key_set_is_a_closed_door_on_all_three_engines(monkeypatch):
 
     import mynah._engine_serve as es
     import mynah.diarize_serve as ds
+    import mynah.fp16_decode as fp16
     import mynah.silence_guard as sg
 
     # The served app, not bare upstream: a later change to _build_app that adds a
     # route or middleware in front of upstream's _check_auth is caught here.
-    # silence_guard.install patches upstream's pipeline process-wide; it has no
-    # say in auth, so it is stubbed out rather than left installed for later tests.
+    # silence_guard.install and fp16_decode.install patch upstream process-wide;
+    # they have no say in auth, so they are stubbed out rather than left
+    # installed for later tests.
     monkeypatch.setattr(sg, "install", lambda: None)
+    monkeypatch.setattr(fp16, "install", lambda: None)
     asr = TestClient(es._build_app(ServerConfig(api_keys=[])))  # no lifespan: no model
     assert asr.get("/mynah/env").status_code == 200  # it is Mynah's app
 
