@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qwen3-ASR quantization experiment (TASK-193): convert, benchmark, compare.
+"""Qwen3-ASR quantization experiment (TASK-211): convert, benchmark, compare.
 
 Research tool only. It never touches the running Mynah service, the model
 registry, the mirror, or ~/.mynah. Converted weights go to a directory outside
@@ -290,7 +290,7 @@ def worker_convert(name: str, dest: str) -> int:
         "bits": bits, "group_size": group, "mode": "affine", "scope": scope,
         "quantized_modules": n_q, "skipped_not_divisible": skipped, "lm_head_tied": tied,
         "float_dtype": "float16", "source": f"{MODELS[model_key]}@{src.name}",
-        "made_by": "mynah scripts/asr_quant_experiment.py (TASK-193)",
+        "made_by": "mynah scripts/asr_quant_experiment.py (TASK-211)",
     }, indent=1) + "\n")
     shutil.rmtree(out, ignore_errors=True)
     tmp.rename(out)

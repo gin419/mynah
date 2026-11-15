@@ -1,4 +1,4 @@
-# Qwen3-ASR quantization: bf16 vs 8-bit vs 4-bit (TASK-193)
+# Qwen3-ASR quantization: bf16 vs 8-bit vs 4-bit (TASK-211)
 
 Measured 2026-11-08 on a **Mac mini M4, 16 GB** (macOS 26.7.2), which matches the 8–16 GB target Macs. Everything ran locally and nothing left the machine.
 This is research only. The service, the model registry, the mirror and `~/.mynah` were not changed.
@@ -78,7 +78,7 @@ The speed gap between `bf16` and the quantized variants on the shipped path (5�
 
 Casting the encoder output back to fp16, one line, makes bf16 **3.6× faster (0.6B) and 4.5× faster (1.7B)**. It gives byte-identical text on this clip set and lowers the bf16 inference peak by 0.8–1.5 GB. Measured fairly, with the fix on both sides, quantization buys about **1.6–1.7× (8-bit)** and **2.4–2.6× (4-bit)** in speed. That is roughly the weight-byte ratio, as expected for bandwidth-bound decoding.
 
-This deserves its own task: a Mynah in-place patch alongside `silence_guard` / `diarize_device`, an upstream issue, or both. It is independent of any model swap.
+This deserves its own task (filed as TASK-212): a Mynah in-place patch alongside `silence_guard` / `diarize_device`, an upstream issue, or both. It is independent of any model swap.
 
 ### Accuracy against references
 
@@ -204,7 +204,7 @@ Gin's own Voice Memos, run on the same Mac the same day. **Privacy: this section
 
 ## Recommendation (after Phase A and Phase B)
 
-1. **First, separately from quantization: fix the float32 decode (fp16-activation finding).** It is the biggest speed win: 3.6–4.5× on today's bf16 models, with no text change on this set and about 1 GB less inference memory. It needs no model swap, no download and no registry change. Proposed as its own task: an in-place patch like `silence_guard`, plus an upstream report.
+1. **First, separately from quantization: fix the float32 decode (fp16-activation finding).** It is the biggest speed win: 3.6–4.5× on today's bf16 models, with no text change on this set and about 1 GB less inference memory. It needs no model swap, no download and no registry change. Filed as its own task (TASK-212): an in-place patch like `silence_guard`, plus an upstream report.
 2. **`1.7b-q8` looks safe to ship.**
    * Phase A: text identical to bf16 on all 50 clips (one comma differs).
    * Phase B: near-identical on Gin's recordings (median clip unchanged; 0.2% outside the 4 fragile clips).
