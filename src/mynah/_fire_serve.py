@@ -1,9 +1,8 @@
-"""FireRedASR2-AED engine server (MLX only).
+"""FireRedASR2-AED engine server (two runtimes: sherpa-onnx ONNX, or MLX).
 
-`--runtime mlx` (the only choice, and the default) loads
-`mlx-community/FireRedASR2-AED-mlx` through mlx-audio. A request for any other
-runtime fails at argparse. Normalisation, empty -> Qwen fallback, and the HTTP
-surface are unchanged.
+`--runtime sherpa` (default) loads the k2-fsa int8 ONNX conversion;
+`--runtime mlx` loads `mlx-community/FireRedASR2-AED-mlx` through mlx-audio.
+Everything else (normalisation, empty -> Qwen fallback, HTTP surface) is shared.
 
 Serves the same OpenAI-compatible surface as the Qwen engine —
 `POST /v1/audio/transcriptions`, `GET /v1/models` (the supervisor's health
@@ -47,9 +46,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from . import audio_norm
 
 FALLBACK_HF_REPO = "Qwen/Qwen3-ASR-0.6B"
+PRIMARY_NAME = "fireredasr2-aed"
 PRIMARY_NAME_MLX = "fireredasr2-aed-mlx"
-PRIMARY_NAME = PRIMARY_NAME_MLX
-DEFAULT_MODEL_REPO = "mlx-community/FireRedASR2-AED-mlx"
 FALLBACK_NAME = "qwen3-asr-0.6b"
 FALLBACK_NAME_17B = "qwen3-asr-1.7b"
 FALLBACK_TARGETS = (FALLBACK_NAME, FALLBACK_NAME_17B, "off")
@@ -64,7 +62,7 @@ MAX_AUDIO_SECONDS = 30 * 60
 
 Engine = Callable[[np.ndarray], str]
 
-# Tag tokens such as "<sil>" are not text.
+# sherpa-onnx emits tag tokens such as "<sil>" for silence; they are not text.
 _SPECIAL = re.compile(r"<[A-Za-z_|]{1,16}>")
 
 
@@ -192,6 +190,28 @@ def find_model_dir(model_repo: str) -> Path:
     return Path(snapshot_download(model_repo, local_files_only=True))
 
 
+def build_sherpa_engine(model_dir: Path, num_threads: int = 4) -> Engine:
+    import sherpa_onnx
+
+    enc = model_dir / "encoder.int8.onnx"
+    dec = model_dir / "decoder.int8.onnx"
+    tok = model_dir / "tokens.txt"
+    for f in (enc, dec, tok):
+        if not f.exists():
+            raise FileNotFoundError(f"FireRed model file missing: {f.name} (in {model_dir})")
+    rec = sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
+        encoder=str(enc), decoder=str(dec), tokens=str(tok),
+        num_threads=num_threads, decoding_method="greedy_search")
+
+    def run(samples: np.ndarray) -> str:
+        s = rec.create_stream()
+        s.accept_waveform(audio_norm.SAMPLE_RATE, samples.astype(np.float32))
+        rec.decode_stream(s)
+        return _SPECIAL.sub("", s.result.text or "").strip()
+
+    return run
+
+
 def build_mlx_engine(model_dir: Path, dtype: str = "float16", beam_size: int = 3) -> Engine:
     """FireRedASR2-AED through mlx-audio (MIT) from the MLX weights directory.
 
@@ -306,9 +326,9 @@ def create_app(service_factory: Callable[[], FireService], *, api_keys: set[str]
     from ._engine_serve import _add_env_route
 
     holder: dict = {"service": None}
-    # ONE worker thread runs every transcription. MLX binds GPU streams per
-    # thread, so the lazily loaded Qwen fallback must load AND run on the same
-    # thread for its whole life.
+    # ONE worker thread runs every transcription: ONNX does not care, but MLX
+    # binds GPU streams per thread, so the lazily loaded Qwen fallback must load
+    # AND run on the same thread for its whole life.
     primary_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fire")
 
     @asynccontextmanager
@@ -409,10 +429,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--api-key", dest="api_key", default="")
-    p.add_argument("--runtime", choices=("mlx",), default="mlx")
+    p.add_argument("--runtime", choices=("sherpa", "mlx"), default="sherpa")
     p.add_argument("--model", default="")
-    p.add_argument("--dtype", default="float16")
+    p.add_argument("--dtype", default="float16")  # mlx runtime only; sherpa ignores it
     p.add_argument("--tidy", choices=("on", "off"), default="on")  # casing + punctuation
+    p.add_argument("--threads", type=int, default=4)
     p.add_argument("--fallback", choices=FALLBACK_TARGETS, default=FALLBACK_NAME)
     p.add_argument("--fallback-url", default="")  # meeting instance, for qwen3-asr-1.7b
     args = p.parse_args(argv)
@@ -425,11 +446,16 @@ def main(argv: list[str] | None = None) -> int:
     # would get 401 while /health stays green (the 08-18 shape again).
     api_key = args.api_key.strip()
 
-    name = PRIMARY_NAME
-    repo = args.model or DEFAULT_MODEL_REPO
+    runtime = args.runtime
+    name = PRIMARY_NAME_MLX if runtime == "mlx" else PRIMARY_NAME
+    repo = args.model or ("mlx-community/FireRedASR2-AED-mlx" if runtime == "mlx" else
+                          "csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26")
 
     def factory() -> FireService:
-        engine = build_mlx_engine(find_model_dir(repo), args.dtype)
+        if runtime == "mlx":
+            engine = build_mlx_engine(find_model_dir(repo), args.dtype)
+        else:
+            engine = build_sherpa_engine(find_model_dir(repo), args.threads)
         tidy_fn = None
         if args.tidy == "on":
             from . import tidy as tidy_mod

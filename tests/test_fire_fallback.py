@@ -10,7 +10,7 @@ import pytest
 from mynah._fire_serve import (FALLBACK_NAME, FALLBACK_NAME_17B, FireEngineError, FireService,
                                build_meeting_forward, create_app)
 
-PRIMARY = "fireredasr2-aed-mlx"
+PRIMARY = "fireredasr2-aed"
 
 
 class Spy:
@@ -266,7 +266,7 @@ def test_fire_defaults_pass_fallback_flag(env):
     from mynah.supervisor.instance import fire_extra_args
 
     cfg = config.load()
-    d = config.InstanceCfg(role="dictation", engine="fireredasr-mlx")
+    d = config.InstanceCfg(role="dictation", engine="fireredasr-sherpa")
     assert fire_extra_args(cfg, d) == ("--fallback", "qwen3-asr-0.6b")
 
 

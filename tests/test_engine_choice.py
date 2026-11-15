@@ -203,32 +203,31 @@ def test_http_undecodable_audio_is_400_not_a_crash(fire_key):
 def test_registry_entry_for_fireredasr2():
     from mynah.models import registry
 
-    s = registry.get("fireredasr2-aed-mlx")
-    assert s.display_name == "FireRed ASR 2 (MLX)"
-    assert s.engine == "fireredasr-mlx" and s.advanced and s.role == "dictation"
+    s = registry.get("fireredasr2-aed")
+    assert s.engine == "fireredasr-sherpa" and s.advanced and s.role == "dictation"
     assert s.license == "Apache-2.0" and "Xiaohongshu" in s.attribution and "FireRed" in s.attribution
-    assert s.approx_bytes >= 4_565_783_672 + 335_000  # measured weights + small files
+    assert s.approx_bytes >= 1_236_616_153  # measured HF repo size; never below reality
     assert registry.is_selectable(s)
     from mynah.backends import get_backend
-    assert get_backend("fireredasr-mlx").id == "fireredasr-mlx"
+    assert get_backend("fireredasr-sherpa").id == "fireredasr-sherpa"
 
 
 def test_advanced_models_are_excluded_from_bulk_selection():
     from mynah import cli
     from mynah.models import registry
 
-    assert "fireredasr2-aed-mlx" not in [m.id for m in registry.by_role("dictation")]
+    assert "fireredasr2-aed" not in [m.id for m in registry.by_role("dictation")]
     specs = cli._select_download_specs(Namespace(all=True, role=None, id=None), None)
-    assert "fireredasr2-aed-mlx" not in [s.id for s in specs]
-    named = cli._select_download_specs(Namespace(all=False, role=None, id="fireredasr2-aed-mlx"), None)
-    assert [s.id for s in named] == ["fireredasr2-aed-mlx"]
+    assert "fireredasr2-aed" not in [s.id for s in specs]
+    named = cli._select_download_specs(Namespace(all=False, role=None, id="fireredasr2-aed"), None)
+    assert [s.id for s in named] == ["fireredasr2-aed"]
 
 
 def test_notices_cover_the_new_model():
     from mynah.models import notices
 
     text = notices.render_notices()
-    assert "fireredasr2-aed-mlx" in text and "Xiaohongshu" in text
+    assert "fireredasr2-aed" in text and "Xiaohongshu" in text
 
 
 # ------------------------------------------------------------- models use / report
@@ -249,15 +248,11 @@ def _cfg_text(hf):
 
 def _seed(hf, repo_id, size):
     """A model Mynah finished downloading: weights plus the completion marker
-    (TASK-172) — without it a cache this far under its estimate is partial.
-
-    Sparse: `status()` counts `st_size`, and the MLX weights are 4.6 GB.
-    """
+    (TASK-172) — without it a cache this far under its estimate is partial."""
     cdir = hf / "hub" / ("models--" + repo_id.replace("/", "--"))
     snap = cdir / "snapshots" / "abc"
     snap.mkdir(parents=True)
-    with open(snap / "w.bin", "wb") as fh:
-        fh.truncate(size)
+    (snap / "w.bin").write_bytes(b"\0" * size)
     (cdir / ".mynah-complete").write_text("")
 
 
@@ -277,7 +272,7 @@ def test_use_refuses_when_not_downloaded(env, capsys):
     from mynah import cli
 
     before = _cfg_text(env)
-    rc, out = _use(cli, capsys, "fireredasr2-aed-mlx")
+    rc, out = _use(cli, capsys, "fireredasr2-aed")
     assert rc == 3 and out["error"] == "not_downloaded"
     assert _cfg_text(env) == before
     assert _dictation() == ("qwen3-mlx", "qwen3-asr-0.6b")
@@ -287,10 +282,9 @@ def test_use_refuses_without_runtime(env, capsys, monkeypatch):
     from mynah import cli
     from mynah.models import registry
 
-    spec = registry.get("fireredasr2-aed-mlx")
-    _seed(env, spec.hf_repo, spec.approx_bytes)
+    _seed(env, registry.get("fireredasr2-aed").hf_repo, 700_000_000)
     monkeypatch.setattr(cli, "_runtime_missing", lambda spec: "no runtime")
-    rc, out = _use(cli, capsys, "fireredasr2-aed-mlx")
+    rc, out = _use(cli, capsys, "fireredasr2-aed")
     assert rc == 3 and out["error"] == "runtime_missing"
 
 
@@ -299,25 +293,24 @@ def test_use_switches_and_reverts(env, capsys, monkeypatch):
     from mynah.models import registry
 
     monkeypatch.setattr(cli, "_runtime_missing", lambda spec: None)
-    spec = registry.get("fireredasr2-aed-mlx")
-    _seed(env, spec.hf_repo, spec.approx_bytes)
+    _seed(env, registry.get("fireredasr2-aed").hf_repo, 700_000_000)
     _seed(env, "Qwen/Qwen3-ASR-0.6B", 1_000_000_000)
     text_before = _cfg_text(env)
 
-    rc, out = _use(cli, capsys, "fireredasr2-aed-mlx")
-    assert rc == 0 and out == {"active_dictation_model": "fireredasr2-aed-mlx",
-                               "engine": "fireredasr-mlx", "changed": True}
-    assert _dictation() == ("fireredasr-mlx", "fireredasr2-aed-mlx")
+    rc, out = _use(cli, capsys, "fireredasr2-aed")
+    assert rc == 0 and out == {"active_dictation_model": "fireredasr2-aed",
+                               "engine": "fireredasr-sherpa", "changed": True}
+    assert _dictation() == ("fireredasr-sherpa", "fireredasr2-aed")
     # only the two lines changed: api key, comments, other instances survive
     assert _cfg_text(env).count("\n") == text_before.count("\n")
     cfg = config.load()
     assert cfg.instance_by_role("enhance").model == "qwen3.5-4b"
     assert cfg.instance_by_role("meeting").model == "qwen3-asr-1.7b"
-    assert appapi.models_report()["active_dictation_model"] == "fireredasr2-aed-mlx"
+    assert appapi.models_report()["active_dictation_model"] == "fireredasr2-aed"
     by_id = {m["id"]: m for m in appapi.models_report()["models"]}
-    assert by_id["fireredasr2-aed-mlx"]["required"] is True  # now referenced by an enabled instance
+    assert by_id["fireredasr2-aed"]["required"] is True  # now referenced by an enabled instance
 
-    rc, out = _use(cli, capsys, "fireredasr2-aed-mlx")
+    rc, out = _use(cli, capsys, "fireredasr2-aed")
     assert rc == 0 and out["changed"] is False
 
     rc, out = _use(cli, capsys, "qwen3-asr-0.6b")
@@ -330,9 +323,7 @@ def test_use_rejects_unknown_and_non_dictation(env, capsys):
     from mynah import cli
 
     rc, out = _use(cli, capsys, "nope")
-    assert rc == 2 and out["error"] == "unknown_model"
-    assert "fireredasr2-aed-mlx" in out["known"]
-    assert "fireredasr2-aed" not in out["known"]
+    assert rc == 2 and out["error"] == "unknown_model" and "fireredasr2-aed" in out["known"]
     rc, out = _use(cli, capsys, "qwen3-aligner")
     assert rc == 2 and out["error"] == "not_selectable"
 
@@ -340,8 +331,8 @@ def test_use_rejects_unknown_and_non_dictation(env, capsys):
 def test_use_parses_on_the_real_parser():
     from mynah import cli
 
-    a = cli.build_parser().parse_args(["models", "use", "fireredasr2-aed-mlx", "--json"])
-    assert a.models_cmd == "use" and a.id == "fireredasr2-aed-mlx" and a.json is True
+    a = cli.build_parser().parse_args(["models", "use", "fireredasr2-aed", "--json"])
+    assert a.models_cmd == "use" and a.id == "fireredasr2-aed" and a.json is True
 
 
 def test_set_instance_fields_rejects_bad_input(env):
@@ -365,12 +356,12 @@ def test_models_report_new_keys_and_contract_unchanged(env):
                     "present", "on_disk_gb", "on_disk_bytes", "gated", "required",
                     "license", "license_url", "attribution"):
             assert key in m
-    f = by_id["fireredasr2-aed-mlx"]
+    f = by_id["fireredasr2-aed"]
     assert f["advanced"] and f["selectable"] and not f["required"] and not f["present"]
     assert by_id["qwen3-asr-0.6b"]["selectable"] and not by_id["qwen3-asr-0.6b"]["advanced"]
     assert by_id["qwen3-asr-1.7b"]["selectable"]  # meeting-role ASR can still be chosen
     assert not by_id["qwen3.5-4b"]["selectable"] and not by_id["qwen3-aligner"]["selectable"]
-    assert by_id["fireredasr2-aed-mlx"]["display_name"] == "FireRed ASR 2 (MLX)"
+    assert by_id["fireredasr2-aed"]["display_name"] == "FireRed ASR 2 (ONNX)"
     assert all(m["display_name"] for m in rep["models"])
     assert appapi.BACKEND_API == 1
 
