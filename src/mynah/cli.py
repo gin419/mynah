@@ -385,6 +385,9 @@ def cmd_models(args) -> int:
         for spec in registry.all_models():
             st = model_status(spec, hf)
             state = f"cached {st.on_disk_bytes/1e9:.1f}GB" if st.present else "missing"
+            if st.legacy_repo:
+                state = (f"cached {st.legacy_on_disk_bytes/1e9:.1f}GB as {st.legacy_repo} "
+                         f"(older build; `mynah models download {spec.id}` fetches the current one)")
             gate = " (gated)" if spec.gated else ""
             print(f"{spec.id:22s} {spec.role:10s} {spec.quant:6s} {spec.approx_gb:6.1f}G  {state}{gate}")
         return 0
@@ -436,15 +439,20 @@ def cmd_models(args) -> int:
         log = _models_download_logger()
         rc = 0
         for spec in specs:
-            via = f" via mirror" if source == "mirror" and mirror_base else ""
+            use_mirror, base = source == "mirror" and bool(mirror_base), mirror_base
+            if spec.mirror_only and not use_mirror:
+                # Only the mirror has these weights (TASK-210): fetch them from
+                # it even when downloads otherwise go to HuggingFace.
+                use_mirror, base = True, mirror_base or config_mod.DEFAULT_MIRROR_BASE_URL
+            via = f" via mirror" if use_mirror else ""
             print(f"\n==> downloading {spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB){via}...")
             log(f"==> download {spec.id} ({spec.hf_repo}) source={source or 'official'}"
-                f"{' mirror=' + mirror_base if via else ''}")
-            no_fallback = getattr(args, "no_fallback", False)
+                f"{' mirror=' + base if via else ''}")
+            no_fallback = getattr(args, "no_fallback", False) or spec.mirror_only
             try:
-                if source == "mirror" and mirror_base:
+                if use_mirror:
                     try:
-                        path = download_from_mirror(spec, mirror_base, hf, log=log)
+                        path = download_from_mirror(spec, base, hf, log=log)
                     except MirrorError as mexc:
                         if no_fallback:
                             # The app drives the HF fallback itself (probe HF
@@ -470,7 +478,7 @@ def cmd_models(args) -> int:
                             log(f"HuggingFace fallback also failed: {hexc}")
                             raise RuntimeError(
                                 f"both download sources failed:\n"
-                                f"      mirror {mirror_base}: {mexc}\n"
+                                f"      mirror {base}: {mexc}\n"
                                 f"      HuggingFace ({spec.hf_repo}): {hexc}\n"
                                 f"      Check your network connection, then retry; "
                                 f"if the mirror URL is unreachable, report it."
@@ -1039,20 +1047,20 @@ def cmd_uninstall(args) -> int:
 
     # 2. optionally delete downloaded models from the HF cache
     if args.models:
-        from .models import registry, status as model_status
+        from .models import legacy_variants, registry
         cfg = _optional_config()
         hf = cfg.hf_home() if cfg else paths.default_hf_home()
         for spec in registry.all_models():
-            st = model_status(spec, hf)
-            cdir = Path(st.local_path) if st.local_path else \
-                hf / "hub" / ("models--" + spec.hf_repo.replace("/", "--"))
-            if cdir.exists():
-                try:
-                    import shutil
-                    shutil.rmtree(cdir)
-                    removed.append(str(cdir))
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"model {spec.id}: {exc}")
+            # The model's own cache dir and any legacy one (TASK-210).
+            for variant in (spec, *legacy_variants(spec)):
+                cdir = hf / "hub" / ("models--" + variant.hf_repo.replace("/", "--"))
+                if cdir.exists():
+                    try:
+                        import shutil
+                        shutil.rmtree(cdir)
+                        removed.append(str(cdir))
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"model {spec.id}: {exc}")
 
     # 3. delete the runtime home (~/.mynah): config, logs, run-state
     home = paths.home()

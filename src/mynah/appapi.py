@@ -167,6 +167,16 @@ def models_report() -> dict[str, Any]:
             "display_name": spec.display_name or spec.id,
             "advanced": spec.advanced,
             "selectable": registry.is_selectable(spec),
+            # Additive (TASK-210). `source_repo`: the upstream repo the weights
+            # come from, for licence lines and links (hf_repo may be a
+            # Mynah-built, mirror-only repo with no Hugging Face page).
+            # `upgrade_available`: present only through weights an older
+            # Mynah downloaded; downloading the model fetches the current ones.
+            # `legacy_on_disk_bytes`: what those older weights take on disk.
+            "source_repo": spec.upstream_repo,
+            "mirror_only": spec.mirror_only,
+            "upgrade_available": st.legacy_repo is not None,
+            "legacy_on_disk_bytes": st.legacy_on_disk_bytes,
         })
     # free_gb must never take down the whole report (the app's first-run wizard
     # dies with the greyed-out Download button if this JSON fails to parse).

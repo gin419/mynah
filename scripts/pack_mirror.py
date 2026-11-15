@@ -10,6 +10,15 @@ sha256, and size.
     python scripts/pack_mirror.py --out ./mirror-out            # all cached models
     python scripts/pack_mirror.py --out ./mirror-out --ids qwen3-asr-0.6b,qwen3.5-4b
 
+    # Mynah-built weights (scripts/quantize_asr.py install) live in a staging
+    # HF_HOME; merge into the published manifest so older entries stay listed:
+    python scripts/pack_mirror.py --out ./mirror-out --ids qwen3-asr-1.7b \
+        --hf-home ~/.cache/mynah-asr-quant/hf-home --manifest-base ./published-manifest.json
+
+Each tarball is keyed in the manifest by the model's `manifest_key` (its id, or
+its registry `mirror_key`): a model that changed weights gets a new key, and the
+old key must stay in the published manifest for backends already shipped.
+
 Then upload the *contents* of the output dir (manifest.json + the .tar.gz files)
 to your bucket, and point Mynah's "Self-hosted model mirror" at the bucket's
 public base URL (the dir that contains manifest.json).
@@ -67,10 +76,17 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--ids", default="",
                     help="comma-separated model ids (default: every cached model)")
+    ap.add_argument("--hf-home", default="",
+                    help="HF_HOME to pack from (default: the config's / ~/.cache/huggingface)")
+    ap.add_argument("--manifest-base", default="",
+                    help="existing manifest.json whose entries are kept unless repacked")
     args = ap.parse_args()
 
-    cfg = config_mod.load() if config_mod.exists() else None
-    hf = cfg.hf_home() if cfg else paths.default_hf_home()
+    if args.hf_home:
+        hf = Path(args.hf_home).expanduser()
+    else:
+        cfg = config_mod.load() if config_mod.exists() else None
+        hf = cfg.hf_home() if cfg else paths.default_hf_home()
     hub = hf / "hub"
 
     out = Path(args.out).expanduser()
@@ -78,22 +94,29 @@ def main() -> int:
     want = {s for s in args.ids.split(",") if s} or None
 
     manifest: dict = {"models": {}}
+    if args.manifest_base:
+        base = json.loads(Path(args.manifest_base).expanduser().read_text())
+        manifest["models"].update(base.get("models") or {})
     packed = skipped = 0
+    packed_keys: list[str] = []
     for spec in registry.all_models():
         if want and spec.id not in want:
             continue
         cache_name = "models--" + spec.hf_repo.replace("/", "--")
         cache_dir = hub / cache_name
-        if not status(spec, hf).present or not cache_dir.exists():
+        # The model's OWN weights only: legacy weights beside them (TASK-210)
+        # make it present but are not what this key ships.
+        if status(spec, hf).serving_repo != spec.hf_repo or not cache_dir.exists():
             print(f"  skip {spec.id}: not cached locally", file=sys.stderr)
             skipped += 1
             continue
-        tar = out / f"{spec.id}.tar.gz"
+        key = spec.manifest_key
+        tar = out / f"{key}.tar.gz"
         print(f"  packing {spec.id} -> {tar.name} …")
         with tarfile.open(tar, "w:gz") as tf:
             tf.add(cache_dir, arcname=cache_name, filter=_drop_unsafe_links)
         digest, size = _sha256(tar), tar.stat().st_size
-        manifest["models"][spec.id] = {
+        entry = {
             "file": tar.name,
             "sha256": digest,
             "bytes": size,
@@ -102,8 +125,13 @@ def main() -> int:
             "license_url": spec.license_url,
             "attribution": spec.attribution,
         }
+        if spec.modification:
+            entry["source_repo"] = spec.upstream_repo
+            entry["modification"] = spec.modification
+        manifest["models"][key] = entry
         print(f"    {size / 1e6:.1f} MB  sha256={digest[:12]}…")
         packed += 1
+        packed_keys.append(key)
 
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     # Redistribution NOTICES + verbatim license texts, next to manifest.json so a
@@ -112,7 +140,7 @@ def main() -> int:
         print(f"  wrote {p.name}")
     print(f"\nwrote {out / 'manifest.json'} — {packed} packed, {skipped} skipped")
     if packed:
-        total = sum(m["bytes"] for m in manifest["models"].values())
+        total = sum(manifest["models"][k]["bytes"] for k in packed_keys)
         print(f"total upload: {total / 1e9:.2f} GB")
         print(f"next: upload the contents of {out}/ to your bucket, then set Mynah's")
         print("      self-hosted model mirror to the bucket's public base URL.")
