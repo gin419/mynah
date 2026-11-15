@@ -616,6 +616,11 @@ def _models_remove(args, cfg, hf) -> int:
 
 def _runtime_missing(spec) -> str | None:
     """Why `spec`'s engine cannot run in THIS interpreter — or None."""
+    if spec.engine == "fireredasr-sherpa":
+        import importlib.util
+        if importlib.util.find_spec("sherpa_onnx") is None:
+            return ("the sherpa-onnx runtime is not installed in this Mynah "
+                    "(pip install 'mynah[fire]' / sherpa-onnx)")
     if spec.engine == "fireredasr-mlx":
         import importlib.util
         if importlib.util.find_spec("mlx_audio") is None:
