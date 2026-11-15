@@ -95,3 +95,79 @@ def test_idempotent_init(tmp_home):
     a = config.init()
     b = config.init()  # should not overwrite
     assert a.server.api_key == b.server.api_key
+
+
+def _write_cfg(text: str):
+    from mynah import paths
+
+    path = paths.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+_ONNX_CFG = """\
+[server]
+api_key = "sk-mynah-test"
+
+[[instances]]
+role = "dictation"
+engine = "{engine}"
+model = "{model}"
+port = 8765
+
+[[instances]]
+role = "meeting"
+engine = "qwen3-mlx"
+model = "qwen3-asr-1.7b"
+port = 8766
+"""
+
+
+@pytest.mark.parametrize("engine,model", [
+    ("fireredasr-sherpa", "fireredasr2-aed"),
+    ("fireredasr-sherpa", "qwen3-asr-0.6b"),
+    ("qwen3-mlx", "fireredasr2-aed"),
+])
+def test_removed_onnx_firered_falls_back_to_qwen(tmp_home, capsys, engine, model):
+    import tomllib
+
+    from mynah import config
+
+    path = _write_cfg(_ONNX_CFG.format(engine=engine, model=model))
+    cfg = config.load()
+    dic = cfg.instance_by_role("dictation")
+    assert (dic.engine, dic.model) == ("qwen3-mlx", "qwen3-asr-0.6b")
+    assert cfg.instance_by_role("meeting").model == "qwen3-asr-1.7b"
+    err = capsys.readouterr().err.strip().splitlines()
+    assert err == [
+        "the ONNX FireRed engine was removed; dictation fell back to Qwen3-ASR 0.6B"
+    ]
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    by_role = {raw["role"]: raw for raw in data["instances"]}
+    assert by_role["dictation"]["engine"] == "qwen3-mlx"
+    assert by_role["dictation"]["model"] == "qwen3-asr-0.6b"
+    assert by_role["dictation"]["port"] == 8765
+    assert by_role["meeting"]["model"] == "qwen3-asr-1.7b"
+    assert data["server"]["api_key"] == "sk-mynah-test"
+    assert config.load().instance_by_role("dictation").model == "qwen3-asr-0.6b"
+    assert capsys.readouterr().err == ""
+
+
+def test_mlx_firered_and_unknown_engines_are_not_rewritten(tmp_home, capsys):
+    from mynah import config
+
+    mlx = _ONNX_CFG.format(engine="fireredasr-mlx", model="fireredasr2-aed-mlx")
+    path = _write_cfg(mlx)
+    cfg = config.load()
+    dic = cfg.instance_by_role("dictation")
+    assert (dic.engine, dic.model) == ("fireredasr-mlx", "fireredasr2-aed-mlx")
+    assert path.read_text(encoding="utf-8") == mlx
+    assert capsys.readouterr().err == ""
+
+    unknown = _ONNX_CFG.format(engine="custom-asr", model="qwen3-asr-0.6b")
+    path.write_text(unknown, encoding="utf-8")
+    cfg = config.load()
+    assert cfg.instance_by_role("dictation").engine == "custom-asr"
+    assert path.read_text(encoding="utf-8") == unknown
+    assert capsys.readouterr().err == ""
