@@ -331,10 +331,12 @@ def remove(spec: ModelSpec, hf_home: Path) -> RemoveResult:
 
 
 def remove_legacy(spec: ModelSpec, hf_home: Path) -> RemoveResult:
-    """Delete only `spec`'s legacy weights, and only once its current weights
-    are whole — never leaves the model missing. Not called automatically:
-    whether to reclaim the old copy is the user's call."""
-    if not _status_current(spec, hf_home).present:
+    """Delete only `spec`'s legacy weights (cache dir and any staging tarball),
+    and only once its current weights are whole — never leaves the model
+    missing. `mynah models download` calls it after the current weights have
+    arrived and verified (Gin 2026-11-15: the old 4.7 GB fp16 cache goes
+    automatically once the 8-bit build is on disk and whole)."""
+    if not spec.legacy_repos or not _status_current(spec, hf_home).present:
         return RemoveResult(removed=False, path=None, freed_bytes=0)
     res = RemoveResult(removed=False, path=None, freed_bytes=0)
     for v in legacy_variants(spec):
@@ -343,6 +345,21 @@ def remove_legacy(spec: ModelSpec, hf_home: Path) -> RemoveResult:
                            path=res.path or old.path,
                            freed_bytes=res.freed_bytes + old.freed_bytes)
     return res
+
+
+def remove_partial(spec: ModelSpec, hf_home: Path) -> RemoveResult:
+    """Delete only an UNFINISHED download of `spec`'s current weights (its
+    cache dir and staging tarball); legacy weights are never touched.
+
+    For a model that works through legacy weights while its upgrade is half
+    downloaded (TASK-210: Accurate on the fp16 build, the 8-bit download
+    cancelled), this gives back the half-done upgrade and leaves the working
+    build serving. Current weights that are whole are not a partial download:
+    nothing is deleted (removed=False), so this can never take a working model
+    away."""
+    if _status_current(spec, hf_home).present:
+        return RemoveResult(removed=False, path=None, freed_bytes=0)
+    return _remove_one(spec, hf_home)
 
 
 def _remove_one(spec: ModelSpec, hf_home: Path) -> RemoveResult:

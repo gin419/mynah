@@ -12,6 +12,7 @@ from .download import (  # noqa: F401
     cleanup_staging,
     remove,
     remove_legacy,
+    remove_partial,
     serving_repo,
     legacy_variants,
     resolve_source,
