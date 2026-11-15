@@ -28,7 +28,7 @@ Why this fix point and not casting the position table at load:
   stack to fp16 too — a different numeric path that only had a quick 0.6B
   check, not the 50 x 8 identical-text run (upstream's own per-layer fp16 clamp
   shows overflow is a real concern there). It was only ~4% faster again.
-* **One choke point covers every caller.** ``transcribe`` (CLI, ``Session``,
+* **One choke point covers every caller in a process.** ``transcribe`` (CLI, ``Session``,
   the HTTP server), the speculative draft model, ``streaming`` and the forced
   aligner all call ``model.audio_tower(...)``, i.e. this method. (The aligner
   already casts the features itself, so for it the wrapper is a no-op; its

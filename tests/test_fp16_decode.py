@@ -160,10 +160,48 @@ def test_install_without_upstream_is_a_noop(monkeypatch):
     ("mynah.diarize_serve", "lifespan"),
     ("mynah._diarize_cli", "main"),
     ("mynah.recording_pipeline", "RecordingPipeline"),
+    ("mynah._fire_serve", "build_qwen_fallback"),  # its own process
 ])
 def test_every_qwen_path_installs_it(module, func):
+    """Each path imports ``fp16_decode.install`` and calls it. Checked on the
+    syntax tree, so a comment or docstring naming the module does not pass."""
+    import ast
     import importlib
     import inspect
+    import textwrap
 
-    src = inspect.getsource(getattr(importlib.import_module(module), func))
-    assert "fp16_decode" in src
+    src = textwrap.dedent(inspect.getsource(getattr(importlib.import_module(module), func)))
+    tree = ast.parse(src)
+    names = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("fp16_decode")
+        for alias in node.names if alias.name == "install"
+    }
+    assert names, f"{module}.{func} does not import fp16_decode.install"
+    called = {
+        node.func.id for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert names & called, f"{module}.{func} imports fp16_decode.install but never calls it"
+
+
+def test_fire_fallback_installs_before_loading(monkeypatch):
+    """FireRed's 0.6B fallback patches the encoder before it builds the model."""
+    import huggingface_hub
+
+    import mynah._fire_serve as fs
+
+    events = []
+    monkeypatch.setattr(f, "install", lambda: events.append("install") or True)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda *a, **k: events.append("cache"))
+
+    class _Session:
+        def __init__(self, *a, **k):
+            events.append("session")
+
+    monkeypatch.setitem(sys.modules, "mlx_qwen3_asr.session",
+                        types.SimpleNamespace(Session=_Session))
+    fs.build_qwen_fallback()
+    assert events == ["install", "cache", "session"]

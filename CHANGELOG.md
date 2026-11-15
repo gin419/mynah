@@ -10,8 +10,8 @@ All notable changes to Mynah are documented here. Format loosely follows
   upstream audio encoder handed float32 features to the fp16 decoder (its
   position table escaped the load-time cast), so every token was decoded in
   float32. Mynah now casts the encoder output back to the model's dtype, on
-  dictation, the Accurate (meeting) engine, recordings and `transcribe
-  --diarize`. On an M4 16 GB over 47 public clips: 0.6B 0.261 → 0.073 and 1.7B
+  dictation, the Accurate (meeting) engine, recordings, `transcribe
+  --diarize` and FireRed's Qwen3-ASR-0.6B fallback. On an M4 16 GB over 47 public clips: 0.6B 0.261 → 0.073 and 1.7B
   0.722 → 0.182 seconds per second of audio, with byte-identical text.
   `MYNAH_FP16_DECODE=0` turns it off (TASK-212).
 
