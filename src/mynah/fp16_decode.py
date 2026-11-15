@@ -1,4 +1,4 @@
-"""Keep the Qwen3-ASR decoder in the model's dtype (fp16), not float32 (TASK-193).
+"""Keep the Qwen3-ASR decoder in the model's dtype (fp16), not float32 (TASK-212).
 
 In ``mlx-qwen3-asr`` 0.3.5 the audio encoder returns **float32 even when the
 model is loaded in fp16**. ``encoder.SinusoidalPositionEmbedding`` builds its
@@ -21,7 +21,7 @@ to that dtype. Nothing else changes.
 
 Why this fix point and not casting the position table at load:
 
-* **It is the measured one.** The output cast is exactly what the TASK-193 run
+* **It is the measured one.** The output cast is exactly what the TASK-211 study run
   verified (identical text everywhere). The encoder itself keeps running in
   float32 as it always has, so its numerics do not move at all; only the
   hand-off to the decoder changes. Casting ``_pe`` would drop the whole encoder

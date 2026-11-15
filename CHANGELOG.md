@@ -13,7 +13,7 @@ All notable changes to Mynah are documented here. Format loosely follows
   dictation, the Accurate (meeting) engine, recordings and `transcribe
   --diarize`. On an M4 16 GB over 47 public clips: 0.6B 0.261 → 0.073 and 1.7B
   0.722 → 0.182 seconds per second of audio, with byte-identical text.
-  `MYNAH_FP16_DECODE=0` turns it off (TASK-193).
+  `MYNAH_FP16_DECODE=0` turns it off (TASK-212).
 
 ### Security
 - The Accurate (meeting) engine now rejects every request (401) when it has no

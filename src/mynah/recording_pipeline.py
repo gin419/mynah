@@ -593,7 +593,7 @@ class RecordingPipeline:
 
         diarize_on_gpu()  # pyannote on MPS (TASK-176)
         silence_guard()   # skip digitally silent chunks (TASK-177)
-        fp16_decode()     # decoder in fp16, not float32 (TASK-193)
+        fp16_decode()     # decoder in fp16, not float32 (TASK-212)
         dt = {"float16": mx.float16, "float32": mx.float32,
               "bfloat16": mx.bfloat16}.get(dtype, mx.float16)
         return cls(Session(model, dtype=dt),
