@@ -43,6 +43,7 @@ MIN_APP_API = 1
 # it cannot silently drift from the CLI.
 COMMANDS: tuple[str, ...] = (
     "clean",
+    "config repair",
     "doctor",
     "down",
     "init",
