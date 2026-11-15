@@ -44,6 +44,7 @@ APACHE2_URL = "https://www.apache.org/licenses/LICENSE-2.0"
 CCBY4 = "CC-BY-4.0"
 CCBY4_URL = "https://creativecommons.org/licenses/by/4.0/"
 QWEN_CREDIT = "Qwen · Alibaba"
+FIRERED_CREDIT = "FireRedASR2 · Xiaohongshu FireRedTeam (ONNX int8 conversion by k2-fsa / sherpa-onnx)"
 FIRERED_MLX_CREDIT = ("FireRedASR2 · Xiaohongshu FireRedTeam (MLX conversion by mlx-community; "
                       "runtime mlx-audio, MIT)")
 
@@ -60,6 +61,26 @@ REGISTRY: list[ModelSpec] = [
         license=APACHE2, license_url=APACHE2_URL, attribution=QWEN_CREDIT,
     ),
     ModelSpec(
+        id="fireredasr2-aed",
+        display_name="FireRed ASR 2 (ONNX)",
+        engine="fireredasr-sherpa",
+        # Official k2-fsa sherpa-onnx conversion (same files as the
+        # sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26 release asset).
+        hf_repo="csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26",
+        role="dictation",
+        # Measured 2026-10-18: HF repo = 1,236,616,153 bytes (encoder.int8.onnx
+        # 817 MB + decoder.int8.onnx 417 MB + tokens + test wavs). int8 weights
+        # barely compress, so a mirror tarball is about the same. Keep >= real.
+        approx_bytes=int(1.3 * GB),
+        quant="int8",
+        advanced=True,
+        notes="ADVANCED, optional: FireRedASR2-AED (Mandarin/English, strong on "
+              "code-switching) via sherpa-onnx. Never the default; downloaded "
+              "only on request. Quiet clips are level-normalised and an empty "
+              "result falls back to Qwen3-ASR-0.6B.",
+        license=APACHE2, license_url=APACHE2_URL, attribution=FIRERED_CREDIT,
+    ),
+    ModelSpec(
         id="fireredasr2-aed-mlx",
         display_name="FireRed ASR 2 (MLX)",
         engine="fireredasr-mlx",
@@ -70,12 +91,11 @@ REGISTRY: list[ModelSpec] = [
         approx_bytes=int(4.6 * GB),
         quant="fp32",
         advanced=True,
-        notes="ADVANCED, optional: FireRedASR2-AED (Mandarin/English, strong on "
-              "code-switching), the only FireRed build, run natively on Apple "
-              "Silicon via MLX (mlx-audio, MIT). Large download (float32 weights). "
-              "Never the default; downloaded only on request. Quiet clips are "
-              "level-normalised, text is tidied, and an empty result falls back "
-              "to Qwen3-ASR-0.6B.",
+        notes="ADVANCED, optional: the same FireRedASR2-AED model as 'FireRed ASR 2 "
+              "(ONNX)', run natively on Apple Silicon via MLX (mlx-audio, MIT). "
+              "Much larger download (float32 weights). Never the default; "
+              "downloaded only on request. Same level-normalisation, text tidy and "
+              "Qwen3-ASR-0.6B empty-result fallback as the ONNX build.",
         # The mlx-community repo has no model card / license metadata of its own;
         # it is a mechanical conversion of FireRedTeam/FireRedASR2-AED (Apache-2.0).
         license=APACHE2, license_url=APACHE2_URL, attribution=FIRERED_MLX_CREDIT,

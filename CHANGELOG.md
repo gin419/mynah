@@ -5,11 +5,6 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
-### Changed
-- The sherpa-onnx FireRed build (`fireredasr2-aed`) is removed. The only FireRed
-  engine is `fireredasr2-aed-mlx`. A config still pointing at the ONNX engine
-  falls back to Qwen3-ASR 0.6B. The pkg extra is `fire-mlx` instead of `fire`.
-
 ### Security
 - The Accurate (meeting) engine now rejects every request (401) when it has no
   API key, the same closed door as the dictation engine; it used to read an empty
