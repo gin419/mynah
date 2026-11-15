@@ -61,6 +61,10 @@ class ServerCfg:
 
 FALLBACK_CHOICES = ("qwen3-asr-0.6b", "qwen3-asr-1.7b", "off")
 
+# What config.load() trims off [server].api_key (TASK-192): the whitespace HTTP
+# itself treats as padding, and nothing wider.
+_ASCII_WS = " \t\r\n"
+
 
 @dataclass
 class InstanceCfg:
@@ -201,12 +205,40 @@ def load() -> Config:
     # No key = an engine that answers 403 to everything while looking "up". The
     # supervisor's own health probe uses this same value, so a blank key also
     # makes the supervisor mistake its healthy engine for a wedged one.
-    if not str(server.api_key or "").strip():
+    if not isinstance(server.api_key, str):
+        # `api_key = 12345` is an int to tomllib. Coercing it would hand the
+        # engines a key the app's config parser can't read (it only takes a
+        # quoted string), so say so here instead.
+        raise ConfigError(
+            f"[server].api_key in {p} must be a quoted string, got "
+            f"{type(server.api_key).__name__} — e.g. api_key = \"...\"."
+        )
+    # ASCII whitespace only: the HTTP side (h11, _engine_serve._trim_bearer, the
+    # FireRed/meeting check_auth on a latin-1 header) never strips a full-width
+    # or no-break space, and neither does the app. str.strip() would remove one
+    # here and make the probe pass while every app request 403s.
+    api_key = server.api_key.strip(_ASCII_WS)
+    if not api_key:
         raise ConfigError(
             f"[server].api_key is missing or empty in {p} — an engine started "
             f"without a key rejects every request with 403. Set it by hand, or "
             f"run `mynah rotate-key` (config intact) / `mynah init --force`."
         )
+    # Trimmed ONCE, here, for every consumer (TASK-192): the supervisor's health
+    # probe, the --api-key argv of all three engines, `mynah status`, doctor and
+    # the meeting flow all read cfg.server.api_key. A key pasted with a stray
+    # space used to reach the dictation engine as-is while the FireRed and
+    # meeting engines trimmed it: it worked on two engines and 403'd on the third.
+    if not (api_key.isascii() and api_key.isprintable()):
+        # A non-ASCII or control character can't travel in an HTTP header the
+        # same way from every client (httpx refuses to encode it, the app sends
+        # UTF-8, the engines decode latin-1), so no engine could ever match it.
+        raise ConfigError(
+            f"[server].api_key in {p} contains a non-ASCII or control character "
+            f"(a full-width or no-break space pasted from an IME?). Retype it, "
+            f"or run `mynah rotate-key`."
+        )
+    server = replace(server, api_key=api_key)
     cleanup = CleanupCfg(**_pick(data.get("cleanup", {}), CleanupCfg))
     diar = DiarizationCfg(**_pick(data.get("diarization", {}), DiarizationCfg))
     mdl = ModelsCfg(**_pick(data.get("models", {}), ModelsCfg))
@@ -246,6 +278,9 @@ def init(force: bool = False) -> Config:
 def render_default(api_key: str) -> str:
     """Render the default config.toml text (prompts inline as multi-line strings)."""
     cu = CleanupCfg()
+    # A TOML basic string: a kept key (`mynah config repair`) may carry a quote
+    # or backslash that a minted one never does. A no-op for new_api_key().
+    api_key = api_key.replace("\\", "\\\\").replace('"', '\\"')
     # Pin the cleanup model to the Enhance instance's HF repo. Leaving it blank
     # makes clients auto-resolve from mlx_lm's /v1/models — but that lists the
     # WHOLE HF cache, so once other (ASR) models are cached the first entry is an
