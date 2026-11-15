@@ -179,10 +179,15 @@ def models_report() -> dict[str, Any]:
             # `hf_download_repo`: what a HuggingFace download of this model
             # fetches (`models download --legacy-build` for a mirror-only
             # model: its earlier build), null when Hugging Face has nothing.
+            # `partial_bytes`: beside `upgrade_available`, all an unfinished
+            # download of the current weights holds (cache dir plus staging
+            # tarball, which on_disk_bytes takes only the larger of): what
+            # `models remove --partial` frees. 0 otherwise.
             "source_repo": spec.upstream_repo,
             "mirror_only": spec.mirror_only,
             "upgrade_available": st.legacy_repo is not None,
             "legacy_on_disk_bytes": st.legacy_on_disk_bytes,
+            "partial_bytes": st.partial_bytes,
             "legacy_approx_bytes": sum(lg.approx_bytes for lg in spec.legacy_repos[:1]),
             "hf_download_repo": (spec.hf_repo if not spec.mirror_only
                                  else (spec.legacy_repos[0].hf_repo if spec.legacy_repos

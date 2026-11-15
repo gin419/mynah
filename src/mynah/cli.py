@@ -437,6 +437,10 @@ def cmd_models(args) -> int:
         log = _models_download_logger()
         no_fallback = getattr(args, "no_fallback", False)
         legacy_build = getattr(args, "legacy_build", False)
+        # Finish any cleanup an earlier run left undone (cancelled or crashed
+        # between the 8-bit build landing and the fp16 delete): first, so the
+        # disk it frees is there for what this run downloads.
+        _sweep_earlier_builds(hf, log=log)
         rc = 0
         for spec in specs:
             try:
@@ -504,6 +508,9 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
             # finished download down the fallback path.
             _drop_earlier_build(spec, hf, log=log)
             return path
+        kept = _keep_current_build(spec, hf, log=log)
+        if kept is not None:
+            return kept
         old = earlier[0]
         if model_status(old, hf).present:
             # The earlier build is already here and is what the engine runs:
@@ -513,6 +520,9 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
             log(f"kept the earlier build {old.hf_repo} already on disk")
             return model_status(old, hf).local_path or ""
     else:
+        kept = _keep_current_build(spec, hf, log=log)
+        if kept is not None:
+            return kept
         log(f"--legacy-build: skipping {spec.hf_repo}, fetching {earlier[0].hf_repo}")
     old = earlier[0]
     same_mirror = (mirror_base or "").rstrip("/") == default_base.rstrip("/")
@@ -522,17 +532,67 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
                                label=f"{spec.id} (earlier build {old.hf_repo})")
 
 
+def _keep_current_build(spec, hf, *, log) -> str | None:
+    """`spec`'s current weights are already whole on this Mac: return their
+    path, else None.
+
+    A download of a mirror-only model that would fetch its earlier build (the
+    8-bit attempt failed, or `--legacy-build`) asks this first. When Mynah's
+    build is already here (a "Download again" or a `models download` of every
+    needed model while the mirror is down; the app's HuggingFace offer), the
+    model works and nothing is fetched: fetching the 4.7 GB fp16 build again
+    would bring back exactly what Gin decided should go (2026-11-15). A
+    leftover earlier build is deleted while we are here."""
+    from .models import status as model_status
+
+    st = model_status(spec, hf)
+    if st.serving_repo != spec.hf_repo or not st.local_path:
+        return None
+    print(f"    keeping Mynah's build already on this Mac ({spec.hf_repo}); "
+          f"nothing to fetch", file=sys.stderr)
+    log(f"kept {spec.hf_repo} already whole on disk; earlier build not fetched")
+    _drop_earlier_build(spec, hf, log=log)
+    return st.local_path
+
+
+def _sweep_earlier_builds(hf, *, log) -> int:
+    """Delete every earlier build whose model's current weights are whole.
+
+    The delete normally follows the download that made them whole, but a
+    Cancel (SIGTERM) or a crash between the two, or a delete that failed, would
+    leave the earlier build on disk with nothing to retry it: the model reads
+    as up to date, so the app never downloads it again. Every `models
+    download` run therefore starts with this sweep. Same checks as the delete
+    after a download (remove_legacy re-checks that the current weights are
+    whole); a model with nothing left over is not touched. Returns bytes
+    freed."""
+    from .models import registry, status as model_status
+
+    freed = 0
+    for spec in registry.all_models():
+        if not spec.legacy_repos:
+            continue
+        try:
+            st = model_status(spec, hf)
+        except Exception:  # noqa: BLE001 - a sweep never stops a download
+            continue
+        if st.serving_repo == spec.hf_repo and st.legacy_on_disk_bytes > 0:
+            freed += _drop_earlier_build(spec, hf, log=log)
+    return freed
+
+
 def _drop_earlier_build(spec, hf, *, log) -> int:
     """Delete `spec`'s earlier build now that its current weights are here.
 
     Gin's decision (2026-11-15): once the 8-bit Accurate build is downloaded
     AND whole, the old 4.7 GB fp16 cache goes automatically; until then the
-    fp16 build keeps serving. Called only right after the current weights
-    arrived from the mirror (sha256-verified against the manifest when it
-    lists one); remove_legacy() checks again that they are whole on disk and
-    deletes nothing otherwise, so a download that fell back to the earlier
-    build (which then IS the model) never reaches this, and an uncertain
-    state keeps both builds.
+    fp16 build keeps serving. Called right after the current weights arrived
+    from the mirror (sha256-verified against the manifest when it lists one),
+    and when a download finds them already whole (`_keep_current_build`,
+    `_sweep_earlier_builds`); remove_legacy() checks again that they are
+    whole on disk and deletes nothing otherwise, so a download that fell back
+    to the earlier build (which then IS the model) never deletes it, and an
+    uncertain state keeps both builds.
 
     A meeting engine already running on the fp16 weights is unaffected:
     macOS keeps an unlinked file's data for every process that still has it

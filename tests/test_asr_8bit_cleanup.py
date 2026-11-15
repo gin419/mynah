@@ -230,6 +230,117 @@ def test_other_models_are_untouched(home, monkeypatch):
     assert rc == 0 and called == []
 
 
+# ------------------------------------- the 8-bit build already whole (round 2)
+def _whole_q8(hf: Path) -> Path:
+    return _cache(hf, Q8_REPO, Q8_BYTES)
+
+
+def test_failed_redownload_of_a_whole_8bit_fetches_no_fp16(home, monkeypatch, capsys):
+    # "Download again" (or `models download` of every needed model) with the
+    # mirror down: the 8-bit build works, so the fp16 build is not fetched.
+    q8 = _whole_q8(home)
+    m = Mirror(monkeypatch, home, q8="fail")
+    assert _download() == 0
+    assert m.calls == [Q8_REPO], "nothing but the 8-bit attempt"
+    assert not _repo_cache_dir(home, FP16_REPO).exists()
+    assert q8.exists() and status(ACC, home).serving_repo == Q8_REPO
+    assert "keeping Mynah's build already on this Mac" in capsys.readouterr().err
+    assert _report_row()["legacy_on_disk_bytes"] == 0
+
+
+def test_failed_redownload_of_a_whole_8bit_finishes_the_fp16_cleanup(home, monkeypatch):
+    _whole_q8(home)
+    fp16 = _cache(home, FP16_REPO, FP16_BYTES)
+    from mynah import cli
+    # Skip the start-of-run sweep, so the fallback branch itself is tested.
+    monkeypatch.setattr(cli, "_sweep_earlier_builds", lambda hf, log: 0)
+    m = Mirror(monkeypatch, home, q8="fail")
+    assert _download() == 0
+    assert m.calls == [Q8_REPO]
+    assert not fp16.exists()
+    assert status(ACC, home).serving_repo == Q8_REPO
+
+
+def test_legacy_build_with_a_whole_8bit_fetches_nothing(home, monkeypatch):
+    # The app's HuggingFace offer accepted while the 8-bit build is whole.
+    _whole_q8(home)
+    m = Mirror(monkeypatch, home)
+    assert _download(legacy_build=True) == 0
+    assert m.calls == []
+    assert not _repo_cache_dir(home, FP16_REPO).exists()
+    assert status(ACC, home).serving_repo == Q8_REPO
+
+
+def test_legacy_build_with_a_whole_8bit_drops_a_leftover_fp16(home, monkeypatch):
+    _whole_q8(home)
+    fp16 = _cache(home, FP16_REPO, FP16_BYTES)
+    from mynah import cli
+    monkeypatch.setattr(cli, "_sweep_earlier_builds", lambda hf, log: 0)
+    m = Mirror(monkeypatch, home)
+    assert _download(legacy_build=True) == 0
+    assert m.calls == [] and not fp16.exists()
+
+
+def test_legacy_build_still_fetches_fp16_when_the_8bit_is_unfinished(home, monkeypatch):
+    _cache(home, Q8_REPO, Q8_BYTES, marker=DOWNLOADING_MARKER)
+    m = Mirror(monkeypatch, home)
+    assert _download(legacy_build=True) == 0
+    assert m.calls == [FP16_REPO]
+    assert status(ACC, home).serving_repo == FP16_REPO
+
+
+def _download_other(monkeypatch) -> int:
+    from mynah import cli, models
+
+    monkeypatch.setattr(models, "download", lambda spec, hf, token=None: "x")
+    monkeypatch.setenv("MYNAH_MODEL_SOURCE", "official")
+    return cli.cmd_models(types.SimpleNamespace(
+        models_cmd="download", id="qwen3-asr-0.6b", role=None, all=False,
+        no_fallback=False, legacy_build=False))
+
+
+def test_an_interrupted_cleanup_is_finished_by_the_next_download_of_anything(
+        home, monkeypatch, capsys):
+    # The 8-bit build landed, then Cancel / a crash / a failed delete left the
+    # fp16 build behind; the model reads as up to date, so nothing would
+    # download Accurate again. The next `models download` of any model sweeps.
+    _whole_q8(home)
+    fp16 = _cache(home, FP16_REPO, FP16_BYTES)
+    tarball = _staging(home, FP16_REPO, 1_000_000)
+    assert _report_row()["upgrade_available"] is False
+    assert _report_row()["legacy_on_disk_bytes"] > FP16_BYTES
+    assert _download_other(monkeypatch) == 0
+    assert not fp16.exists() and not tarball.exists()
+    assert "deleted the earlier build" in capsys.readouterr().out
+    assert re.search(r"deleted earlier build of qwen3-asr-1\.7b: .* freed \d+ bytes",
+                     _download_log(home))
+    assert _report_row()["legacy_on_disk_bytes"] == 0
+
+
+def test_the_sweep_never_touches_a_working_fp16(home, monkeypatch):
+    # fp16 serving, the 8-bit build half done: the sweep keeps both.
+    fp16 = _cache(home, FP16_REPO, FP16_BYTES)
+    q8 = _cache(home, Q8_REPO, Q8_BYTES // 3, marker=DOWNLOADING_MARKER)
+    assert _download_other(monkeypatch) == 0
+    assert fp16.exists() and q8.exists()
+    assert status(ACC, home).serving_repo == FP16_REPO
+
+
+def test_the_sweep_survives_a_failed_delete(home, monkeypatch, capsys):
+    from mynah import models
+
+    _whole_q8(home)
+    fp16 = _cache(home, FP16_REPO, FP16_BYTES)
+
+    def boom(spec, hf):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(models, "remove_legacy", boom)
+    assert _download_other(monkeypatch) == 0
+    assert fp16.exists()
+    assert "could not delete the earlier build" in capsys.readouterr().err
+
+
 # ----------------------------------------------- remove_legacy / remove_partial
 def test_remove_legacy_needs_a_whole_current_build(home):
     fp16 = _cache(home, FP16_REPO, FP16_BYTES)
@@ -251,6 +362,28 @@ def test_remove_partial_drops_only_the_half_done_8bit(home):
     st = status(ACC, home)
     assert st.present and st.serving_repo == FP16_REPO and st.on_disk_bytes == 0
     assert st.legacy_on_disk_bytes >= FP16_BYTES
+
+
+def test_partial_bytes_counts_the_tarball_and_the_extracted_files(home):
+    # Cancelled during in-place extraction: the whole tarball and part of the
+    # extracted cache are both on disk. on_disk_bytes (progress) takes the
+    # larger; partial_bytes is what Delete frees, both together.
+    _cache(home, FP16_REPO, FP16_BYTES)
+    _cache(home, Q8_REPO, 700_000_000, marker=DOWNLOADING_MARKER)
+    _staging(home, Q8_REPO, 2_000_000_000)
+    st = status(ACC, home)
+    assert 2_000_000_000 <= st.on_disk_bytes < 2_000_001_024
+    assert 2_700_000_000 <= st.partial_bytes < 2_700_001_024
+    row = _report_row()
+    assert row["upgrade_available"] is True and row["partial_bytes"] == st.partial_bytes
+    assert remove_partial(ACC, home).freed_bytes == st.partial_bytes
+
+
+def test_partial_bytes_is_zero_unless_an_upgrade_is_pending(home):
+    _whole_q8(home)
+    _staging(home, Q8_REPO, 1_000_000)  # a leftover beside whole weights
+    assert status(ACC, home).partial_bytes == 0
+    assert _report_row()["partial_bytes"] == 0
 
 
 def test_remove_partial_never_touches_whole_weights(home):
