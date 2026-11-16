@@ -36,6 +36,12 @@ class InstanceState:
     ready: bool = False
     restarts: int = 0
     last_error: str = ""
+    # The repo id the running child was started on (TASK-210): Accurate's
+    # current weights, or the earlier fp16 build an older Mynah downloaded.
+    # The app reads it to tell an engine still holding the earlier build
+    # after the upgrade landed (it switches only at its next start). Empty
+    # until the child starts. Additive: older apps ignore it.
+    model_repo: str = ""
 
 
 @dataclass
@@ -139,7 +145,10 @@ def read() -> SupervisorState | None:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
-    insts = [InstanceState(**i) for i in data.get("instances", [])]
+    # Tolerant per instance too: a newer supervisor's extra keys (model_repo
+    # was one, TASK-210) must not break an older `mynah status`.
+    insts = [r for r in (_read_record(i, InstanceState) for i in data.get("instances", []))
+             if r is not None]
     return SupervisorState(
         pid=data.get("pid", 0),
         started_at=data.get("started_at", 0.0),
@@ -152,8 +161,7 @@ def read() -> SupervisorState | None:
 def _read_record(raw, cls):
     """Tolerant parse: an older or newer writer must never break `mynah status`.
 
-    Unknown keys are dropped rather than raising (unlike `InstanceState(**i)`
-    above, which predates this file being a cross-version contract).
+    Unknown keys are dropped rather than raising.
     """
     if not isinstance(raw, dict):
         return None
