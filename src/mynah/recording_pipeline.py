@@ -608,10 +608,12 @@ class RecordingPipeline:
         from mlx_qwen3_asr.session import Session
 
         from .diarize_device import install as diarize_on_gpu
+        from .fp16_decode import install as fp16_decode
         from .silence_guard import install as silence_guard
 
         diarize_on_gpu()  # pyannote on MPS (TASK-176)
         silence_guard()   # skip digitally silent chunks (TASK-177)
+        fp16_decode()     # decoder in fp16, not float32 (TASK-212)
         dt = {"float16": mx.float16, "float32": mx.float32,
               "bfloat16": mx.bfloat16}.get(dtype, mx.float16)
         return cls(Session(model or default_model(), dtype=dt),
