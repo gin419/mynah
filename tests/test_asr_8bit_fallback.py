@@ -182,6 +182,44 @@ def test_fallback_drops_the_partial_8bit_tarball(home, monkeypatch):
     assert not staging.exists()
 
 
+def _whole_fp16(hf: Path) -> None:
+    cdir = _repo_cache_dir(hf, FP16_REPO)
+    blob = cdir / "blobs" / hashlib.sha256(b"w").hexdigest()
+    blob.parent.mkdir(parents=True)
+    with open(blob, "wb") as f:
+        f.truncate(ACC.legacy_repos[0].approx_bytes)  # sparse
+    snap = cdir / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    (snap / "model.safetensors").symlink_to(Path("..", "..", "blobs", blob.name))
+    (cdir / "refs").mkdir()
+    (cdir / "refs" / "main").write_text("rev1")
+    (cdir / COMPLETE_MARKER).write_text("")
+
+
+def test_upgrade_failure_with_fp16_whole_keeps_the_partial_tarball(home, monkeypatch):
+    # The background upgrade on a flaky link: fp16 is whole and needs no room,
+    # so the partial 8-bit tarball stays and the next day's try resumes it
+    # instead of pulling all 2 GB again (TASK-210 review round 3).
+    from mynah import models
+
+    hf = Path(home / "hf")
+    _whole_fp16(hf)
+    staging = _repo_cache_dir(hf, Q8_REPO).parent / (
+        _repo_cache_dir(hf, Q8_REPO).name + ".incomplete.tar.gz")
+    staging.write_bytes(b"x" * 1000)
+    w = World(monkeypatch, mirrors={DEFAULT: {Q8_KEY, FP16_KEY}})
+
+    def link_drops(spec, base, hf_home, **kw):
+        w.calls.append(("mirror", base, spec.manifest_key))
+        from mynah.models import MirrorError
+        raise MirrorError("mirror download failed after 6 attempts")
+
+    monkeypatch.setattr(models, "download_from_mirror", link_drops)
+    assert _run(monkeypatch, source="mirror", mirror=DEFAULT) == 0
+    assert w.calls == [("mirror", DEFAULT, Q8_KEY)]
+    assert staging.exists() and staging.stat().st_size == 1000
+
+
 def test_fp16_already_on_disk_is_kept_not_refetched(home, monkeypatch, capsys):
     hf = Path(home / "hf")
     cdir = _repo_cache_dir(hf, FP16_REPO)

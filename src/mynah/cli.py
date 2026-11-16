@@ -497,9 +497,6 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
                 raise
             if isinstance(exc, MirrorManifestError):
                 mirror_down = exc
-            # The partial 8-bit tarball would only hold disk the earlier build
-            # needs; the next attempt starts the 8-bit download over.
-            cleanup_staging(spec, hf)
             print(f"    Mynah's build is not available ({exc}); downloading the "
                   f"earlier build {earlier[0].hf_repo} instead", file=sys.stderr)
             log(f"mirror-only build failed ({exc}); falling back to {earlier[0].hf_repo}")
@@ -510,15 +507,24 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
             return path
         kept = _keep_current_build(spec, hf, log=log)
         if kept is not None:
+            cleanup_staging(spec, hf)
             return kept
         old = earlier[0]
         if model_status(old, hf).present:
             # The earlier build is already here and is what the engine runs:
-            # nothing to fetch, and the model works.
+            # nothing to fetch, and the model works. The partial 8-bit tarball
+            # stays: no download needs its room, and the next try (the app's
+            # background upgrade, a day later) resumes it instead of pulling
+            # the whole 2 GB again over a flaky link. A corrupt tarball was
+            # already dropped by download_from_mirror.
             print(f"    keeping the earlier build already on this Mac ({old.hf_repo}); "
                   f"the next download tries Mynah's build again", file=sys.stderr)
-            log(f"kept the earlier build {old.hf_repo} already on disk")
+            log(f"kept the earlier build {old.hf_repo} already on disk; "
+                f"partial {spec.hf_repo} tarball kept for the next try")
             return model_status(old, hf).local_path or ""
+        # The earlier build is about to be fetched: the partial 8-bit tarball
+        # would only hold disk it needs; the next attempt starts over.
+        cleanup_staging(spec, hf)
     else:
         kept = _keep_current_build(spec, hf, log=log)
         if kept is not None:
