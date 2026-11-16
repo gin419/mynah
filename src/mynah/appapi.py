@@ -111,7 +111,7 @@ def doctor_report() -> dict[str, Any]:
 def models_report() -> dict[str, Any]:
     """`mynah models list --json` — registry × on-disk cache status + disk headroom."""
     from . import config as config_mod
-    from .models import registry, status as model_status, free_disk_bytes
+    from .models import registry, status as model_status, free_disk_bytes, download_running
 
     # A broken config must not take down the models report: the app's first-run
     # wizard greys out its Download button when this JSON fails to parse, and
@@ -192,6 +192,11 @@ def models_report() -> dict[str, Any]:
             "hf_download_repo": (spec.hf_repo if not spec.mirror_only
                                  else (spec.legacy_repos[0].hf_repo if spec.legacy_repos
                                        else None)),
+            # Additive (TASK-210 review): some `mynah models download` of this
+            # model is running right now (it holds the model's download lock),
+            # possibly one a quit app left going; a second run would be
+            # refused with exit status 75.
+            "download_running": download_running(spec.id),
         })
     # free_gb must never take down the whole report (the app's first-run wizard
     # dies with the greyed-out Download button if this JSON fails to parse).

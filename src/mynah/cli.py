@@ -441,14 +441,24 @@ def cmd_models(args) -> int:
         # between the 8-bit build landing and the fp16 delete): first, so the
         # disk it frees is there for what this run downloads.
         _sweep_earlier_builds(hf, log=log)
+        from .models import DownloadBusyError, download_lock
         rc = 0
+        busy = False
         for spec in specs:
             try:
-                path = _download_model(spec, hf, source=source, mirror_base=mirror_base,
-                                       token=token, no_fallback=no_fallback,
-                                       legacy_build=legacy_build, log=log)
+                # One run per model at a time (TASK-210 review): a run left
+                # going by a quit app must not share its staging tarball and
+                # cache dir with a second one.
+                with download_lock(spec.id):
+                    path = _download_model(spec, hf, source=source, mirror_base=mirror_base,
+                                           token=token, no_fallback=no_fallback,
+                                           legacy_build=legacy_build, log=log)
                 print(f"    done: {path}")
                 log(f"done: {spec.id} → {path}")
+            except DownloadBusyError as exc:
+                _err(str(exc))
+                log(f"busy: {spec.id}: {exc}")
+                busy = True
             except GatedModelError as exc:
                 _err(str(exc))
                 log(f"gated: {spec.id}: {exc}")
@@ -457,8 +467,21 @@ def cmd_models(args) -> int:
                 _err(f"{spec.id}: {exc}")
                 log(f"FAILED: {spec.id}: {exc}")
                 rc = 1
-        return rc
+        # EX_TEMPFAIL when the only thing wrong was another run of the same
+        # model: the app tells "already downloading" from a failure by it.
+        return rc or (DOWNLOAD_BUSY_EXIT if busy else 0)
     return 0
+
+
+# `mynah models download` exit status when a model was skipped only because
+# another download of it is running (sysexits EX_TEMPFAIL).
+DOWNLOAD_BUSY_EXIT = 75
+
+# Printed on stdout when a mirror-only model kept its earlier build because
+# Mynah's build could not even be asked for (the mirror's manifest does not
+# list it, or will not load): nothing was fetched. The app's background
+# upgrade counts such a try apart from a real failure (TASK-210 review).
+OUTCOME_NOT_ON_MIRROR = "outcome: upgrade-not-on-mirror"
 
 
 def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallback: bool,
@@ -477,7 +500,7 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
     the earlier build (the app's "Try HuggingFace instead?").
     """
     from .models import download_from_mirror, legacy_variants, status as model_status
-    from .models import MirrorManifestError, cleanup_staging
+    from .models import MirrorManifestError, MirrorUnlistedError, cleanup_staging
 
     earlier = legacy_variants(spec)
     if not spec.mirror_only:
@@ -485,6 +508,7 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
                                    token=token, no_fallback=no_fallback, log=log)
     default_base = config_mod.DEFAULT_MIRROR_BASE_URL
     mirror_down = None  # the default mirror's manifest would not even load
+    nothing_fetched = False  # Mynah's build was not listed, or no manifest
     if not (legacy_build and earlier):
         print(f"\n==> downloading {spec.id} (Mynah's build {spec.hf_repo}, "
               f"~{spec.approx_gb:.1f} GB) via Mynah's mirror...")
@@ -497,6 +521,7 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
                 raise
             if isinstance(exc, MirrorManifestError):
                 mirror_down = exc
+            nothing_fetched = isinstance(exc, (MirrorManifestError, MirrorUnlistedError))
             print(f"    Mynah's build is not available ({exc}); downloading the "
                   f"earlier build {earlier[0].hf_repo} instead", file=sys.stderr)
             log(f"mirror-only build failed ({exc}); falling back to {earlier[0].hf_repo}")
@@ -521,6 +546,8 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
                   f"the next download tries Mynah's build again", file=sys.stderr)
             log(f"kept the earlier build {old.hf_repo} already on disk; "
                 f"partial {spec.hf_repo} tarball kept for the next try")
+            if nothing_fetched:
+                print(f"    {OUTCOME_NOT_ON_MIRROR}")
             return model_status(old, hf).local_path or ""
         # The earlier build is about to be fetched: the partial 8-bit tarball
         # would only hold disk it needs; the next attempt starts over.
@@ -583,7 +610,14 @@ def _sweep_earlier_builds(hf, *, log) -> int:
         except Exception:  # noqa: BLE001 - a sweep never stops a download
             continue
         if st.serving_repo == spec.hf_repo and st.legacy_on_disk_bytes > 0:
-            freed += _drop_earlier_build(spec, hf, log=log)
+            # Never under another run's feet: a download of this model still
+            # going (one a quit app left running) does its own delete.
+            from .models import DownloadBusyError, download_lock
+            try:
+                with download_lock(spec.id):
+                    freed += _drop_earlier_build(spec, hf, log=log)
+            except DownloadBusyError:
+                log(f"sweep: {spec.id} is being downloaded by another run; left to it")
     return freed
 
 

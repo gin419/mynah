@@ -1,14 +1,18 @@
 from .registry import ModelSpec, REGISTRY, get, all_models, by_role  # noqa: F401
 from .download import (  # noqa: F401
     CacheStatus,
+    DownloadBusyError,
     GatedModelError,
     MirrorError,
     MirrorManifestError,
+    MirrorUnlistedError,
     MirrorOnlyError,
     RemoveResult,
     UnsafeCachePath,
     download,
     download_from_mirror,
+    download_lock,
+    download_running,
     cleanup_staging,
     remove,
     remove_legacy,
