@@ -5,6 +5,21 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-16
+
+Accurate on Mynah's own 8-bit build (TASK-210) and faster fp16 decoding (TASK-212).
+
+### Added
+- Accurate (`qwen3-asr-1.7b`) now runs on Mynah's 8-bit build
+  (`mynah-ai/Qwen3-ASR-1.7B-8bit`, mirror key `qwen3-asr-1.7b-8bit`), about half
+  the size of the fp16 weights, served only from Mynah's default mirror. A
+  `models download` of Accurate fetches it, loads it once in a fresh process and
+  transcribes a bundled 5-second public-domain clip; only after that test passes
+  is the fp16 copy (about 4.7 GB) deleted. If the 8-bit build is missing, fails
+  the test, or the mirror cannot serve it, fp16 keeps serving (or is fetched on a
+  fresh install) and the run prints `outcome: upgrade-failed-on-this-mac`.
+  One download of a model runs at a time.
+
 ### Fixed
 - Qwen3-ASR decoding is 3.6–4× faster and uses about 1 GB less GPU memory. The
   upstream audio encoder handed float32 features to the fp16 decoder (its
