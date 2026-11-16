@@ -68,6 +68,15 @@ cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights 
    transcribes nearly word for word, so a -60 dBFS "silence" cut dropped 5 of 6 real chunks at -25 dB.
    Thresholds live at the top of `silence_guard.py`; `MYNAH_SILENCE_GUARD=0` disables. A hint term inside
    a chunk of real speech is never touched (so a term tacked onto real speech is not removed either).
+6. **fp16 models decoded in float32** — upstream (0.3.5) builds the encoder's sinusoidal position table
+   (`_pe`) in float32 as a private attribute, so the load-time dtype cast skips it; `x + pe` promotes the
+   encoder output, and prefill, KV cache and every decode step then run in float32, upcasting each fp16
+   weight on every token (TASK-212). `fp16_decode.install()` (same three Qwen paths + `RecordingPipeline` + FireRed's in-process 0.6B fallback)
+   wraps `AudioEncoder.__call__` and casts its output to the encoder's own dtype (`ln_post.weight`).
+   Measured on an M4 16 GB, 47 public clips: **0.6B 3.6× / 1.7B 4.0× faster**, Metal peak −0.8/−1.4 GiB,
+   **byte-identical text**. Output cast, not a `_pe` cast: it is the measured variant and leaves the
+   encoder's float32 numerics alone. No-op for float32 models; `MYNAH_FP16_DECODE=0` disables. Draft
+   upstream report: `docs/upstream-mlx-qwen3-asr-fp16.md` (not posted).
 
 ## File map (`src/mynah/`)
 
@@ -77,8 +86,9 @@ cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights 
 - `diarize_serve.py` — diarizing server (module-level FastAPI; `request.form()`, CJK de-spacing).
 - `relay.py` — TCP passthrough. `supervisor/` — manager + instance + state.
 - `models/` — registry + downloader. `cleanup/` — OpenAI-chat cleaner. `meetings/flow.py` — CLI diarize.
-- `diarize_device.py` (pyannote on MPS) / `silence_guard.py` (no hint text from silence) — in-place
-  patches of upstream `mlx_qwen3_asr`; site-packages is never edited.
+- `diarize_device.py` (pyannote on MPS) / `silence_guard.py` (no hint text from silence) /
+  `fp16_decode.py` (decoder stays fp16) — in-place patches of upstream `mlx_qwen3_asr`; site-packages
+  is never edited.
 - `doctor.py`, `launchd/plist.py`, `data/warmup_1s.wav`.
 
 ## Current status & next phase
