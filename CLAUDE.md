@@ -90,6 +90,9 @@ cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights 
   `fp16_decode.py` (decoder stays fp16) — in-place patches of upstream `mlx_qwen3_asr`; site-packages
   is never edited.
 - `doctor.py`, `launchd/plist.py`, `data/warmup_1s.wav`.
+- `models/smoke.py` + `_smoke_asr.py` + `data/smoke_test_en_5s.wav` (public domain): a Mynah-built model
+  (registry `mirror_only`, the 8-bit Accurate build) must transcribe that clip in a fresh process on THIS
+  Mac before it serves or the fp16 build is deleted; the pass is `.mynah-proven` in its cache dir (TASK-210).
 
 ## Current status & next phase
 

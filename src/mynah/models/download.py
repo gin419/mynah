@@ -91,7 +91,10 @@ def _dir_size(path: Path) -> int:
 # trusts `present` (doctor, supervisor start, the recording aligner gate).
 COMPLETE_MARKER = ".mynah-complete"
 DOWNLOADING_MARKER = ".mynah-downloading"
-_MARKERS = frozenset({COMPLETE_MARKER, DOWNLOADING_MARKER})
+# Mynah's own build passed its smoke test on this Mac (TASK-210 F1; see
+# mark_proven below). Never carried in by a tarball, like the other two.
+PROVEN_MARKER = ".mynah-proven"
+_MARKERS = frozenset({COMPLETE_MARKER, DOWNLOADING_MARKER, PROVEN_MARKER})
 
 # A cache without either marker was written by an older Mynah or by another
 # huggingface_hub client (Mynah reuses the user's own cache). It is accepted
@@ -167,10 +170,85 @@ def _mark_complete(cdir: Path) -> None:
     (cdir / DOWNLOADING_MARKER).unlink(missing_ok=True)
 
 
+# --- proof that Mynah's own build works on this Mac (TASK-210 F1) ------------
+#
+# A Mynah-built model (registry `mirror_only`) replaces earlier weights only
+# once it has been PROVEN on this Mac: loaded the way the engine loads it, in a
+# fresh process, and made to transcribe a test clip (models/smoke.py). Until
+# then the earlier build keeps serving and is never deleted, so a build that
+# will not load here can never leave the model with nothing to run. The proof
+# is a small JSON file in the build's own cache dir naming the build it proved
+# (refs/main revision plus the bytes of its blobs): a re-download replaces the
+# cache dir, and with it the proof.
+
+def build_fingerprint(spec: ModelSpec, hf_home: Path) -> str | None:
+    """What identifies the weights now in `spec`'s cache dir, or None."""
+    cdir = _repo_cache_dir(hf_home, spec.hf_repo)
+    try:
+        ref = (cdir / "refs" / "main").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not ref:
+        return None
+    return f"{ref}:{_dir_size(cdir / 'blobs')}"
+
+
+def is_proven(spec: ModelSpec, hf_home: Path) -> bool:
+    """`spec`'s current weights passed the smoke test on this Mac, and are
+    still the weights that passed it."""
+    import json
+
+    cdir = _repo_cache_dir(hf_home, spec.hf_repo)
+    try:
+        data = json.loads((cdir / PROVEN_MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    fp = build_fingerprint(spec, hf_home)
+    return isinstance(data, dict) and fp is not None and data.get("build") == fp
+
+
+def mark_proven(spec: ModelSpec, hf_home: Path, *, detail: dict | None = None) -> None:
+    """Record that `spec`'s current weights passed the smoke test. Raises
+    OSError when the record cannot be written (the build then stays unproven)."""
+    import json
+    import time
+
+    cdir = _repo_cache_dir(hf_home, spec.hf_repo)
+    fp = build_fingerprint(spec, hf_home)
+    if fp is None:
+        raise OSError(f"no refs/main in {cdir}: nothing to record a proof for")
+    record = {"build": fp, "repo": spec.hf_repo, "proved_at": time.time(),
+              "test": detail or {}}
+    tmp = cdir / (PROVEN_MARKER + ".tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, cdir / PROVEN_MARKER)
+
+
+def current_whole(spec: ModelSpec, hf_home: Path) -> bool:
+    """`spec`'s OWN weights (spec.hf_repo) are whole on disk, proven or not,
+    whatever legacy weights stand beside them (the mirror packer and the
+    download flow ask this; engines ask `status`)."""
+    return _status_current(spec, hf_home).present
+
+
+def _current_serves(spec: ModelSpec, hf_home: Path, cur: CacheStatus | None = None) -> bool:
+    """Whether `spec`'s current weights are what the engine should load:
+    whole, and (for a Mynah build with earlier weights to fall back on)
+    proven on this Mac or with no whole earlier build left to serve instead."""
+    cur = cur if cur is not None else _status_current(spec, hf_home)
+    if not cur.present:
+        return False
+    if not (spec.mirror_only and spec.legacy_repos) or is_proven(spec, hf_home):
+        return True
+    return not any(_status_current(v, hf_home).present for v in legacy_variants(spec))
+
+
 def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
-    """Is `spec` usable on this Mac? The current weights when they are whole;
+    """Is `spec` usable on this Mac? The current weights when they are whole
+    (and, for Mynah's own build, proven on this Mac: `_current_serves`);
     otherwise whole legacy weights (TASK-210: an install that updated its
-    backend keeps working on what it has until the current weights arrive).
+    backend keeps working on what it has until the current weights arrive and
+    pass their smoke test).
 
     ``on_disk_bytes`` always describes the CURRENT weights, so a download's
     progress poll is never fooled by a legacy copy beside it.
@@ -178,7 +256,7 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
     cur = _status_current(spec, hf_home)
     legacy = legacy_variants(spec)
     cur.legacy_on_disk_bytes = sum(_bytes_held(hf_home, v) for v in legacy)
-    if cur.present:
+    if _current_serves(spec, hf_home, cur):
         cur.serving_repo = spec.hf_repo
         return cur
     for v in legacy:
@@ -189,6 +267,8 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
             cur.serving_repo = cur.legacy_repo = v.hf_repo
             cur.partial_bytes = _bytes_held(hf_home, spec)
             return cur
+    if cur.present:  # whole but unproven, and no earlier build after all
+        cur.serving_repo = spec.hf_repo
     return cur
 
 
@@ -340,11 +420,13 @@ def remove(spec: ModelSpec, hf_home: Path) -> RemoveResult:
 
 def remove_legacy(spec: ModelSpec, hf_home: Path) -> RemoveResult:
     """Delete only `spec`'s legacy weights (cache dir and any staging tarball),
-    and only once its current weights are whole — never leaves the model
-    missing. `mynah models download` calls it after the current weights have
-    arrived and verified (Gin 2026-11-15: the old 4.7 GB fp16 cache goes
-    automatically once the 8-bit build is on disk and whole)."""
-    if not spec.legacy_repos or not _status_current(spec, hf_home).present:
+    and only once its current weights are whole AND serve (for Mynah's own
+    build: proven on this Mac by its smoke test, TASK-210 F1) — never leaves
+    the model missing, and never trades a working earlier build for one that
+    has not run here. `mynah models download` calls it after the current
+    weights have arrived, verified and passed the smoke test (Gin 2026-11-15:
+    the old 4.7 GB fp16 cache then goes automatically)."""
+    if not spec.legacy_repos or not _current_serves(spec, hf_home):
         return RemoveResult(removed=False, path=None, freed_bytes=0)
     res = RemoveResult(removed=False, path=None, freed_bytes=0)
     for v in legacy_variants(spec):
@@ -362,11 +444,22 @@ def remove_partial(spec: ModelSpec, hf_home: Path) -> RemoveResult:
     For a model that works through legacy weights while its upgrade is half
     downloaded (TASK-210: Accurate on the fp16 build, the 8-bit download
     cancelled), this gives back the half-done upgrade and leaves the working
-    build serving. Current weights that are whole are not a partial download:
+    build serving. Current weights that serve (whole, and proven on this Mac
+    when an earlier build stands beside them) are not a partial download:
     nothing is deleted (removed=False), so this can never take a working model
-    away."""
-    if _status_current(spec, hf_home).present:
+    away. Whole but unproven weights beside a working earlier build are an
+    unfinished upgrade too (TASK-210 F1) and go."""
+    if _current_serves(spec, hf_home):
         return RemoveResult(removed=False, path=None, freed_bytes=0)
+    return _remove_one(spec, hf_home)
+
+
+def remove_current(spec: ModelSpec, hf_home: Path) -> RemoveResult:
+    """Delete `spec`'s current weights (cache dir and staging tarball),
+    whatever state they are in; legacy weights are never touched. For a
+    Mynah build that failed its smoke test on this Mac (TASK-210 F1): it must
+    not stand in the way of the earlier build, which then serves (or is
+    fetched)."""
     return _remove_one(spec, hf_home)
 
 

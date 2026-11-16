@@ -22,7 +22,8 @@ import pytest
 
 from mynah import config as config_mod
 from mynah.models import registry
-from mynah.models.download import (DownloadBusyError, download_lock, download_running,
+from mynah.models.download import (COMPLETE_MARKER, DownloadBusyError, _repo_cache_dir,
+                                   download_lock, download_running,
                                    _download_lock_path)
 
 DEFAULT = config_mod.DEFAULT_MIRROR_BASE_URL
@@ -131,7 +132,14 @@ def test_download_holds_the_lock_while_it_works(home, monkeypatch):
 
     def mirror(spec, base, hf, **_kw):
         seen.append(download_running(spec.id))
-        return f"{hf}/{spec.hf_repo}"
+        cdir = _repo_cache_dir(hf, spec.hf_repo)
+        (cdir / "snapshots" / "rev1").mkdir(parents=True)
+        with open(cdir / "snapshots" / "rev1" / "model.safetensors", "wb") as f:
+            f.truncate(spec.approx_bytes)
+        (cdir / "refs").mkdir()
+        (cdir / "refs" / "main").write_text("rev1")
+        (cdir / COMPLETE_MARKER).write_text("")
+        return str(cdir)
 
     monkeypatch.setattr(models, "download_from_mirror", mirror)
     # download_running opens its own fd: from the same process a held flock on

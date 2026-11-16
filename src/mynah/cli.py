@@ -482,6 +482,11 @@ DOWNLOAD_BUSY_EXIT = 75
 # list it, or will not load): nothing was fetched. The app's background
 # upgrade counts such a try apart from a real failure (TASK-210 review).
 OUTCOME_NOT_ON_MIRROR = "outcome: upgrade-not-on-mirror"
+# Printed on stdout when Mynah's build arrived but failed its smoke test on
+# this Mac (TASK-210 F1): it was deleted and the earlier build kept (or
+# fetched). Not a success: the app's background upgrade backs off as after any
+# failed try.
+OUTCOME_FAILED_ON_THIS_MAC = "outcome: upgrade-failed-on-this-mac"
 
 
 def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallback: bool,
@@ -498,6 +503,14 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
     before: the configured source with its usual HuggingFace fallback. The
     user always ends up with a working model. `legacy_build` skips straight to
     the earlier build (the app's "Try HuggingFace instead?").
+
+    Mynah's build must also pass a smoke test on this Mac right after it
+    lands (TASK-210 F1, `_prove_current_build`): only then is the earlier
+    build deleted. One that fails is removed and handled like any other
+    failure of Mynah's build (the earlier build kept, or fetched), with
+    `OUTCOME_FAILED_ON_THIS_MAC` on stdout for the app. Whole weights that
+    were never proven (a run stopped before its test) are tested, not fetched
+    again.
     """
     from .models import download_from_mirror, legacy_variants, status as model_status
     from .models import MirrorManifestError, MirrorUnlistedError, cleanup_staging
@@ -506,30 +519,54 @@ def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallba
     if not spec.mirror_only:
         return _download_as_before(spec, hf, source=source, mirror_base=mirror_base,
                                    token=token, no_fallback=no_fallback, log=log)
+    from .models import current_whole, is_proven
+
     default_base = config_mod.DEFAULT_MIRROR_BASE_URL
     mirror_down = None  # the default mirror's manifest would not even load
     nothing_fetched = False  # Mynah's build was not listed, or no manifest
+    failed_here = False  # Mynah's build arrived but failed its smoke test
     if not (legacy_build and earlier):
-        print(f"\n==> downloading {spec.id} (Mynah's build {spec.hf_repo}, "
-              f"~{spec.approx_gb:.1f} GB) via Mynah's mirror...")
-        log(f"==> download {spec.id} ({spec.hf_repo}) mirror-only build, "
-            f"mirror={default_base} (source={source or 'official'})")
-        try:
-            path = download_from_mirror(spec, default_base, hf, log=log)
-        except Exception as exc:  # noqa: BLE001 - any failure: fall back
-            if not earlier:
-                raise
-            if isinstance(exc, MirrorManifestError):
-                mirror_down = exc
-            nothing_fetched = isinstance(exc, (MirrorManifestError, MirrorUnlistedError))
-            print(f"    Mynah's build is not available ({exc}); downloading the "
-                  f"earlier build {earlier[0].hf_repo} instead", file=sys.stderr)
-            log(f"mirror-only build failed ({exc}); falling back to {earlier[0].hf_repo}")
+        if current_whole(spec, hf) and not is_proven(spec, hf):
+            # Whole but never proven: a run stopped between unpacking and the
+            # smoke test, or a test that could not finish. Test what is here
+            # instead of fetching 2 GB again (TASK-210 F1).
+            print(f"\n==> {spec.id}: Mynah's build {spec.hf_repo} is on this Mac "
+                  f"but not yet tested here")
+            log(f"==> {spec.id}: {spec.hf_repo} whole but unproven; testing it, no fetch")
+            kept = _keep_current_build(spec, hf, log=log)
+            if kept is not None:
+                return kept
+            failed_here = True
         else:
-            # Outside the try: a hiccup while tidying up must never send a
-            # finished download down the fallback path.
-            _drop_earlier_build(spec, hf, log=log)
-            return path
+            print(f"\n==> downloading {spec.id} (Mynah's build {spec.hf_repo}, "
+                  f"~{spec.approx_gb:.1f} GB) via Mynah's mirror...")
+            log(f"==> download {spec.id} ({spec.hf_repo}) mirror-only build, "
+                f"mirror={default_base} (source={source or 'official'})")
+            try:
+                path = download_from_mirror(spec, default_base, hf, log=log)
+            except Exception as exc:  # noqa: BLE001 - any failure: fall back
+                if not earlier:
+                    raise
+                if isinstance(exc, MirrorManifestError):
+                    mirror_down = exc
+                nothing_fetched = isinstance(exc, (MirrorManifestError, MirrorUnlistedError))
+                print(f"    Mynah's build is not available ({exc}); downloading the "
+                      f"earlier build {earlier[0].hf_repo} instead", file=sys.stderr)
+                log(f"mirror-only build failed ({exc}); falling back to {earlier[0].hf_repo}")
+            else:
+                # Outside the try: a hiccup while tidying up must never send a
+                # finished download down the fallback path. The earlier build
+                # goes only once this one has run on this Mac (TASK-210 F1).
+                if _prove_current_build(spec, hf, log=log):
+                    _drop_earlier_build(spec, hf, log=log)
+                    return path
+                if not earlier:
+                    raise RuntimeError(
+                        f"{spec.hf_repo} failed its test on this Mac and was removed; "
+                        f"see the download log")
+                failed_here = True
+        if failed_here:
+            print(f"    {OUTCOME_FAILED_ON_THIS_MAC}")
         kept = _keep_current_build(spec, hf, log=log)
         if kept is not None:
             cleanup_staging(spec, hf)
@@ -578,6 +615,14 @@ def _keep_current_build(spec, hf, *, log) -> str | None:
     leftover earlier build is deleted while we are here."""
     from .models import status as model_status
 
+    from .models import current_whole
+
+    if not current_whole(spec, hf):
+        return None
+    # Whole is not enough for Mynah's own build: it must have run here (a
+    # smoke test now if it never has; one that fails removes it).
+    if not _prove_current_build(spec, hf, log=log):
+        return None
     st = model_status(spec, hf)
     if st.serving_repo != spec.hf_repo or not st.local_path:
         return None
@@ -586,6 +631,53 @@ def _keep_current_build(spec, hf, *, log) -> str | None:
     log(f"kept {spec.hf_repo} already whole on disk; earlier build not fetched")
     _drop_earlier_build(spec, hf, log=log)
     return st.local_path
+
+
+def _prove_current_build(spec, hf, *, log) -> bool:
+    """Whether `spec`'s current weights are proven to work on this Mac,
+    running the smoke test (models/smoke.py) when they never have.
+
+    Only Mynah's own builds (registry `mirror_only`) need proof; anything else
+    is trusted as before. A pass is recorded in the cache dir (mark_proven), so
+    a later sweep may delete the earlier build. A failure (the model would not
+    load, crashed, hung, or said something unrelated to the clip) is logged,
+    and the build is DELETED: it must not stand in the way of the earlier one,
+    which keeps serving (or is fetched), and the next try downloads it afresh.
+    Never raises."""
+    from .models import is_proven, mark_proven, remove_current
+    from .models import smoke
+
+    if not spec.mirror_only:
+        return True
+    try:
+        if is_proven(spec, hf):
+            return True
+    except Exception:  # noqa: BLE001 - unreadable: test it again
+        pass
+    print(f"    testing {spec.hf_repo} on this Mac (a short transcription)...")
+    log(f"smoke test: {spec.hf_repo} (timeout {smoke.TIMEOUT_S:.0f} s)")
+    try:
+        res = smoke.run(spec, hf, log=log)
+    except Exception as exc:  # noqa: BLE001 - run() should not raise; belt and braces
+        res = smoke.SmokeResult(False, f"test could not run: {exc}")
+    if res.ok:
+        try:
+            mark_proven(spec, hf, detail=res.as_dict())
+        except Exception as exc:  # noqa: BLE001
+            res = smoke.SmokeResult(False, f"passed, but the proof could not be recorded: {exc}")
+        else:
+            print(f"    {spec.hf_repo} works on this Mac: {res.detail}")
+            log(f"smoke test PASSED: {spec.hf_repo}: {res.detail}; text={res.text!r}")
+            return True
+    print(f"    Mynah's build {spec.hf_repo} did not work on this Mac ({res.detail}); "
+          f"it is removed and the earlier build stays in use", file=sys.stderr)
+    log(f"smoke test FAILED: {spec.hf_repo}: {res.detail}; removing it, earlier build kept")
+    try:
+        remove_current(spec, hf)
+    except Exception as exc:  # noqa: BLE001
+        # Still unproven, so the earlier build serves and is never deleted.
+        log(f"could not remove {spec.hf_repo} after its failed test: {exc}")
+    return False
 
 
 def _sweep_earlier_builds(hf, *, log) -> int:
@@ -626,13 +718,15 @@ def _drop_earlier_build(spec, hf, *, log) -> int:
 
     Gin's decision (2026-11-15): once the 8-bit Accurate build is downloaded
     AND whole, the old 4.7 GB fp16 cache goes automatically; until then the
-    fp16 build keeps serving. Called right after the current weights arrived
-    from the mirror (sha256-verified against the manifest when it lists one),
-    and when a download finds them already whole (`_keep_current_build`,
-    `_sweep_earlier_builds`); remove_legacy() checks again that they are
-    whole on disk and deletes nothing otherwise, so a download that fell back
-    to the earlier build (which then IS the model) never deletes it, and an
-    uncertain state keeps both builds.
+    fp16 build keeps serving. Since the TASK-210 review (F1) "whole" also
+    means proven: the build passed its smoke test on this Mac
+    (`_prove_current_build`). Called right after the current weights arrived
+    from the mirror (sha256-verified against the manifest when it lists one)
+    and passed that test, and when a download finds them already whole and
+    proven (`_keep_current_build`, `_sweep_earlier_builds`); remove_legacy()
+    checks again that they are whole and proven on disk and deletes nothing
+    otherwise, so a download that fell back to the earlier build (which then
+    IS the model) never deletes it, and an uncertain state keeps both builds.
 
     A meeting engine already running on the fp16 weights is unaffected:
     macOS keeps an unlinked file's data for every process that still has it
