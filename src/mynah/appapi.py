@@ -111,7 +111,7 @@ def doctor_report() -> dict[str, Any]:
 def models_report() -> dict[str, Any]:
     """`mynah models list --json` — registry × on-disk cache status + disk headroom."""
     from . import config as config_mod
-    from .models import registry, status as model_status, free_disk_bytes
+    from .models import registry, status as model_status, free_disk_bytes, download_running
 
     # A broken config must not take down the models report: the app's first-run
     # wizard greys out its Download button when this JSON fails to parse, and
@@ -167,6 +167,36 @@ def models_report() -> dict[str, Any]:
             "display_name": spec.display_name or spec.id,
             "advanced": spec.advanced,
             "selectable": registry.is_selectable(spec),
+            # Additive (TASK-210). `source_repo`: the upstream repo the weights
+            # come from, for licence lines and links (hf_repo may be a
+            # Mynah-built, mirror-only repo with no Hugging Face page).
+            # `upgrade_available`: present only through weights an older
+            # Mynah downloaded; downloading the model fetches the current ones.
+            # `legacy_on_disk_bytes`: what those older weights take on disk
+            # (a half-downloaded earlier build's staging tarball included);
+            # `legacy_approx_bytes`: the earlier build's full size, for a
+            # progress bar while a download falls back to it (0: none).
+            # `hf_download_repo`: what a HuggingFace download of this model
+            # fetches (`models download --legacy-build` for a mirror-only
+            # model: its earlier build), null when Hugging Face has nothing.
+            # `partial_bytes`: beside `upgrade_available`, all an unfinished
+            # download of the current weights holds (cache dir plus staging
+            # tarball, which on_disk_bytes takes only the larger of): what
+            # `models remove --partial` frees. 0 otherwise.
+            "source_repo": spec.upstream_repo,
+            "mirror_only": spec.mirror_only,
+            "upgrade_available": st.legacy_repo is not None,
+            "legacy_on_disk_bytes": st.legacy_on_disk_bytes,
+            "partial_bytes": st.partial_bytes,
+            "legacy_approx_bytes": sum(lg.approx_bytes for lg in spec.legacy_repos[:1]),
+            "hf_download_repo": (spec.hf_repo if not spec.mirror_only
+                                 else (spec.legacy_repos[0].hf_repo if spec.legacy_repos
+                                       else None)),
+            # Additive (TASK-210 review): some `mynah models download` of this
+            # model is running right now (it holds the model's download lock),
+            # possibly one a quit app left going; a second run would be
+            # refused with exit status 75.
+            "download_running": download_running(spec.id),
         })
     # free_gb must never take down the whole report (the app's first-run wizard
     # dies with the greyed-out Download button if this JSON fails to parse).

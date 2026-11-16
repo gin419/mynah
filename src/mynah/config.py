@@ -118,6 +118,11 @@ class DiarizationCfg:
     model: str = "pyannote-diarization"
 
 
+# Mynah's public model mirror: the fresh-config default below, and where a
+# mirror-only model (registry `mirror_only`) comes from when no mirror is set.
+DEFAULT_MIRROR_BASE_URL = "https://dl.mynah.ginslife.uk"
+
+
 @dataclass
 class ModelsCfg:
     # Where `mynah models download` fetches weights from.
@@ -351,7 +356,7 @@ model   = "pyannote-diarization"
 # edited [models] keeps their choice; re-render with `mynah init --force`.
 [models]
 source          = "mirror"         # "official" (HuggingFace) | "mirror"
-mirror_base_url = "https://dl.mynah.ginslife.uk"  # dir with manifest.json + tarballs
+mirror_base_url = "{DEFAULT_MIRROR_BASE_URL}"  # dir with manifest.json + tarballs
 
 [paths]
 hf_home = ""                       # blank -> reuse ~/.cache/huggingface

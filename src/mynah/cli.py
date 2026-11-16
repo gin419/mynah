@@ -362,9 +362,7 @@ def _models_download_logger():
 
 
 def cmd_models(args) -> int:
-    from .models import (registry, status as model_status, download, GatedModelError,
-                         resolve_token, download_from_mirror, cleanup_staging,
-                         resolve_source, MirrorError)
+    from .models import registry, status as model_status, GatedModelError, resolve_token, resolve_source
     cfg = _optional_config()
     hf = cfg.hf_home() if cfg else paths.default_hf_home()
 
@@ -385,6 +383,9 @@ def cmd_models(args) -> int:
         for spec in registry.all_models():
             st = model_status(spec, hf)
             state = f"cached {st.on_disk_bytes/1e9:.1f}GB" if st.present else "missing"
+            if st.legacy_repo:
+                state = (f"cached {st.legacy_on_disk_bytes/1e9:.1f}GB as {st.legacy_repo} "
+                         f"(older build; `mynah models download {spec.id}` fetches the current one)")
             gate = " (gated)" if spec.gated else ""
             print(f"{spec.id:22s} {spec.role:10s} {spec.quant:6s} {spec.approx_gb:6.1f}G  {state}{gate}")
         return 0
@@ -434,51 +435,30 @@ def cmd_models(args) -> int:
         token = resolve_token(cfg.diarization.token if cfg else None)
         source, mirror_base = resolve_source(cfg)
         log = _models_download_logger()
+        no_fallback = getattr(args, "no_fallback", False)
+        legacy_build = getattr(args, "legacy_build", False)
+        # Finish any cleanup an earlier run left undone (cancelled or crashed
+        # between the 8-bit build landing and the fp16 delete): first, so the
+        # disk it frees is there for what this run downloads.
+        _sweep_earlier_builds(hf, log=log)
+        from .models import DownloadBusyError, download_lock
         rc = 0
+        busy = False
         for spec in specs:
-            via = f" via mirror" if source == "mirror" and mirror_base else ""
-            print(f"\n==> downloading {spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB){via}...")
-            log(f"==> download {spec.id} ({spec.hf_repo}) source={source or 'official'}"
-                f"{' mirror=' + mirror_base if via else ''}")
-            no_fallback = getattr(args, "no_fallback", False)
             try:
-                if source == "mirror" and mirror_base:
-                    try:
-                        path = download_from_mirror(spec, mirror_base, hf, log=log)
-                    except MirrorError as mexc:
-                        if no_fallback:
-                            # The app drives the HF fallback itself (probe HF
-                            # reachability, then ask the user) — don't silently
-                            # try HF here, which on a blocked network just fails
-                            # again with a confusing "both sources failed".
-                            log(f"mirror failed ({mexc}); --no-fallback set, not trying HuggingFace")
-                            raise MirrorError(str(mexc)) from mexc
-                        print(f"    mirror unavailable ({mexc}); falling back to HuggingFace",
-                              file=sys.stderr)
-                        log(f"mirror failed ({mexc}); falling back to HuggingFace")
-                        try:
-                            path = download(spec, hf, token=token if spec.gated else None)
-                            # The mirror left a partial staging tarball; HF wrote
-                            # the real cache dir, so drop the now-useless partial.
-                            cleanup_staging(spec, hf)
-                        except GatedModelError:
-                            raise
-                        except Exception as hexc:  # noqa: BLE001
-                            # Both sources failed. Name both — a China user who
-                            # only sees the bare HF timeout has no idea the
-                            # mirror was even tried (or how to report it).
-                            log(f"HuggingFace fallback also failed: {hexc}")
-                            raise RuntimeError(
-                                f"both download sources failed:\n"
-                                f"      mirror {mirror_base}: {mexc}\n"
-                                f"      HuggingFace ({spec.hf_repo}): {hexc}\n"
-                                f"      Check your network connection, then retry; "
-                                f"if the mirror URL is unreachable, report it."
-                            ) from hexc
-                else:
-                    path = download(spec, hf, token=token if spec.gated else None)
+                # One run per model at a time (TASK-210 review): a run left
+                # going by a quit app must not share its staging tarball and
+                # cache dir with a second one.
+                with download_lock(spec.id):
+                    path = _download_model(spec, hf, source=source, mirror_base=mirror_base,
+                                           token=token, no_fallback=no_fallback,
+                                           legacy_build=legacy_build, log=log)
                 print(f"    done: {path}")
                 log(f"done: {spec.id} → {path}")
+            except DownloadBusyError as exc:
+                _err(str(exc))
+                log(f"busy: {spec.id}: {exc}")
+                busy = True
             except GatedModelError as exc:
                 _err(str(exc))
                 log(f"gated: {spec.id}: {exc}")
@@ -487,8 +467,345 @@ def cmd_models(args) -> int:
                 _err(f"{spec.id}: {exc}")
                 log(f"FAILED: {spec.id}: {exc}")
                 rc = 1
-        return rc
+        # EX_TEMPFAIL when the only thing wrong was another run of the same
+        # model: the app tells "already downloading" from a failure by it.
+        return rc or (DOWNLOAD_BUSY_EXIT if busy else 0)
     return 0
+
+
+# `mynah models download` exit status when a model was skipped only because
+# another download of it is running (sysexits EX_TEMPFAIL).
+DOWNLOAD_BUSY_EXIT = 75
+
+# Printed on stdout when a mirror-only model kept its earlier build because
+# Mynah's build could not even be asked for (the mirror's manifest does not
+# list it, or will not load): nothing was fetched. The app's background
+# upgrade counts such a try apart from a real failure (TASK-210 review).
+OUTCOME_NOT_ON_MIRROR = "outcome: upgrade-not-on-mirror"
+# Printed on stdout when Mynah's build arrived but failed its smoke test on
+# this Mac (TASK-210 F1): it was deleted and the earlier build kept (or
+# fetched). Not a success: the app's background upgrade backs off as after any
+# failed try.
+OUTCOME_FAILED_ON_THIS_MAC = "outcome: upgrade-failed-on-this-mac"
+
+
+def _download_model(spec, hf, *, source: str, mirror_base: str, token, no_fallback: bool,
+                    legacy_build: bool, log) -> str:
+    """Download one model; return its local path.
+
+    A model whose current weights are Mynah's own build (registry
+    `mirror_only`, TASK-210) is fetched from Mynah's default mirror whatever
+    the source setting: no other place holds it, and Hugging Face is never
+    asked for its name. If that build cannot be had, for any reason (the
+    manifest lacks it, the mirror is unreachable, the tarball is corrupt), the
+    model's earlier build (the fp16 weights every Mynah before TASK-210
+    downloaded, which the engine still runs on) is fetched instead, exactly as
+    before: the configured source with its usual HuggingFace fallback. The
+    user always ends up with a working model. `legacy_build` skips straight to
+    the earlier build (the app's "Try HuggingFace instead?").
+
+    Mynah's build must also pass a smoke test on this Mac right after it
+    lands (TASK-210 F1, `_prove_current_build`): only then is the earlier
+    build deleted. One that fails is removed and handled like any other
+    failure of Mynah's build (the earlier build kept, or fetched), with
+    `OUTCOME_FAILED_ON_THIS_MAC` on stdout for the app. Whole weights that
+    were never proven (a run stopped before its test) are tested, not fetched
+    again.
+    """
+    from .models import download_from_mirror, legacy_variants, status as model_status
+    from .models import MirrorManifestError, MirrorUnlistedError, cleanup_staging
+
+    earlier = legacy_variants(spec)
+    if not spec.mirror_only:
+        return _download_as_before(spec, hf, source=source, mirror_base=mirror_base,
+                                   token=token, no_fallback=no_fallback, log=log)
+    from .models import current_whole, is_proven
+
+    default_base = config_mod.DEFAULT_MIRROR_BASE_URL
+    mirror_down = None  # the default mirror's manifest would not even load
+    nothing_fetched = False  # Mynah's build was not listed, or no manifest
+    failed_here = False  # Mynah's build arrived but failed its smoke test
+    if not (legacy_build and earlier):
+        if current_whole(spec, hf) and not is_proven(spec, hf):
+            # Whole but never proven: a run stopped between unpacking and the
+            # smoke test, or a test that could not finish. Test what is here
+            # instead of fetching 2 GB again (TASK-210 F1).
+            print(f"\n==> {spec.id}: Mynah's build {spec.hf_repo} is on this Mac "
+                  f"but not yet tested here")
+            log(f"==> {spec.id}: {spec.hf_repo} whole but unproven; testing it, no fetch")
+            kept = _keep_current_build(spec, hf, log=log)
+            if kept is not None:
+                return kept
+            failed_here = True
+        else:
+            print(f"\n==> downloading {spec.id} (Mynah's build {spec.hf_repo}, "
+                  f"~{spec.approx_gb:.1f} GB) via Mynah's mirror...")
+            log(f"==> download {spec.id} ({spec.hf_repo}) mirror-only build, "
+                f"mirror={default_base} (source={source or 'official'})")
+            try:
+                path = download_from_mirror(spec, default_base, hf, log=log)
+            except Exception as exc:  # noqa: BLE001 - any failure: fall back
+                if not earlier:
+                    raise
+                if isinstance(exc, MirrorManifestError):
+                    mirror_down = exc
+                nothing_fetched = isinstance(exc, (MirrorManifestError, MirrorUnlistedError))
+                print(f"    Mynah's build is not available ({exc}); downloading the "
+                      f"earlier build {earlier[0].hf_repo} instead", file=sys.stderr)
+                log(f"mirror-only build failed ({exc}); falling back to {earlier[0].hf_repo}")
+            else:
+                # Outside the try: a hiccup while tidying up must never send a
+                # finished download down the fallback path. The earlier build
+                # goes only once this one has run on this Mac (TASK-210 F1).
+                if _prove_current_build(spec, hf, log=log):
+                    _drop_earlier_build(spec, hf, log=log)
+                    return path
+                if not earlier:
+                    raise RuntimeError(
+                        f"{spec.hf_repo} failed its test on this Mac and was removed; "
+                        f"see the download log")
+                failed_here = True
+        if failed_here:
+            print(f"    {OUTCOME_FAILED_ON_THIS_MAC}")
+        kept = _keep_current_build(spec, hf, log=log)
+        if kept is not None:
+            cleanup_staging(spec, hf)
+            return kept
+        old = earlier[0]
+        if model_status(old, hf).present:
+            # The earlier build is already here and is what the engine runs:
+            # nothing to fetch, and the model works. The partial 8-bit tarball
+            # stays: no download needs its room, and the next try (the app's
+            # background upgrade, a day later) resumes it instead of pulling
+            # the whole 2 GB again over a flaky link. A corrupt tarball was
+            # already dropped by download_from_mirror.
+            print(f"    keeping the earlier build already on this Mac ({old.hf_repo}); "
+                  f"the next download tries Mynah's build again", file=sys.stderr)
+            log(f"kept the earlier build {old.hf_repo} already on disk; "
+                f"partial {spec.hf_repo} tarball kept for the next try")
+            if nothing_fetched:
+                print(f"    {OUTCOME_NOT_ON_MIRROR}")
+            return model_status(old, hf).local_path or ""
+        # The earlier build is about to be fetched: the partial 8-bit tarball
+        # would only hold disk it needs; the next attempt starts over.
+        cleanup_staging(spec, hf)
+    else:
+        kept = _keep_current_build(spec, hf, log=log)
+        if kept is not None:
+            return kept
+        log(f"--legacy-build: skipping {spec.hf_repo}, fetching {earlier[0].hf_repo}")
+    old = earlier[0]
+    same_mirror = (mirror_base or "").rstrip("/") == default_base.rstrip("/")
+    return _download_as_before(old, hf, source=source, mirror_base=mirror_base, token=token,
+                               no_fallback=no_fallback, log=log,
+                               mirror_failed=mirror_down if same_mirror else None,
+                               label=f"{spec.id} (earlier build {old.hf_repo})")
+
+
+def _keep_current_build(spec, hf, *, log) -> str | None:
+    """`spec`'s current weights are already whole on this Mac: return their
+    path, else None.
+
+    A download of a mirror-only model that would fetch its earlier build (the
+    8-bit attempt failed, or `--legacy-build`) asks this first. When Mynah's
+    build is already here (a "Download again" or a `models download` of every
+    needed model while the mirror is down; the app's HuggingFace offer), the
+    model works and nothing is fetched: fetching the 4.7 GB fp16 build again
+    would bring back exactly what Gin decided should go (2026-11-15). A
+    leftover earlier build is deleted while we are here."""
+    from .models import status as model_status
+
+    from .models import current_whole
+
+    if not current_whole(spec, hf):
+        return None
+    # Whole is not enough for Mynah's own build: it must have run here (a
+    # smoke test now if it never has; one that fails removes it).
+    if not _prove_current_build(spec, hf, log=log):
+        return None
+    st = model_status(spec, hf)
+    if st.serving_repo != spec.hf_repo or not st.local_path:
+        return None
+    print(f"    keeping Mynah's build already on this Mac ({spec.hf_repo}); "
+          f"nothing to fetch", file=sys.stderr)
+    log(f"kept {spec.hf_repo} already whole on disk; earlier build not fetched")
+    _drop_earlier_build(spec, hf, log=log)
+    return st.local_path
+
+
+def _prove_current_build(spec, hf, *, log) -> bool:
+    """Whether `spec`'s current weights are proven to work on this Mac,
+    running the smoke test (models/smoke.py) when they never have.
+
+    Only Mynah's own builds (registry `mirror_only`) need proof; anything else
+    is trusted as before. A pass is recorded in the cache dir (mark_proven), so
+    a later sweep may delete the earlier build. A failure (the model would not
+    load, crashed, hung, or said something unrelated to the clip) is logged,
+    and the build is DELETED: it must not stand in the way of the earlier one,
+    which keeps serving (or is fetched), and the next try downloads it afresh.
+    Never raises."""
+    from .models import is_proven, mark_proven, remove_current
+    from .models import smoke
+
+    if not spec.mirror_only:
+        return True
+    try:
+        if is_proven(spec, hf):
+            return True
+    except Exception:  # noqa: BLE001 - unreadable: test it again
+        pass
+    print(f"    testing {spec.hf_repo} on this Mac (a short transcription)...")
+    log(f"smoke test: {spec.hf_repo} (timeout {smoke.TIMEOUT_S:.0f} s)")
+    try:
+        res = smoke.run(spec, hf, log=log)
+    except Exception as exc:  # noqa: BLE001 - run() should not raise; belt and braces
+        res = smoke.SmokeResult(False, f"test could not run: {exc}")
+    if res.ok:
+        try:
+            mark_proven(spec, hf, detail=res.as_dict())
+        except Exception as exc:  # noqa: BLE001
+            res = smoke.SmokeResult(False, f"passed, but the proof could not be recorded: {exc}")
+        else:
+            print(f"    {spec.hf_repo} works on this Mac: {res.detail}")
+            log(f"smoke test PASSED: {spec.hf_repo}: {res.detail}; text={res.text!r}")
+            return True
+    print(f"    Mynah's build {spec.hf_repo} did not work on this Mac ({res.detail}); "
+          f"it is removed and the earlier build stays in use", file=sys.stderr)
+    log(f"smoke test FAILED: {spec.hf_repo}: {res.detail}; removing it, earlier build kept")
+    try:
+        remove_current(spec, hf)
+    except Exception as exc:  # noqa: BLE001
+        # Still unproven, so the earlier build serves and is never deleted.
+        log(f"could not remove {spec.hf_repo} after its failed test: {exc}")
+    return False
+
+
+def _sweep_earlier_builds(hf, *, log) -> int:
+    """Delete every earlier build whose model's current weights are whole.
+
+    The delete normally follows the download that made them whole, but a
+    Cancel (SIGTERM) or a crash between the two, or a delete that failed, would
+    leave the earlier build on disk with nothing to retry it: the model reads
+    as up to date, so the app never downloads it again. Every `models
+    download` run therefore starts with this sweep. Same checks as the delete
+    after a download (remove_legacy re-checks that the current weights are
+    whole); a model with nothing left over is not touched. Returns bytes
+    freed."""
+    from .models import registry, status as model_status
+
+    freed = 0
+    for spec in registry.all_models():
+        if not spec.legacy_repos:
+            continue
+        try:
+            st = model_status(spec, hf)
+        except Exception:  # noqa: BLE001 - a sweep never stops a download
+            continue
+        if st.serving_repo == spec.hf_repo and st.legacy_on_disk_bytes > 0:
+            # Never under another run's feet: a download of this model still
+            # going (one a quit app left running) does its own delete.
+            from .models import DownloadBusyError, download_lock
+            try:
+                with download_lock(spec.id):
+                    freed += _drop_earlier_build(spec, hf, log=log)
+            except DownloadBusyError:
+                log(f"sweep: {spec.id} is being downloaded by another run; left to it")
+    return freed
+
+
+def _drop_earlier_build(spec, hf, *, log) -> int:
+    """Delete `spec`'s earlier build now that its current weights are here.
+
+    Gin's decision (2026-11-15): once the 8-bit Accurate build is downloaded
+    AND whole, the old 4.7 GB fp16 cache goes automatically; until then the
+    fp16 build keeps serving. Since the TASK-210 review (F1) "whole" also
+    means proven: the build passed its smoke test on this Mac
+    (`_prove_current_build`). Called right after the current weights arrived
+    from the mirror (sha256-verified against the manifest when it lists one)
+    and passed that test, and when a download finds them already whole and
+    proven (`_keep_current_build`, `_sweep_earlier_builds`); remove_legacy()
+    checks again that they are whole and proven on disk and deletes nothing
+    otherwise, so a download that fell back to the earlier build (which then
+    IS the model) never deletes it, and an uncertain state keeps both builds.
+
+    A meeting engine already running on the fp16 weights is unaffected:
+    macOS keeps an unlinked file's data for every process that still has it
+    open or mapped, and the engine loads and warms its weights at start. It
+    switches to the 8-bit build on its next start (`mynah restart`, a crash,
+    the next login); nothing restarts it here, because no hook knows whether
+    a meeting is being transcribed right now.
+
+    Never raises: the download succeeded, and an earlier build left behind
+    only costs disk (`models remove` still frees it). Returns bytes freed."""
+    from .models import remove_legacy
+
+    if not spec.legacy_repos:
+        return 0
+    try:
+        res = remove_legacy(spec, hf)
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        print(f"    could not delete the earlier build ({exc}); it stays on disk "
+              f"until `mynah models remove {spec.id}`", file=sys.stderr)
+        log(f"earlier build of {spec.id} not deleted: {exc}")
+        return 0
+    if not res.removed:
+        return 0
+    print(f"    deleted the earlier build ({res.path}), freed {_human_bytes(res.freed_bytes)}; "
+          f"the engine switches to {spec.hf_repo} on its next start")
+    log(f"deleted earlier build of {spec.id}: {res.path}, freed {res.freed_bytes} bytes")
+    return res.freed_bytes
+
+
+def _download_as_before(spec, hf, *, source: str, mirror_base: str, token, no_fallback: bool,
+                        log, mirror_failed=None, label: str = "") -> str:
+    """The configured source: the mirror (when set) with the HuggingFace
+    fallback unless `no_fallback`, else HuggingFace. `mirror_failed` is that
+    mirror's error from a moment ago (its manifest would not load): it is not
+    asked again."""
+    from .models import (GatedModelError, MirrorError, cleanup_staging, download,
+                         download_from_mirror)
+
+    use_mirror = source == "mirror" and bool(mirror_base)
+    via = " via mirror" if use_mirror else ""
+    print(f"\n==> downloading {label or spec.id} ({spec.hf_repo}, ~{spec.approx_gb:.1f} GB){via}...")
+    log(f"==> download {spec.id} ({spec.hf_repo}) source={source or 'official'}"
+        f"{' mirror=' + mirror_base if via else ''}")
+    if not use_mirror:
+        return download(spec, hf, token=token if spec.gated else None)
+    try:
+        if mirror_failed is not None:
+            raise mirror_failed
+        return download_from_mirror(spec, mirror_base, hf, log=log)
+    except MirrorError as mexc:
+        if no_fallback:
+            # The app drives the HF fallback itself (probe HF reachability,
+            # then ask the user) — don't silently try HF here, which on a
+            # blocked network just fails again with a confusing "both sources
+            # failed".
+            log(f"mirror failed ({mexc}); --no-fallback set, not trying HuggingFace")
+            raise MirrorError(str(mexc)) from mexc
+        print(f"    mirror unavailable ({mexc}); falling back to HuggingFace", file=sys.stderr)
+        log(f"mirror failed ({mexc}); falling back to HuggingFace")
+        try:
+            path = download(spec, hf, token=token if spec.gated else None)
+            # The mirror left a partial staging tarball; HF wrote the real
+            # cache dir, so drop the now-useless partial.
+            cleanup_staging(spec, hf)
+            return path
+        except GatedModelError:
+            raise
+        except Exception as hexc:  # noqa: BLE001
+            # Both sources failed. Name both — a China user who only sees the
+            # bare HF timeout has no idea the mirror was even tried (or how to
+            # report it).
+            log(f"HuggingFace fallback also failed: {hexc}")
+            raise RuntimeError(
+                f"both download sources failed:\n"
+                f"      mirror {mirror_base}: {mexc}\n"
+                f"      HuggingFace ({spec.hf_repo}): {hexc}\n"
+                f"      Check your network connection, then retry; "
+                f"if the mirror URL is unreachable, report it."
+            ) from hexc
 
 
 def _remove_blocker(spec, cfg) -> tuple[str, str] | None:
@@ -542,14 +859,19 @@ def _models_remove(args, cfg, hf) -> int:
     promised "frees disk space" for an action that freed none — the only way to
     actually reclaim anything was `uninstall --models`, all five models at once.
 
+    `--partial` deletes only an unfinished download of the current weights
+    (never an earlier build the model still runs on, never whole weights), so
+    the required/running refusals do not apply to it.
+
     Exit codes: 0 removed (or already absent), 2 unknown id, 3 refused
     (required/running), 1 the delete itself failed. In --json mode the `error`
     field is the contract; stdout carries the JSON object and nothing else.
     """
-    from .models import registry, remove as remove_model, UnsafeCachePath
+    from .models import registry, remove as remove_model, remove_partial, UnsafeCachePath
 
     json_mode = getattr(args, "json", False)
     force = bool(getattr(args, "force", False))
+    partial = bool(getattr(args, "partial", False))
 
     try:
         spec = registry.get(args.id)
@@ -563,7 +885,9 @@ def _models_remove(args, cfg, hf) -> int:
         return 2
 
     warning = ""
-    blocker = _remove_blocker(spec, cfg)
+    # --partial (TASK-210) deletes only an unfinished download of the current
+    # weights: nothing an engine runs on, so neither hazard applies.
+    blocker = None if partial else _remove_blocker(spec, cfg)
     if blocker:
         code, detail = blocker
         if not force:
@@ -587,7 +911,7 @@ def _models_remove(args, cfg, hf) -> int:
             print("!" * 72, file=sys.stderr)
 
     try:
-        res = remove_model(spec, hf)
+        res = remove_partial(spec, hf) if partial else remove_model(spec, hf)
     except (UnsafeCachePath, OSError) as exc:
         detail = f"{spec.id}: {exc}"
         if json_mode:
@@ -597,19 +921,23 @@ def _models_remove(args, cfg, hf) -> int:
         return 1
 
     if not res.removed:
+        note = "no unfinished download" if partial else "not present"
         if json_mode:
-            print(json.dumps({"removed": None, "freed_bytes": 0, "note": "not present"}))
+            print(json.dumps({"removed": None, "freed_bytes": 0, "note": note}))
         else:
-            print(f"{spec.id}: not present — nothing to remove.")
+            print(f"{spec.id}: {note} — nothing to remove.")
         return 0
 
     payload = {"removed": spec.id, "freed_bytes": res.freed_bytes, "path": res.path}
+    if partial:
+        payload["partial"] = True
     if warning:
         payload["warning"] = warning
     if json_mode:
         print(json.dumps(payload))
     else:
-        print(f"removed {spec.id} — freed {_human_bytes(res.freed_bytes)}")
+        what = f"the unfinished download of {spec.id}" if partial else spec.id
+        print(f"removed {what} — freed {_human_bytes(res.freed_bytes)}")
         print(f"  {res.path}")
     return 0
 
@@ -1039,20 +1367,20 @@ def cmd_uninstall(args) -> int:
 
     # 2. optionally delete downloaded models from the HF cache
     if args.models:
-        from .models import registry, status as model_status
+        from .models import legacy_variants, registry
         cfg = _optional_config()
         hf = cfg.hf_home() if cfg else paths.default_hf_home()
         for spec in registry.all_models():
-            st = model_status(spec, hf)
-            cdir = Path(st.local_path) if st.local_path else \
-                hf / "hub" / ("models--" + spec.hf_repo.replace("/", "--"))
-            if cdir.exists():
-                try:
-                    import shutil
-                    shutil.rmtree(cdir)
-                    removed.append(str(cdir))
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"model {spec.id}: {exc}")
+            # The model's own cache dir and any legacy one (TASK-210).
+            for variant in (spec, *legacy_variants(spec)):
+                cdir = hf / "hub" / ("models--" + variant.hf_repo.replace("/", "--"))
+                if cdir.exists():
+                    try:
+                        import shutil
+                        shutil.rmtree(cdir)
+                        removed.append(str(cdir))
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"model {spec.id}: {exc}")
 
     # 3. delete the runtime home (~/.mynah): config, logs, run-state
     home = paths.home()
@@ -1228,6 +1556,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--no-fallback", action="store_true",
                    help="mirror only — do NOT auto-fall back to HuggingFace on failure "
                         "(the app orchestrates the HF fallback itself, gated on a reachability probe)")
+    d.add_argument("--legacy-build", action="store_true",
+                   help="for a model whose current weights only Mynah's mirror has (e.g. "
+                        "qwen3-asr-1.7b), fetch its earlier build (Qwen/Qwen3-ASR-1.7B, fp16) "
+                        "through the configured source instead; other models are unaffected")
     rm = msub.add_parser("remove", help="delete ONE downloaded model from the HF cache "
                                         "(disabling an instance does NOT free disk)")
     rm.add_argument("id", help="a registry id (see `mynah models list`)")
@@ -1241,6 +1573,10 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--force", action="store_true",
                     help="delete even if an enabled instance still references the model, "
                          "or its engine is still running (that role will fail to start)")
+    rm.add_argument("--partial", action="store_true",
+                    help="delete only an unfinished download of the model's current weights; "
+                         "an earlier build it still runs on (e.g. qwen3-asr-1.7b's fp16 one) "
+                         "stays, and whole current weights are left alone")
     us = msub.add_parser("use", help="choose the dictation engine/model (must be downloaded)")
     us.add_argument("id", help="a selectable registry id (see `mynah models list --json`)")
     us.add_argument("--json", action="store_true", default=argparse.SUPPRESS,

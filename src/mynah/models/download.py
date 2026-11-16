@@ -5,10 +5,13 @@ repos (pyannote) get a clear, actionable message instead of a raw traceback.
 """
 from __future__ import annotations
 
+import contextlib
+import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .. import paths
 from .registry import ModelSpec, get
 
 
@@ -17,7 +20,30 @@ class CacheStatus:
     spec: ModelSpec
     present: bool
     local_path: str | None
+    # Bytes of the CURRENT weights (plus a staging tarball): what a download
+    # progress bar measures. Legacy weights are counted separately below.
     on_disk_bytes: int
+    # The repo an engine should load: spec.hf_repo when its weights are whole,
+    # else a whole legacy repo (TASK-210), else None (nothing usable).
+    serving_repo: str | None = None
+    # Set when the model is present ONLY through legacy weights: an upgrade
+    # (the current weights) is available to download.
+    legacy_repo: str | None = None
+    # Bytes held by legacy weights on disk, whether or not they are still in
+    # use — what deleting them would free once the current ones are whole.
+    legacy_on_disk_bytes: int = 0
+    # Set only beside legacy_repo: everything the unfinished current weights
+    # hold (cache dir PLUS staging tarball; on_disk_bytes counts the larger of
+    # the two, for progress). What `remove --partial` frees.
+    partial_bytes: int = 0
+
+
+def legacy_variants(spec: ModelSpec) -> list[ModelSpec]:
+    """`spec` as it was under each legacy repo, for the cache helpers below."""
+    return [replace(spec, hf_repo=lg.hf_repo, approx_bytes=lg.approx_bytes,
+                    quant=lg.quant, legacy_repos=(), mirror_only=False,
+                    source_repo="", modification="", mirror_key="")
+            for lg in spec.legacy_repos]
 
 
 def _repo_cache_dir(hf_home: Path, repo_id: str) -> Path:
@@ -65,7 +91,10 @@ def _dir_size(path: Path) -> int:
 # trusts `present` (doctor, supervisor start, the recording aligner gate).
 COMPLETE_MARKER = ".mynah-complete"
 DOWNLOADING_MARKER = ".mynah-downloading"
-_MARKERS = frozenset({COMPLETE_MARKER, DOWNLOADING_MARKER})
+# Mynah's own build passed its smoke test on this Mac (TASK-210 F1; see
+# mark_proven below). Never carried in by a tarball, like the other two.
+PROVEN_MARKER = ".mynah-proven"
+_MARKERS = frozenset({COMPLETE_MARKER, DOWNLOADING_MARKER, PROVEN_MARKER})
 
 # A cache without either marker was written by an older Mynah or by another
 # huggingface_hub client (Mynah reuses the user's own cache). It is accepted
@@ -141,8 +170,132 @@ def _mark_complete(cdir: Path) -> None:
     (cdir / DOWNLOADING_MARKER).unlink(missing_ok=True)
 
 
+# --- proof that Mynah's own build works on this Mac (TASK-210 F1) ------------
+#
+# A Mynah-built model (registry `mirror_only`) replaces earlier weights only
+# once it has been PROVEN on this Mac: loaded the way the engine loads it, in a
+# fresh process, and made to transcribe a test clip (models/smoke.py). Until
+# then the earlier build keeps serving and is never deleted, so a build that
+# will not load here can never leave the model with nothing to run. The proof
+# is a small JSON file in the build's own cache dir naming the build it proved
+# (refs/main revision plus the bytes of its blobs): a re-download replaces the
+# cache dir, and with it the proof.
+
+def build_fingerprint(spec: ModelSpec, hf_home: Path) -> str | None:
+    """What identifies the weights now in `spec`'s cache dir, or None."""
+    cdir = _repo_cache_dir(hf_home, spec.hf_repo)
+    try:
+        ref = (cdir / "refs" / "main").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not ref:
+        return None
+    return f"{ref}:{_dir_size(cdir / 'blobs')}"
+
+
+def is_proven(spec: ModelSpec, hf_home: Path) -> bool:
+    """`spec`'s current weights passed the smoke test on this Mac, and are
+    still the weights that passed it."""
+    import json
+
+    cdir = _repo_cache_dir(hf_home, spec.hf_repo)
+    try:
+        data = json.loads((cdir / PROVEN_MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    fp = build_fingerprint(spec, hf_home)
+    return isinstance(data, dict) and fp is not None and data.get("build") == fp
+
+
+def mark_proven(spec: ModelSpec, hf_home: Path, *, detail: dict | None = None) -> None:
+    """Record that `spec`'s current weights passed the smoke test. Raises
+    OSError when the record cannot be written (the build then stays unproven)."""
+    import json
+    import time
+
+    cdir = _repo_cache_dir(hf_home, spec.hf_repo)
+    fp = build_fingerprint(spec, hf_home)
+    if fp is None:
+        raise OSError(f"no refs/main in {cdir}: nothing to record a proof for")
+    record = {"build": fp, "repo": spec.hf_repo, "proved_at": time.time(),
+              "test": detail or {}}
+    tmp = cdir / (PROVEN_MARKER + ".tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, cdir / PROVEN_MARKER)
+
+
+def current_whole(spec: ModelSpec, hf_home: Path) -> bool:
+    """`spec`'s OWN weights (spec.hf_repo) are whole on disk, proven or not,
+    whatever legacy weights stand beside them (the mirror packer and the
+    download flow ask this; engines ask `status`)."""
+    return _status_current(spec, hf_home).present
+
+
+def _current_serves(spec: ModelSpec, hf_home: Path, cur: CacheStatus | None = None) -> bool:
+    """Whether `spec`'s current weights are what the engine should load:
+    whole, and (for a Mynah build with earlier weights to fall back on)
+    proven on this Mac or with no whole earlier build left to serve instead."""
+    cur = cur if cur is not None else _status_current(spec, hf_home)
+    if not cur.present:
+        return False
+    if not (spec.mirror_only and spec.legacy_repos) or is_proven(spec, hf_home):
+        return True
+    return not any(_status_current(v, hf_home).present for v in legacy_variants(spec))
+
+
 def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
-    """Is `spec` fully downloaded? Plus the bytes on disk (for progress bars).
+    """Is `spec` usable on this Mac? The current weights when they are whole
+    (and, for Mynah's own build, proven on this Mac: `_current_serves`);
+    otherwise whole legacy weights (TASK-210: an install that updated its
+    backend keeps working on what it has until the current weights arrive and
+    pass their smoke test).
+
+    ``on_disk_bytes`` always describes the CURRENT weights, so a download's
+    progress poll is never fooled by a legacy copy beside it.
+    """
+    cur = _status_current(spec, hf_home)
+    legacy = legacy_variants(spec)
+    cur.legacy_on_disk_bytes = sum(_bytes_held(hf_home, v) for v in legacy)
+    if _current_serves(spec, hf_home, cur):
+        cur.serving_repo = spec.hf_repo
+        return cur
+    for v in legacy:
+        old = _status_current(v, hf_home)
+        if old.present:
+            cur.present = True
+            cur.local_path = old.local_path
+            cur.serving_repo = cur.legacy_repo = v.hf_repo
+            cur.partial_bytes = _bytes_held(hf_home, spec)
+            return cur
+    if cur.present:  # whole but unproven, and no earlier build after all
+        cur.serving_repo = spec.hf_repo
+    return cur
+
+
+def _bytes_held(hf_home: Path, spec: ModelSpec) -> int:
+    """Everything `spec`'s weights hold on disk: the cache dir plus a mirror
+    staging tarball beside it (a half-downloaded earlier build is otherwise
+    invisible, TASK-210 L1). What removing them would free."""
+    held = _dir_size(_repo_cache_dir(hf_home, spec.hf_repo))
+    try:
+        staging = _staging_path(hf_home, spec)
+        if staging.exists():
+            held += staging.stat().st_size
+    except OSError:
+        pass
+    return held
+
+
+def serving_repo(spec: ModelSpec, hf_home: Path) -> str:
+    """The repo id an engine should load for `spec` on this Mac: the current
+    weights when whole, else whole legacy weights, else spec.hf_repo (so the
+    error, if any, names the weights that are missing)."""
+    return status(spec, hf_home).serving_repo or spec.hf_repo
+
+
+def _status_current(spec: ModelSpec, hf_home: Path) -> CacheStatus:
+    """Are `spec`'s own weights (spec.hf_repo) fully downloaded? Plus the bytes
+    on disk (for progress bars).
 
     ``present`` is true only for a complete model:
       * the refs/main snapshot holds files and every symlink in it resolves;
@@ -197,7 +350,7 @@ def status(spec: ModelSpec, hf_home: Path) -> CacheStatus:
                 except OSError:
                     pass  # read-only cache: still present, just not recorded
     return CacheStatus(spec=spec, present=present, local_path=str(cdir) if present else None,
-                       on_disk_bytes=size)
+                       on_disk_bytes=size, serving_repo=spec.hf_repo if present else None)
 
 
 class UnsafeCachePath(RuntimeError):
@@ -252,7 +405,65 @@ def remove(spec: ModelSpec, hf_home: Path) -> RemoveResult:
 
     A model that is not on disk is not an error: reports removed=False and 0
     bytes, so re-running (or racing two clients) is safe.
+
+    Legacy weights of the same model (TASK-210) go too: deleting a model means
+    every copy of it Mynah put on disk.
     """
+    res = _remove_one(spec, hf_home)
+    for v in legacy_variants(spec):
+        old = _remove_one(v, hf_home)
+        res = RemoveResult(removed=res.removed or old.removed,
+                           path=res.path or old.path,
+                           freed_bytes=res.freed_bytes + old.freed_bytes)
+    return res
+
+
+def remove_legacy(spec: ModelSpec, hf_home: Path) -> RemoveResult:
+    """Delete only `spec`'s legacy weights (cache dir and any staging tarball),
+    and only once its current weights are whole AND serve (for Mynah's own
+    build: proven on this Mac by its smoke test, TASK-210 F1) — never leaves
+    the model missing, and never trades a working earlier build for one that
+    has not run here. `mynah models download` calls it after the current
+    weights have arrived, verified and passed the smoke test (Gin 2026-11-15:
+    the old 4.7 GB fp16 cache then goes automatically)."""
+    if not spec.legacy_repos or not _current_serves(spec, hf_home):
+        return RemoveResult(removed=False, path=None, freed_bytes=0)
+    res = RemoveResult(removed=False, path=None, freed_bytes=0)
+    for v in legacy_variants(spec):
+        old = _remove_one(v, hf_home)
+        res = RemoveResult(removed=res.removed or old.removed,
+                           path=res.path or old.path,
+                           freed_bytes=res.freed_bytes + old.freed_bytes)
+    return res
+
+
+def remove_partial(spec: ModelSpec, hf_home: Path) -> RemoveResult:
+    """Delete only an UNFINISHED download of `spec`'s current weights (its
+    cache dir and staging tarball); legacy weights are never touched.
+
+    For a model that works through legacy weights while its upgrade is half
+    downloaded (TASK-210: Accurate on the fp16 build, the 8-bit download
+    cancelled), this gives back the half-done upgrade and leaves the working
+    build serving. Current weights that serve (whole, and proven on this Mac
+    when an earlier build stands beside them) are not a partial download:
+    nothing is deleted (removed=False), so this can never take a working model
+    away. Whole but unproven weights beside a working earlier build are an
+    unfinished upgrade too (TASK-210 F1) and go."""
+    if _current_serves(spec, hf_home):
+        return RemoveResult(removed=False, path=None, freed_bytes=0)
+    return _remove_one(spec, hf_home)
+
+
+def remove_current(spec: ModelSpec, hf_home: Path) -> RemoveResult:
+    """Delete `spec`'s current weights (cache dir and staging tarball),
+    whatever state they are in; legacy weights are never touched. For a
+    Mynah build that failed its smoke test on this Mac (TASK-210 F1): it must
+    not stand in the way of the earlier build, which then serves (or is
+    fetched)."""
+    return _remove_one(spec, hf_home)
+
+
+def _remove_one(spec: ModelSpec, hf_home: Path) -> RemoveResult:
     cache_dir = _validated_cache_dir(hf_home, spec)
     # Derive staging from the VALIDATED dir, so it inherits the same boundary.
     staging = _staging_for(cache_dir)
@@ -278,11 +489,22 @@ class GatedModelError(RuntimeError):
     """Raised when a gated repo cannot be accessed — carries user guidance."""
 
 
+class MirrorOnlyError(RuntimeError):
+    """A mirror-only model was asked of Hugging Face, which does not have it."""
+
+
 def download(spec: ModelSpec, hf_home: Path, token: str | None = None) -> str:
     """Download `spec` into the HF cache; return the local snapshot path.
 
     For gated repos, raise GatedModelError with instructions on 401/gated.
     """
+    if spec.mirror_only:
+        # Never ask HF for a name it does not hold for us: at best a 404, at
+        # worst somebody else's repo of that name.
+        raise MirrorOnlyError(
+            f"'{spec.id}' ({spec.hf_repo}) is only on Mynah's model mirror, not "
+            f"on Hugging Face. `mynah models download {spec.id}` fetches it from "
+            f"the mirror, or its earlier build when the mirror cannot serve it.")
     from huggingface_hub import snapshot_download
     from huggingface_hub.utils import GatedRepoError, HfHubHTTPError
 
@@ -296,8 +518,9 @@ def download(spec: ModelSpec, hf_home: Path, token: str | None = None) -> str:
     cdir = _repo_cache_dir(hf_home, spec.hf_repo)
     # A complete model being re-fetched (verify / upstream update) stays present
     # if that fetch fails; anything else is flagged so a cancel or crash part
-    # way through can never read as installed.
-    if not status(spec, hf_home).present:
+    # way through can never read as installed. Judged on the current weights:
+    # legacy ones beside them do not make this download a re-fetch.
+    if not _status_current(spec, hf_home).present:
         _begin_download(cdir)
     try:
         path = snapshot_download(**kwargs)
@@ -335,6 +558,84 @@ def resolve_token(explicit: str | None) -> str | None:
 
 class MirrorError(RuntimeError):
     """A self-hosted mirror download failed — the caller should fall back to HF."""
+
+
+class MirrorManifestError(MirrorError):
+    """The mirror's manifest.json could not be read at all (mirror unreachable),
+    so asking the same mirror for another tarball a moment later is pointless."""
+
+
+class MirrorUnlistedError(MirrorError):
+    """The mirror's manifest does not list the model (e.g. a backend released
+    before its tarball was uploaded). Nothing was fetched."""
+
+
+# --- one download of a model at a time ----------------------------------------
+#
+# Two `mynah models download` runs of one model would write the same staging
+# tarball (opened for append) and unpack into the same cache dir. That happens
+# for real: a download keeps running after the app quits (Sparkle's relaunch
+# after an update), and the next launch starts it again (TASK-210 review).
+# Each run therefore holds an exclusive flock for the model for as long as it
+# works on it; a second run fails at once with DownloadBusyError. The kernel
+# drops the lock when the holder exits, however it exits, so a crash never
+# leaves a stale lock behind. The lock file lives in Mynah's run dir, never
+# under the HF cache that remove()/rmtree touch.
+
+class DownloadBusyError(RuntimeError):
+    """Another `mynah models download` of this model is running right now."""
+
+
+def _download_lock_path(model_id: str) -> Path:
+    return paths.run_dir() / f"download-{model_id}.lock"
+
+
+@contextlib.contextmanager
+def download_lock(model_id: str):
+    """Hold the exclusive download lock for `model_id`, or raise
+    DownloadBusyError at once if another process holds it."""
+    import fcntl
+
+    p = _download_lock_path(model_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # Python fds are close-on-exec, so no child the download spawns inherits it.
+    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DownloadBusyError(
+                f"another `mynah models download` of '{model_id}' is already running; "
+                f"it carries on, try again when it has finished") from None
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode())
+        except OSError:
+            pass  # the pid is only a note for a human; the lock is what counts
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def download_running(model_id: str) -> bool:
+    """Whether some process holds `model_id`'s download lock right now (the
+    models report's `download_running`). Never raises: False when unsure."""
+    import fcntl
+
+    p = _download_lock_path(model_id)
+    try:
+        fd = os.open(p, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # also drops the shared lock just taken
+    return False
 
 
 def resolve_source(cfg) -> tuple[str, str]:
@@ -378,7 +679,7 @@ def _fetch_manifest(base_url: str, *, retries: int = 3, base_delay: float = 0.5,
                 log(f"manifest fetch attempt {i + 1}/{retries} failed: {exc}")
             if i + 1 < retries:
                 time.sleep(base_delay * (i + 1))
-    raise MirrorError(f"cannot read mirror manifest ({manifest_url}): {last}")
+    raise MirrorManifestError(f"cannot read mirror manifest ({manifest_url}): {last}")
 
 
 def _sha256_file(path: Path) -> str:
@@ -544,9 +845,10 @@ def download_from_mirror(spec: ModelSpec, base_url: str, hf_home: Path, *,
     import tarfile
 
     manifest = _fetch_manifest(base_url, log=log)
-    entry = (manifest.get("models") or {}).get(spec.id) or manifest.get(spec.id)
+    key = spec.manifest_key
+    entry = (manifest.get("models") or {}).get(key) or manifest.get(key)
     if not entry or not entry.get("file"):
-        raise MirrorError(f"'{spec.id}' not found in mirror manifest")
+        raise MirrorUnlistedError(f"'{spec.id}' ('{key}') not found in mirror manifest")
     fn = entry["file"]
     file_url = fn if fn.startswith(("http://", "https://")) else f"{base_url}/{fn}"
     expected = (entry.get("sha256") or "").lower()
