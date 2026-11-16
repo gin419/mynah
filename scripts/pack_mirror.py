@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from mynah import config as config_mod  # noqa: E402
 from mynah import paths  # noqa: E402
-from mynah.models import legacy_variants, notices, registry, status  # noqa: E402
+from mynah.models import current_whole, legacy_variants, notices, registry  # noqa: E402
 
 
 def _sha256(path: Path) -> str:
@@ -130,7 +130,9 @@ def pack(hf: Path, out: Path, *, want: set[str] | None, base: dict | None,
             continue
         # The variant's OWN weights only: legacy weights beside the current
         # ones (TASK-210) make a model present but are not what its key ships.
-        if status(spec, hf).serving_repo != spec.hf_repo or not (hub / cache_name).exists():
+        # Whole is what counts here; the smoke-test proof (TASK-210 F1) is
+        # about the Mac that runs the build, and never ships in a tarball.
+        if not current_whole(spec, hf) or not (hub / cache_name).exists():
             print(f"  skip {key}: {spec.hf_repo} not cached locally", file=sys.stderr)
             continue
         todo.append((spec, key, cache_name))

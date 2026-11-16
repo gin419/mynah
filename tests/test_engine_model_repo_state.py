@@ -18,7 +18,7 @@ import pytest
 
 from mynah import paths
 from mynah.config import Config, InstanceCfg
-from mynah.models import registry
+from mynah.models import mark_proven, registry
 from mynah.models.download import COMPLETE_MARKER, _repo_cache_dir
 from mynah.supervisor import control, manager, state as state_mod
 from mynah.supervisor.instance import ServeInstance
@@ -75,6 +75,11 @@ def test_an_engine_started_after_the_upgrade_records_the_8bit_build(monkeypatch,
     si = _started_meeting(monkeypatch, tmp_path)
     _cache(tmp_path / "hf", OLD)
     _cache(tmp_path / "hf", CUR)
+    # Whole but never tested on this Mac: the engine stays on fp16 (TASK-210 F1).
+    si.start()
+    si._log_fh.close()
+    assert si.state.model_repo == OLD
+    mark_proven(si.spec_model, tmp_path / "hf")
     si.start()
     si._log_fh.close()
     assert si.state.model_repo == CUR

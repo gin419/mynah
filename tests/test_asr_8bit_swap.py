@@ -16,8 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from mynah.models import (MirrorOnlyError, download, registry, remove, remove_legacy,
-                          serving_repo, status)
+from mynah.models import (MirrorOnlyError, download, mark_proven, registry, remove,
+                          remove_legacy, serving_repo, status)
 from mynah.models.download import (COMPLETE_MARKER, DOWNLOADING_MARKER, MirrorError,
                                    _repo_cache_dir)
 from mynah.models.registry import LegacyRepo
@@ -93,9 +93,14 @@ def test_legacy_only_install_is_present_and_serves_the_fp16_weights(tmp_path):
     assert serving_repo(SPEC, tmp_path) == OLD
 
 
-def test_8bit_weights_win_once_whole(tmp_path):
+def test_8bit_weights_win_once_whole_and_proven(tmp_path):
     _cache(tmp_path, OLD, 20_000_000)
     _cache(tmp_path, CUR, 8_000_000)
+    st = status(SPEC, tmp_path)
+    # Whole is not enough beside a working fp16 build (TASK-210 F1): it must
+    # have passed its smoke test on this Mac first.
+    assert (st.present, st.serving_repo, st.legacy_repo) == (True, OLD, OLD)
+    mark_proven(SPEC, tmp_path)
     st = status(SPEC, tmp_path)
     assert (st.present, st.serving_repo, st.legacy_repo) == (True, CUR, None)
     assert _about(st.on_disk_bytes, 8_000_000)
@@ -122,6 +127,8 @@ def test_engine_loads_mirror_only_weights_with_the_hub_offline(tmp_path):
     _cache(tmp_path, OLD, 20_000_000)
     assert engine_model_repo(SPEC, tmp_path) == (OLD, False)
     _cache(tmp_path, CUR, 8_000_000)
+    assert engine_model_repo(SPEC, tmp_path) == (OLD, False), "not proven here yet"
+    mark_proven(SPEC, tmp_path)
     assert engine_model_repo(SPEC, tmp_path) == (CUR, True)
     plain = registry.get("qwen3-asr-0.6b")
     assert engine_model_repo(plain, tmp_path) == (plain.hf_repo, False)
@@ -166,6 +173,9 @@ def test_remove_legacy_never_leaves_the_model_missing(tmp_path):
     assert remove_legacy(SPEC, tmp_path).removed is False
     assert old.exists(), "the fp16 copy is the only usable one: kept"
     _cache(tmp_path, CUR, 8_000_000)
+    assert remove_legacy(SPEC, tmp_path).removed is False, "the 8-bit build never ran here"
+    assert old.exists()
+    mark_proven(SPEC, tmp_path)
     res = remove_legacy(SPEC, tmp_path)
     assert res.removed and _about(res.freed_bytes, 20_000_000) and not old.exists()
     assert status(SPEC, tmp_path).serving_repo == CUR
@@ -248,8 +258,11 @@ def test_recording_pipeline_default_follows_the_registry(tmp_path, monkeypatch):
     assert rp.default_model() == "Qwen/Qwen3-ASR-1.7B"
     import os
     assert "HF_HUB_OFFLINE" not in os.environ
-    # The 8-bit build whole: it wins, loaded with the hub offline.
+    # The 8-bit build whole but never tested here: fp16 still serves.
     _cache(tmp_path, real.hf_repo, real.approx_bytes)
+    assert rp.default_model() == "Qwen/Qwen3-ASR-1.7B"
+    # Proven on this Mac: it wins, loaded with the hub offline.
+    mark_proven(real, tmp_path)
     assert rp.default_model() == real.hf_repo
     assert os.environ.get("HF_HUB_OFFLINE") == "1"
 

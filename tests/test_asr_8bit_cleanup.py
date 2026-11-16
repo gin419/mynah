@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from mynah import config as config_mod
-from mynah.models import registry, remove_legacy, remove_partial, status
+from mynah.models import mark_proven, registry, remove_legacy, remove_partial, status
 from mynah.models.download import (COMPLETE_MARKER, DOWNLOADING_MARKER, MirrorError,
                                    _repo_cache_dir, _staging_for)
 
@@ -231,8 +231,13 @@ def test_other_models_are_untouched(home, monkeypatch):
 
 
 # ------------------------------------- the 8-bit build already whole (round 2)
-def _whole_q8(hf: Path) -> Path:
-    return _cache(hf, Q8_REPO, Q8_BYTES)
+def _whole_q8(hf: Path, *, proven: bool = True) -> Path:
+    """The 8-bit build whole on disk; `proven`: it passed its smoke test on
+    this Mac (TASK-210 F1), as every working one has."""
+    cdir = _cache(hf, Q8_REPO, Q8_BYTES)
+    if proven:
+        mark_proven(ACC, hf)
+    return cdir
 
 
 def test_failed_redownload_of_a_whole_8bit_fetches_no_fp16(home, monkeypatch, capsys):

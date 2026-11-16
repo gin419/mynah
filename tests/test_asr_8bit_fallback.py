@@ -60,6 +60,10 @@ class World:
         if spec.manifest_key not in keys:
             from mynah.models import MirrorUnlistedError
             raise MirrorUnlistedError(f"'{spec.id}' ('{spec.manifest_key}') not found in mirror manifest")
+        if spec.mirror_only:
+            # Mynah's build lands whole, as a real mirror download leaves it:
+            # the smoke test that follows (stubbed to pass) needs it on disk.
+            _whole(hf, spec.hf_repo, spec.approx_bytes)
         return f"{hf}/{spec.hf_repo}"
 
     def hf(self, spec, hf, token=None):
@@ -69,6 +73,22 @@ class World:
         if not self.hf_up:
             raise TimeoutError("HF read timed out")
         return f"{hf}/{spec.hf_repo}"
+
+
+def _whole(hf: Path, repo: str, size: int) -> Path:
+    cdir = _repo_cache_dir(hf, repo)
+    blob = cdir / "blobs" / hashlib.sha256(repo.encode()).hexdigest()
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    with open(blob, "wb") as f:
+        f.truncate(size)
+    snap = cdir / "snapshots" / "rev1"
+    snap.mkdir(parents=True, exist_ok=True)
+    if not (snap / "model.safetensors").is_symlink():
+        (snap / "model.safetensors").symlink_to(Path("..", "..", "blobs", blob.name))
+    (cdir / "refs").mkdir(exist_ok=True)
+    (cdir / "refs" / "main").write_text("rev1")
+    (cdir / COMPLETE_MARKER).write_text("")
+    return cdir
 
 
 def _run(monkeypatch, *, source: str | None, mirror: str | None = None,
