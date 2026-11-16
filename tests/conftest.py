@@ -16,3 +16,21 @@ def fire_key() -> str:
     matching `Authorization: Bearer <fire_key>` header.
     """
     return FIRE_KEY
+
+
+@pytest.fixture(autouse=True)
+def _smoke_test_passes(request, monkeypatch):
+    """No test has real weights, so the smoke test a Mynah-built model must
+    pass before it replaces earlier weights (TASK-210 F1, models/smoke.py)
+    would always fail. It passes by default; tests marked `real_smoke` keep
+    the real runner, and tests that want a failure patch `smoke.run` again."""
+    if request.node.get_closest_marker("real_smoke"):
+        return
+    from mynah.models import smoke
+
+    monkeypatch.setattr(smoke, "run", lambda spec, hf_home, **_kw: smoke.SmokeResult(
+        True, "stubbed pass (tests/conftest.py)", text=smoke.EXPECTED_TEXT, similarity=1.0))
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_smoke: keep the real models/smoke.py runner")

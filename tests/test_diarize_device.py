@@ -189,6 +189,7 @@ def test_diarize_cli_uses_mynah_wrapper_module(monkeypatch, tmp_path):
     cfg = types.SimpleNamespace(
         instance_by_role=lambda role: None,
         diarization=types.SimpleNamespace(token=None),
+        hf_home=lambda: tmp_path,  # where the meeting model's weights are looked up
     )
     audio = tmp_path / "a.wav"
     audio.write_bytes(b"")

@@ -88,7 +88,8 @@ def _diarize_cli(cfg: Config, audio: Path, role: str, context: str | None,
 
     inst = cfg.instance_by_role(role)
     model_id = inst.model if inst else "qwen3-asr-1.7b"
-    repo = registry.get(model_id).hf_repo
+    from ..supervisor.instance import engine_model_repo
+    repo, offline = engine_model_repo(registry.get(model_id), cfg.hf_home())
 
     out = Path(output_dir).expanduser() if output_dir else audio.parent
     out.mkdir(parents=True, exist_ok=True)
@@ -107,6 +108,8 @@ def _diarize_cli(cfg: Config, audio: Path, role: str, context: str | None,
         cmd += ["--context", context]
 
     env = dict(os.environ)
+    if offline:
+        env["HF_HUB_OFFLINE"] = "1"
     token = resolve_token(cfg.diarization.token or None)
     if token:
         env.setdefault("PYANNOTE_AUTH_TOKEN", token)

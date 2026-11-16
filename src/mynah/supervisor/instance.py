@@ -45,6 +45,20 @@ def fire_extra_args(cfg: Config, inst: InstanceCfg) -> tuple[str, ...]:
     return tuple(args)
 
 
+def engine_model_repo(spec, hf_home: Path) -> tuple[str, bool]:
+    """(repo the engine loads, whether it must load it with the hub offline).
+
+    The repo is the model's current weights when they are whole, else legacy
+    weights an older Mynah downloaded (TASK-210), so an install keeps serving
+    after a backend update until the new download lands; the engine picks the
+    new weights up on its next start. A mirror-only repo is loaded offline:
+    upstream asks the hub for any repo id first, and only Mynah's mirror holds
+    that one."""
+    from ..models import serving_repo
+    repo = serving_repo(spec, hf_home)
+    return repo, bool(spec.mirror_only and repo == spec.hf_repo)
+
+
 class ServeInstance:
     def __init__(self, cfg: Config, inst: InstanceCfg):
         self.cfg = cfg
@@ -74,8 +88,9 @@ class ServeInstance:
     def start(self) -> None:
         paths.ensure_dirs()
         self._log_fh = self.log_path.open("ab", buffering=0)
+        model_repo, offline = engine_model_repo(self.spec_model, self.cfg.hf_home())
         spec = ServeSpec(
-            model_repo=self.spec_model.hf_repo,
+            model_repo=model_repo,
             port=self.inst.engine_port,  # internal port when relayed, else public
             api_key=self.cfg.server.api_key,
             role=self.inst.role,
@@ -98,10 +113,12 @@ class ServeInstance:
                 # RESOLVED no matter how the supervisor was launched (launchd
                 # plist, foreground `mynah up`, a shell with no MYNAH_HOME).
                 paths.home_env_var(): str(paths.home()),
+                **({"HF_HUB_OFFLINE": "1"} if offline else {}),
             },
         )
         self.proc = self.backend.serve(spec, stdout=self._log_fh, stderr=self._log_fh)
         self.state.child_pid = self.proc.pid
+        self.state.model_repo = model_repo
         self.state.status = "loading"
         self.state.ready = False
         if self.inst.relay:
