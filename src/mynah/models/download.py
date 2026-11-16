@@ -5,10 +5,13 @@ repos (pyannote) get a clear, actionable message instead of a raw traceback.
 """
 from __future__ import annotations
 
+import contextlib
+import os
 import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .. import paths
 from .registry import ModelSpec, get
 
 
@@ -469,6 +472,79 @@ class MirrorManifestError(MirrorError):
     so asking the same mirror for another tarball a moment later is pointless."""
 
 
+class MirrorUnlistedError(MirrorError):
+    """The mirror's manifest does not list the model (e.g. a backend released
+    before its tarball was uploaded). Nothing was fetched."""
+
+
+# --- one download of a model at a time ----------------------------------------
+#
+# Two `mynah models download` runs of one model would write the same staging
+# tarball (opened for append) and unpack into the same cache dir. That happens
+# for real: a download keeps running after the app quits (Sparkle's relaunch
+# after an update), and the next launch starts it again (TASK-210 review).
+# Each run therefore holds an exclusive flock for the model for as long as it
+# works on it; a second run fails at once with DownloadBusyError. The kernel
+# drops the lock when the holder exits, however it exits, so a crash never
+# leaves a stale lock behind. The lock file lives in Mynah's run dir, never
+# under the HF cache that remove()/rmtree touch.
+
+class DownloadBusyError(RuntimeError):
+    """Another `mynah models download` of this model is running right now."""
+
+
+def _download_lock_path(model_id: str) -> Path:
+    return paths.run_dir() / f"download-{model_id}.lock"
+
+
+@contextlib.contextmanager
+def download_lock(model_id: str):
+    """Hold the exclusive download lock for `model_id`, or raise
+    DownloadBusyError at once if another process holds it."""
+    import fcntl
+
+    p = _download_lock_path(model_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # Python fds are close-on-exec, so no child the download spawns inherits it.
+    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DownloadBusyError(
+                f"another `mynah models download` of '{model_id}' is already running; "
+                f"it carries on, try again when it has finished") from None
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode())
+        except OSError:
+            pass  # the pid is only a note for a human; the lock is what counts
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def download_running(model_id: str) -> bool:
+    """Whether some process holds `model_id`'s download lock right now (the
+    models report's `download_running`). Never raises: False when unsure."""
+    import fcntl
+
+    p = _download_lock_path(model_id)
+    try:
+        fd = os.open(p, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # also drops the shared lock just taken
+    return False
+
+
 def resolve_source(cfg) -> tuple[str, str]:
     """Resolve the model download source: (source, mirror_base_url).
 
@@ -679,7 +755,7 @@ def download_from_mirror(spec: ModelSpec, base_url: str, hf_home: Path, *,
     key = spec.manifest_key
     entry = (manifest.get("models") or {}).get(key) or manifest.get(key)
     if not entry or not entry.get("file"):
-        raise MirrorError(f"'{spec.id}' ('{key}') not found in mirror manifest")
+        raise MirrorUnlistedError(f"'{spec.id}' ('{key}') not found in mirror manifest")
     fn = entry["file"]
     file_url = fn if fn.startswith(("http://", "https://")) else f"{base_url}/{fn}"
     expected = (entry.get("sha256") or "").lower()

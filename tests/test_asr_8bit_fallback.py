@@ -58,8 +58,8 @@ class World:
         if keys is None:
             raise MirrorManifestError(f"cannot read mirror manifest ({base}/manifest.json)")
         if spec.manifest_key not in keys:
-            from mynah.models import MirrorError
-            raise MirrorError(f"'{spec.id}' ('{spec.manifest_key}') not found in mirror manifest")
+            from mynah.models import MirrorUnlistedError
+            raise MirrorUnlistedError(f"'{spec.id}' ('{spec.manifest_key}') not found in mirror manifest")
         return f"{hf}/{spec.hf_repo}"
 
     def hf(self, spec, hf, token=None):
@@ -218,6 +218,30 @@ def test_upgrade_failure_with_fp16_whole_keeps_the_partial_tarball(home, monkeyp
     assert _run(monkeypatch, source="mirror", mirror=DEFAULT) == 0
     assert w.calls == [("mirror", DEFAULT, Q8_KEY)]
     assert staging.exists() and staging.stat().st_size == 1000
+
+
+@pytest.mark.parametrize("mirrors,outcome", [
+    ({DEFAULT: {FP16_KEY}}, True),          # tarball not uploaded yet
+    ({DEFAULT: None}, True),                # manifest will not load
+    ("link_drops", False),                  # a real try that failed part way
+])
+def test_kept_fp16_says_when_nothing_was_fetched(home, monkeypatch, capsys, mirrors, outcome):
+    # TASK-210 review: the app's background upgrade must not count "Mynah's
+    # build is not on the mirror" towards giving up on it.
+    from mynah import cli, models
+
+    _whole_fp16(Path(home / "hf"))
+    if mirrors == "link_drops":
+        World(monkeypatch, mirrors={DEFAULT: {Q8_KEY, FP16_KEY}})
+
+        def link_drops(spec, base, hf_home, **kw):
+            raise models.MirrorError("mirror download failed after 6 attempts")
+
+        monkeypatch.setattr(models, "download_from_mirror", link_drops)
+    else:
+        World(monkeypatch, mirrors=mirrors)
+    assert _run(monkeypatch, source="mirror", mirror=DEFAULT) == 0
+    assert (cli.OUTCOME_NOT_ON_MIRROR in capsys.readouterr().out) is outcome
 
 
 def test_fp16_already_on_disk_is_kept_not_refetched(home, monkeypatch, capsys):
