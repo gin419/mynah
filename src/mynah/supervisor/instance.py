@@ -118,6 +118,7 @@ class ServeInstance:
         )
         self.proc = self.backend.serve(spec, stdout=self._log_fh, stderr=self._log_fh)
         self.state.child_pid = self.proc.pid
+        self.state.model_repo = model_repo
         self.state.status = "loading"
         self.state.ready = False
         if self.inst.relay:
