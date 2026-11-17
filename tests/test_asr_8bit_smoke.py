@@ -342,11 +342,14 @@ def test_runner_fails_on_an_exception_in_the_child(tmp_path, monkeypatch):
 
 @pytest.mark.real_smoke
 def test_runner_fails_when_the_child_crashes(tmp_path, monkeypatch):
-    _fake_child(monkeypatch, "import os, sys; sys.stderr.write('Metal: device lost\\n'); "
-                             "sys.stderr.flush(); os.abort()")
+    # SIGKILL, not os.abort(): an abort() makes macOS ReportCrash write a .ips
+    # report and pop a "Python quit unexpectedly" dialog on the CI Mac on every
+    # run. A signal death is all this test needs; SIGKILL leaves no report.
+    _fake_child(monkeypatch, "import os, signal, sys; sys.stderr.write('Metal: device lost\\n'); "
+                             "sys.stderr.flush(); os.kill(os.getpid(), signal.SIGKILL)")
     logged: list[str] = []
     res = smoke.run(ACC, tmp_path, log=logged.append)
-    assert not res.ok and "exited with status -6" in res.detail
+    assert not res.ok and "exited with status -9" in res.detail
     assert any("Metal: device lost" in ln for ln in logged), "the child's stderr is logged"
 
 
