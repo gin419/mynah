@@ -4,10 +4,20 @@ name: CI
 # Round 0; this repo never did, so every backend release up to 0.2.3 shipped on
 # "pytest was green on someone's laptop" — including two that were merged into
 # main without a single automated run.
+#
+# Runs on Oxford (Mac mini, self-hosted runner oxford-mynah, label "oxford"),
+# not on GitHub-hosted macos-15: this repo is private and macOS minutes bill at
+# 10x. Every branch push is tested (feature branches included — main only moves
+# by Gin merging, and that merge should already have a green run behind it);
+# main is still tested after the merge, plus every PR and manual dispatch.
 on:
   push:
-    branches: [main]
+    branches-ignore: [gh-pages]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -28,24 +38,32 @@ jobs:
     # Measured on a reduced Linux-style install (pytest + httpx + hf_hub +
     # starlette + fastapi, no MLX): 7 failures, all of them false. A green
     # ubuntu job would have to skip exactly the checks worth having.
-    # macos-15 runners are arm64, matching the only platform this ships on.
-    runs-on: macos-15
+    # Oxford is an arm64 Mac, matching the only platform this ships on.
+    runs-on: [self-hosted, oxford]
+    timeout-minutes: 30
     steps:
+      # Isolate git from Gin's ~/.gitconfig (core.hooksPath -> ~/.git-hooks etc.)
+      # without overriding repo-local hooks: forcing core.hooksPath via
+      # GIT_CONFIG_* has `git -c` priority and would disable those too.
+      # An empty file, not /dev/null, because actions/checkout writes
+      # safe.directory etc. into the global config.
+      - name: Isolate git from the machine's global config
+        run: |
+          : > "$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_NOSYSTEM=1" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v5
 
-      # v7 is the newest floating major tag AND the first that declares
-      # runs.using: node24 (verified against the tag's action.yml). v5 still
-      # works, but only because the runner force-migrates it off the deprecated
-      # Node 20 — an annotation on every run, and eventually a hard failure.
-      # (Releases have reached 9.x, but no v8/v9 floating major tag exists yet,
-      # so pinning past v7 would 404 the workflow.)
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          # torch + mlx + pyannote is a multi-GB resolve; without a cache key
-          # tied to the lock this job re-downloads all of it on every push.
-          cache-dependency-glob: uv.lock
+      # No astral-sh/setup-uv: Oxford has uv installed, and its local uv cache
+      # persists between runs, which does the job the GitHub Actions cache
+      # (cache-dependency-glob: uv.lock) did on ephemeral hosted runners —
+      # without round-tripping a multi-GB torch + mlx + pyannote cache through
+      # GitHub. The Python version still comes from the repo via uv.
+      - name: Show toolchain
+        run: |
+          uv --version
+          uname -m
 
       # --frozen: install exactly uv.lock, never silently re-resolve. A CI that
       # quietly resolves something newer than the lock is not testing what a
