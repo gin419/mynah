@@ -23,6 +23,13 @@ jobs:
   test:
     runs-on: [self-hosted, oxford]
     timeout-minutes: 30
+    env:
+      # Gin's global core.hooksPath (~/.git-hooks) is meant for interactive use;
+      # actions/checkout swaps HOME, so its post-checkout hook cannot find
+      # lfs-common.sh and the checkout fails. CI runs with no personal hooks.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.hooksPath
+      GIT_CONFIG_VALUE_0: /dev/null
     steps:
       - uses: actions/checkout@v5
       - name: Install dependencies (same extras the .pkg ships)
