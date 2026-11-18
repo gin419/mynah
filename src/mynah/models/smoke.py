@@ -17,6 +17,12 @@ must take down only the test, never the `models download` run that decides.
 
 The caller records a pass in the cache dir (download.mark_proven); only a
 proven build may replace the fp16 one (status / serving_repo / remove_legacy).
+
+TASK-214 added a second kind of build: the text-only Enhance model, served by
+mlx-lm (registry engine "mlxlm"). It has no audio to transcribe, so its test
+loads it the way `mlx_lm server` does and has it repeat one fixed sentence,
+decoded greedily with thinking off (`mynah._smoke_llm`). Everything around the
+child (fresh process, timeout, what counts as a pass, the proof) is the same.
 """
 from __future__ import annotations
 
@@ -42,6 +48,11 @@ MIN_SIMILARITY = 0.6
 # a minute on an M-series Mac (about 2 s warm on an M4); a child still running
 # after this is treated as hung.
 TIMEOUT_S = 240.0
+# The Enhance model's test: the sentence it is asked to repeat. It gives the
+# sentence back exactly (1.0); the same threshold guards against a model that
+# loads but writes something unrelated.
+LLM_ENGINE = "mlxlm"
+LLM_SENTENCE = "Mynah keeps your voice on this Mac."
 # The child prints its result on one stdout line starting with this.
 RESULT_PREFIX = "MYNAH_SMOKE_RESULT "
 
@@ -71,8 +82,8 @@ def _norm(text: str) -> str:
     return re.sub(r"[^0-9a-z]+", "", text.lower())
 
 
-def similarity(text: str) -> float:
-    a, b = _norm(text), _norm(EXPECTED_TEXT)
+def similarity(text: str, expected: str = EXPECTED_TEXT) -> float:
+    a, b = _norm(text), _norm(expected)
     if not a:
         return 0.0
     return difflib.SequenceMatcher(None, a, b).ratio()
@@ -82,6 +93,22 @@ def _child_cmd(repo: str, clip: Path) -> list[str]:
     """The command run as the test child (tests swap it for a fake)."""
     return [sys.executable, "-m", "mynah._smoke_asr", "--model", repo, "--audio", str(clip),
             "--dtype", "float16"]
+
+
+def _llm_child_cmd(repo: str) -> list[str]:
+    """The Enhance model's test child (tests swap it for a fake)."""
+    return [sys.executable, "-m", "mynah._smoke_llm", "--model", repo,
+            "--sentence", LLM_SENTENCE]
+
+
+def is_llm(spec) -> bool:
+    """`spec` is served by mlx-lm (Enhance), not a speech engine."""
+    return getattr(spec, "engine", "") == LLM_ENGINE
+
+
+def describe(spec) -> str:
+    """What the test asks of `spec`, for the line shown while it runs."""
+    return "a short answer" if is_llm(spec) else "a short transcription"
 
 
 def _child_env(hf_home: Path) -> dict[str, str]:
@@ -94,13 +121,20 @@ def _child_env(hf_home: Path) -> dict[str, str]:
 
 def run(spec, hf_home: Path, *, timeout: float = TIMEOUT_S, log=None) -> SmokeResult:
     """Load `spec`'s current weights in a fresh process and transcribe the
-    bundled clip. Never raises: every problem is a failed SmokeResult."""
+    bundled clip (a speech model) or repeat the test sentence (the Enhance
+    model). Never raises: every problem is a failed SmokeResult."""
     import time
 
-    clip = clip_path()
-    if clip is None:
-        return SmokeResult(False, f"the test clip {CLIP_NAME} is missing from this install")
-    cmd = _child_cmd(spec.hf_repo, clip)
+    llm = is_llm(spec)
+    expected = LLM_SENTENCE if llm else EXPECTED_TEXT
+    subject = "the test sentence" if llm else "the test clip"
+    if llm:
+        cmd = _llm_child_cmd(spec.hf_repo)
+    else:
+        clip = clip_path()
+        if clip is None:
+            return SmokeResult(False, f"the test clip {CLIP_NAME} is missing from this install")
+        cmd = _child_cmd(spec.hf_repo, clip)
     t0 = time.monotonic()
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -136,16 +170,16 @@ def run(spec, hf_home: Path, *, timeout: float = TIMEOUT_S, log=None) -> SmokeRe
         _log_tail(log, err_s)
         return SmokeResult(False, "test process gave no result", seconds=secs)
     text = payload["text"].strip()
-    sim = similarity(text)
+    sim = similarity(text, expected)
     if not text:
-        return SmokeResult(False, "the model returned no text for the test clip",
+        return SmokeResult(False, f"the model returned no text for {subject}",
                            text=text, seconds=secs)
     if sim < MIN_SIMILARITY:
-        return SmokeResult(False, f"the model's text does not match the test clip "
+        return SmokeResult(False, f"the model's text does not match {subject} "
                                   f"(similarity {sim:.2f}): {text[:120]!r}",
                            text=text, similarity=sim, seconds=secs)
-    return SmokeResult(True, f"transcribed the test clip in {secs:.1f} s "
-                             f"(similarity {sim:.2f})",
+    done = "repeated the test sentence" if llm else "transcribed the test clip"
+    return SmokeResult(True, f"{done} in {secs:.1f} s (similarity {sim:.2f})",
                        text=text, similarity=sim, seconds=secs)
 
 

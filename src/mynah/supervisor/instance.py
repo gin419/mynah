@@ -59,6 +59,18 @@ def engine_model_repo(spec, hf_home: Path) -> tuple[str, bool]:
     return repo, bool(spec.mirror_only and repo == spec.hf_repo)
 
 
+def model_aliases(spec) -> tuple[str, ...]:
+    """Every repo id the registry knows for `spec`: its current weights, the
+    upstream repo they come from and each earlier build. The Enhance engine
+    answers to all of them (TASK-214, see `_llm_serve`): the name a client was
+    configured with must keep working whichever build is loaded."""
+    names: list[str] = []
+    for name in (spec.hf_repo, spec.upstream_repo, *(lg.hf_repo for lg in spec.legacy_repos)):
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
 class ServeInstance:
     def __init__(self, cfg: Config, inst: InstanceCfg):
         self.cfg = cfg
@@ -114,6 +126,8 @@ class ServeInstance:
                 # plist, foreground `mynah up`, a shell with no MYNAH_HOME).
                 paths.home_env_var(): str(paths.home()),
                 **({"HF_HUB_OFFLINE": "1"} if offline else {}),
+                **({"MYNAH_LLM_MODEL_ALIASES": ",".join(model_aliases(self.spec_model))}
+                   if self.inst.engine == "mlxlm" else {}),
             },
         )
         self.proc = self.backend.serve(spec, stdout=self._log_fh, stderr=self._log_fh)

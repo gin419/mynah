@@ -394,7 +394,9 @@ def cmd_models(args) -> int:
         repo = getattr(args, "repo", None)
         if not repo:
             try:
-                repo = registry.get("qwen3.5-4b").hf_repo
+                # A repo Hugging Face really has: the Enhance model's own
+                # weights are Mynah's mirror-only repack (TASK-214).
+                repo = registry.get("qwen3.5-4b").upstream_repo
             except KeyError:
                 repo = "lmstudio-community/Qwen3.5-4B-MLX-4bit"
         result = _probe_hf(repo)
@@ -654,7 +656,7 @@ def _prove_current_build(spec, hf, *, log) -> bool:
             return True
     except Exception:  # noqa: BLE001 - unreadable: test it again
         pass
-    print(f"    testing {spec.hf_repo} on this Mac (a short transcription)...")
+    print(f"    testing {spec.hf_repo} on this Mac ({smoke.describe(spec)})...")
     log(f"smoke test: {spec.hf_repo} (timeout {smoke.TIMEOUT_S:.0f} s)")
     try:
         res = smoke.run(spec, hf, log=log)
