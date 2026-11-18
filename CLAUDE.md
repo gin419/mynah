@@ -32,6 +32,11 @@ mynah doctor                 # preflight checks
 cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights needed)
 ```
 
+CI (`.github/workflows/ci.yml`) runs on Oxford only. If a CI run has been queued >30 minutes because
+Oxford is offline, re-dispatch on GitHub-hosted: `gh workflow run ci.yml --ref <branch> -f runner=github`;
+this spends free Actions minutes (macOS, 10x), so only as a fallback; report that the green came from the
+hosted runner. Details: `docs/TESTING.md`.
+
 ## Architecture (ports & processes)
 
 - **Dictation**: `Qwen3-ASR-0.6B` on **:8765**, direct (no relay). VoiceInk points here.
