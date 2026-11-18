@@ -14,6 +14,17 @@ restarts on 2026-07-14):
 Running the same server through this module fixes both: the process carries a
 _watch_parent thread AND its command line starts with `mynah._llm_serve`, so
 the reaper's pattern matches it like any other engine child.
+
+It also teaches the server the model's other names (TASK-214). `mlx_lm server`
+treats the "model" of a request as something to LOAD: a name other than the
+one it was started with makes it drop its model and load that one (or fail,
+with the hub offline). Clients send the name pinned in config.toml
+`[cleanup].model`, written when the config was made, while the build the
+engine runs changes under it: the text-only repack replaces the upstream
+checkpoint once downloaded, and a fresh install whose mirror download fell
+back runs the upstream one. So every name the registry knows for this model
+(`MYNAH_LLM_MODEL_ALIASES`, set by the supervisor) is mapped to the model the
+server was started with; a request by any of them is served by it, no reload.
 """
 from __future__ import annotations
 
@@ -36,8 +47,49 @@ def _watch_parent() -> None:
             os._exit(0)
 
 
+ALIASES_ENV = "MYNAH_LLM_MODEL_ALIASES"
+
+
+def parse_aliases(value: str | None) -> list[str]:
+    """Repo ids from the comma-separated env value, in order, no blanks or
+    repeats. `default_model` is the server's own name for its model."""
+    out: list[str] = []
+    for name in (value or "").split(","):
+        name = name.strip()
+        if name and name != "default_model" and name not in out:
+            out.append(name)
+    return out
+
+
+def install_model_aliases(aliases: list[str]) -> bool:
+    """Make `mlx_lm server` serve requests that name any of `aliases` with the
+    model it was started with. Uses the server's own name map (it already maps
+    "default_model" to the --model argument); returns False, changing nothing,
+    when this mlx-lm has no such map (requests then behave as upstream does)."""
+    if not aliases:
+        return False
+    try:
+        from mlx_lm import server
+        provider = server.ModelProvider
+        original = provider.__init__
+    except Exception:  # noqa: BLE001 - never stop the engine over a nicety
+        return False
+
+    def __init__(self, cli_args, *args, **kwargs):
+        original(self, cli_args, *args, **kwargs)
+        model_map = getattr(self, "_model_map", None)
+        started_with = getattr(cli_args, "model", None)
+        if isinstance(model_map, dict) and started_with:
+            for name in aliases:
+                model_map.setdefault(name, started_with)
+
+    provider.__init__ = __init__
+    return True
+
+
 def main() -> None:
     threading.Thread(target=_watch_parent, daemon=True).start()
+    install_model_aliases(parse_aliases(os.environ.get(ALIASES_ENV)))
     # Re-enter mlx_lm's own CLI exactly as `python -m mlx_lm server <args>`
     # would — upstream stays untouched, only the process wrapper is ours.
     sys.argv = ["mlx_lm", "server", *sys.argv[1:]]

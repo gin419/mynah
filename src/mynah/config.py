@@ -291,9 +291,13 @@ def render_default(api_key: str) -> str:
     # WHOLE HF cache, so once other (ASR) models are cached the first entry is an
     # ASR model and Enhance silently sends the wrong model → falls back to raw
     # (fillers survive). Pinning avoids that.
+    # The name pinned is the UPSTREAM repo (TASK-214), the one every config
+    # written so far holds: the engine answers to it whichever build it runs
+    # (Mynah's text-only repack or the upstream checkpoint; `_llm_serve`
+    # aliases), so the pin never has to follow the weights.
     from .models import registry
     try:
-        enhance_repo = registry.get("qwen3.5-4b").hf_repo
+        enhance_repo = registry.get("qwen3.5-4b").upstream_repo
     except Exception:  # noqa: BLE001
         enhance_repo = ""
     return f'''# Mynah configuration  (chmod 600 — contains your API key)

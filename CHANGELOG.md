@@ -5,6 +5,20 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Changed
+- Enhance (`qwen3.5-4b`) now runs on Mynah's text-only repack of
+  `lmstudio-community/Qwen3.5-4B-MLX-4bit` (`mynah-ai/Qwen3.5-4B-MLX-4bit-text`,
+  mirror key `qwen3.5-4b-text`), built by `scripts/repack_enhance.py`: the
+  vision tower Enhance never used is left out and every other tensor is copied
+  byte for byte, so the model is 2.39 GB on disk instead of 3.06 GB (a 2.15 GB
+  download instead of 2.68 GB) with the same text output (42 fixed prompts,
+  greedy, byte-identical; `scripts/enhance_parity.py`). Same design as
+  Accurate's 8-bit build: served only from Mynah's mirror, tested once on this
+  Mac (it must repeat a sentence) before the upstream copy is deleted, and the
+  upstream checkpoint keeps serving or is fetched whenever the repack cannot be
+  had. The Enhance engine now answers to every name of its model, so a
+  config.toml pinned to the upstream name keeps working on either build.
+
 ## [0.4.0] - 2026-11-16
 
 Accurate on Mynah's own 8-bit build (TASK-210) and faster fp16 decoding (TASK-212).

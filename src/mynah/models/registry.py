@@ -91,6 +91,22 @@ QWEN_17B_8BIT_MOD = ("Quantized by Mynah: every Linear and Embedding weight conv
                      "from the token embedding at load). Config, tokenizer and "
                      "processor files unchanged. Built from revision "
                      f"{QWEN_17B_REVISION[:7]} with scripts/quantize_asr.py.")
+# Mynah's text-only repack of the Enhance model (TASK-214): built by
+# scripts/repack_enhance.py from QWEN35_SOURCE at QWEN35_REVISION. The upstream
+# checkpoint carries a vision tower (0.67 GB) that Enhance never uses: it only
+# ever sends text, and the mlx-lm loader drops those tensors at load anyway.
+# Served from the mirror only, like the 8-bit Accurate build; when the mirror
+# cannot serve it, downloads fall back to the upstream checkpoint.
+QWEN35_SOURCE = "lmstudio-community/Qwen3.5-4B-MLX-4bit"
+QWEN35_REVISION = "c43ee1d65576a5d98de1e8405cac93c371a655c1"
+QWEN35_TEXT_REPO = "mynah-ai/Qwen3.5-4B-MLX-4bit-text"
+QWEN35_TEXT_MOD = ("Repacked by Mynah as text-only: the vision tower tensors "
+                   "(vision_tower.*) and their configuration (vision_config and "
+                   "the image/video processor files) were removed. Every "
+                   "language-model tensor is copied byte for byte and the "
+                   "tokenizer and chat template are unchanged, so text output "
+                   "is the same. Built from revision "
+                   f"{QWEN35_REVISION[:7]} with scripts/repack_enhance.py.")
 FIRERED_MLX_CREDIT = ("FireRedASR2 · Xiaohongshu FireRedTeam (MLX conversion by mlx-community; "
                       "runtime mlx-audio, MIT)")
 
@@ -191,18 +207,31 @@ REGISTRY: list[ModelSpec] = [
         id="qwen3.5-4b",
         display_name="Qwen3.5 4B (Enhance)",
         engine="mlxlm",
-        hf_repo="lmstudio-community/Qwen3.5-4B-MLX-4bit",
+        hf_repo=QWEN35_TEXT_REPO,
         role="enhance",
-        # Mirror tarball is ~2.68 GB (4-bit weights barely compress). The old
-        # 2.4 GB estimate was BELOW the real download, so the app's byte-poll hit
-        # 100% ~280 MB early, then backslid when a mid-stream failure wiped the
-        # cache — the exact 07-19 first-run wizard symptom. Keep approx ≥ reality.
-        approx_bytes=int(2.8 * GB),
+        # Measured 2026-11-19: the text-only snapshot is 2,393,983,520 bytes
+        # (one 2,367,238,920-byte model.safetensors + tokenizer/config/licence)
+        # and its mirror tarball smaller still. Keep >= real so the app's byte
+        # poll never reads 100% early (the 07-19 first-run wizard symptom, when
+        # an estimate below the real download backslid on a mid-stream failure).
+        approx_bytes=int(2.4 * GB),
         quant="4bit",
         notes="Enhance LLM — polishes transcripts (de-filler / bullets / tone) "
-              "via a supervised mlx_lm.server, replacing the LM Studio dependency.",
+              "via a supervised mlx_lm.server, replacing the LM Studio dependency. "
+              "Mynah's text-only repack: the unused vision tower is left out "
+              "(3.06 GB -> 2.39 GB on disk), text output unchanged.",
         license=APACHE2, license_url=APACHE2_URL,
-        attribution=f"{QWEN_CREDIT} · 4-bit quant by lmstudio-community",
+        attribution=(f"{QWEN_CREDIT} · 4-bit quant by lmstudio-community · "
+                     "text-only repack by Mynah"),
+        source_repo=QWEN35_SOURCE,
+        modification=QWEN35_TEXT_MOD,
+        mirror_only=True,
+        mirror_key="qwen3.5-4b-text",
+        # The full image-text checkpoint every install before TASK-214
+        # downloaded (HF repo 3,061,139,393 bytes; its mirror tarball about
+        # 2.68 GB). Still served by the mirror under the old key for backends
+        # already shipped, and what a download falls back to.
+        legacy_repos=(LegacyRepo(QWEN35_SOURCE, int(3.1 * GB), "4bit"),),
     ),
     ModelSpec(
         id="pyannote-diarization",
