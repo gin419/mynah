@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mynah"
-version = "0.4.0"
+version = "0.4.1"
 description = "Local, privacy-first voice backend for Apple Silicon: dual Qwen3-ASR engines (dictation + meetings), model management, swappable cleanup LLM, and diarized meeting transcription."
 readme = "README.md"
 requires-python = ">=3.11,<3.14"   # exclude 3.14 until MLX/pyannote wheels land
