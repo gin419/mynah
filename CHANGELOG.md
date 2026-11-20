@@ -5,6 +5,13 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-21
+
+Enhance downloads a text-only build of its model, about 0.5 GB smaller to
+download and 0.66 GB smaller on disk (TASK-214). The only other change since
+0.4.0 is internal: CI gained a manual GitHub-hosted fallback for when the Oxford
+runner is offline (no effect on the shipped backend).
+
 ### Changed
 - Enhance (`qwen3.5-4b`) now runs on Mynah's text-only repack of
   `lmstudio-community/Qwen3.5-4B-MLX-4bit` (`mynah-ai/Qwen3.5-4B-MLX-4bit-text`,
