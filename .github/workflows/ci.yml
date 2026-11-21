@@ -5,8 +5,8 @@ name: CI
 # "pytest was green on someone's laptop" — including two that were merged into
 # main without a single automated run.
 #
-# Runs on Oxford (Mac mini, self-hosted runner oxford-mynah, label "oxford"),
-# not on GitHub-hosted macos-15: this repo is private and macOS minutes bill at
+# Runs on whichever of Gin's two Macs is free (self-hosted runners oxford-mynah
+# and sheffield-mynah, shared label "any-mac"), not on GitHub-hosted macos-15: this repo is private and macOS minutes bill at
 # 10x. Every branch push is tested (feature branches included — main only moves
 # by Gin merging, and that merge should already have a green run behind it);
 # main is still tested after the merge, plus every PR and manual dispatch.
@@ -14,19 +14,19 @@ on:
   push:
     branches-ignore: [gh-pages]
   pull_request:
-  # MANUAL fallback for when Oxford is offline and a run has sat queued: re-run
-  # the same branch on a GitHub-hosted Mac (docs/TESTING.md has the procedure):
-  #   gh workflow run ci.yml --ref <branch> -f runner=github
-  # Nothing switches over by itself — every push, PR and plain dispatch still
-  # goes to Oxford. Hosted macOS minutes bill at 10x against the private-repo
-  # free quota, so this is an escape hatch, not a second runner.
+  # MANUAL choice of where to run (docs/TESTING.md has the procedure):
+  #   gh workflow run ci.yml --ref <branch> -f runner=sheffield|oxford|github
+  # Nothing switches over by itself — every push, PR and plain dispatch goes to
+  # "any" (whichever self-hosted Mac is free). Hosted macOS minutes bill at 10x
+  # against the private-repo free quota, so github is an escape hatch, not a
+  # third runner.
   workflow_dispatch:
     inputs:
       runner:
-        description: "Where to run: oxford (self-hosted, default) or github (GitHub-hosted macos-26, spends Actions minutes; only while Oxford is offline)"
+        description: "Where to run. any = whichever of Sheffield/Oxford is free (default; also used for push and pull_request). sheffield / oxford = force that Mac. github = GitHub-hosted macos-26 (spends Actions minutes)."
         type: choice
-        options: [oxford, github]
-        default: oxford
+        options: [any, sheffield, oxford, github]
+        default: any
 
 permissions:
   contents: read
@@ -50,14 +50,14 @@ jobs:
     # Measured on a reduced Linux-style install (pytest + httpx + hf_hub +
     # starlette + fastapi, no MLX): 7 failures, all of them false. A green
     # ubuntu job would have to skip exactly the checks worth having.
-    # Oxford is an arm64 Mac, matching the only platform this ships on.
+    # Oxford and Sheffield are arm64 Macs, matching the only platform this ships on.
     #
-    # The one exception is a MANUAL dispatch with runner=github (see `on:`):
-    # then macos-26, GitHub's arm64 Mac image — the cheapest hosted runner that
-    # can install this dependency set at all (Linux and Intel cannot, see
-    # above). The event check matters: on push / PR `inputs` is empty, so the
-    # expression falls through to Oxford's labels.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner == 'github' && 'macos-26' || fromJSON('["self-hosted","oxford"]') }}
+    # A MANUAL dispatch can pick the machine (see `on:`): sheffield / oxford
+    # force that Mac; github is macos-26, GitHub's arm64 Mac image — the
+    # cheapest hosted runner that can install this dependency set at all (Linux
+    # and Intel cannot, see above). The event check matters: on push / PR
+    # `inputs` is empty, so the expression falls through to any-mac.
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner == 'github' && 'macos-26' || github.event_name == 'workflow_dispatch' && inputs.runner == 'sheffield' && fromJSON('["self-hosted","sheffield"]') || github.event_name == 'workflow_dispatch' && inputs.runner == 'oxford' && fromJSON('["self-hosted","oxford"]') || fromJSON('["self-hosted","any-mac"]') }}
     timeout-minutes: 30
     steps:
       # Isolate git from Gin's ~/.gitconfig (core.hooksPath -> ~/.git-hooks etc.)
