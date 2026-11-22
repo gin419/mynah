@@ -32,8 +32,9 @@ mynah doctor                 # preflight checks
 cd ~/Repo/mynah && .venv/bin/python -m pytest -q   # 10 tests (no model weights needed)
 ```
 
-CI (`.github/workflows/ci.yml`) runs on Oxford only. If a CI run has been queued >30 minutes because
-Oxford is offline, re-dispatch on GitHub-hosted: `gh workflow run ci.yml --ref <branch> -f runner=github`;
+CI (`.github/workflows/ci.yml`) runs on Sheffield only, and only on push to main plus manual dispatch
+(branch pushes and PRs do not trigger it). If a CI run has been queued >30 minutes because
+Sheffield is offline, re-dispatch on GitHub-hosted: `gh workflow run ci.yml --ref <branch> -f runner=github`;
 this spends free Actions minutes (macOS, 10x), so only as a fallback; report that the green came from the
 hosted runner. Details: `docs/TESTING.md`.
 

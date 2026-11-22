@@ -13,14 +13,15 @@ comments in `.github/workflows/ci.yml`).
 
 ## CI (BE-R1-000 / BE-R1-001)
 
-GitHub Actions: `.github/workflows/ci.yml` runs pytest on Oxford (Mac mini,
-self-hosted runner `oxford-mynah`, label `oxford`) with the same extras the
+GitHub Actions: `.github/workflows/ci.yml` runs pytest on Sheffield (self-hosted
+runner `sheffield-mynah`, label `sheffield`) with the same extras the
 shipped `.pkg` installs (`--frozen --extra diarize --extra fire --extra dev`).
-Every push, PR and plain dispatch runs there.
+It runs on push to `main` (safety net) and on manual dispatch (the pre-merge
+gate); branch pushes and PRs do not trigger it.
 
-### When Oxford is offline (manual fallback)
+### When Sheffield is offline (manual fallback)
 
-If a CI run has been queued >30 minutes because Oxford is offline, re-dispatch
+If a CI run has been queued >30 minutes because Sheffield is offline, re-dispatch
 on GitHub-hosted:
 
 ```bash
@@ -32,7 +33,7 @@ Actions minutes — macOS bills at 10x against the private-repo quota of
 2,000 min/month, so one run costs roughly 20–100 of them depending on the
 dependency cache — so use it only as a fallback, never by default. The
 dispatch shares the branch's concurrency group, so it cancels the stuck queued
-Oxford run. When you report the result, say that the green came from the
+Sheffield run. When you report the result, say that the green came from the
 hosted runner. Nothing switches over automatically.
 
 ## R3 smoke (optional)

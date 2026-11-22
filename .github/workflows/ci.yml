@@ -5,28 +5,25 @@ name: CI
 # "pytest was green on someone's laptop" — including two that were merged into
 # main without a single automated run.
 #
-# Runs on whichever of Gin's two Macs is free (self-hosted runners oxford-mynah
-# and sheffield-mynah, shared label "any-mac"), not on GitHub-hosted macos-15: this repo is private and macOS minutes bill at
-# 10x. Every branch push is tested (feature branches included — main only moves
-# by Gin merging, and that merge should already have a green run behind it);
-# main is still tested after the merge, plus every PR and manual dispatch.
+# Runs on Sheffield (self-hosted runner sheffield-mynah, label "sheffield"), not
+# on GitHub-hosted macos-15: this repo is private and macOS minutes bill at 10x.
+# Oxford runs no repo CI anymore (Gin, 2026-11-22).
+# Pushing a branch triggers NO CI. CI runs (a) before merge, by manual dispatch
+# on the exact branch commit (`ship <branch>` does this), and (b) on push to
+# main as a safety net (docs-only pushes skipped). No pull_request trigger.
 on:
   push:
-    branches-ignore: [gh-pages]
-  pull_request:
-  # MANUAL choice of where to run (docs/TESTING.md has the procedure):
-  #   gh workflow run ci.yml --ref <branch> -f runner=sheffield|oxford|github
-  # Nothing switches over by itself — every push, PR and plain dispatch goes to
-  # "any" (whichever self-hosted Mac is free). Hosted macOS minutes bill at 10x
-  # against the private-repo free quota, so github is an escape hatch, not a
-  # third runner.
+    branches: [main]
+    paths-ignore: ['**/*.md']
+  # MANUAL: gh workflow run ci.yml --ref <branch> [-f runner=github]
+  # github = GitHub-hosted macos-26 escape hatch (spends Actions minutes, 10x).
   workflow_dispatch:
     inputs:
       runner:
-        description: "Where to run. any = whichever of Sheffield/Oxford is free (default; also used for push and pull_request). sheffield / oxford = force that Mac. github = GitHub-hosted macos-26 (spends Actions minutes)."
+        description: "Where to run. sheffield = the Sheffield Mac (default). github = GitHub-hosted macos-26 (spends Actions minutes)."
         type: choice
-        options: [any, sheffield, oxford, github]
-        default: any
+        options: [sheffield, github]
+        default: sheffield
 
 permissions:
   contents: read
@@ -50,14 +47,13 @@ jobs:
     # Measured on a reduced Linux-style install (pytest + httpx + hf_hub +
     # starlette + fastapi, no MLX): 7 failures, all of them false. A green
     # ubuntu job would have to skip exactly the checks worth having.
-    # Oxford and Sheffield are arm64 Macs, matching the only platform this ships on.
+    # Sheffield is an arm64 Mac, matching the only platform this ships on.
     #
-    # A MANUAL dispatch can pick the machine (see `on:`): sheffield / oxford
-    # force that Mac; github is macos-26, GitHub's arm64 Mac image — the
-    # cheapest hosted runner that can install this dependency set at all (Linux
-    # and Intel cannot, see above). The event check matters: on push / PR
-    # `inputs` is empty, so the expression falls through to any-mac.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner == 'github' && 'macos-26' || github.event_name == 'workflow_dispatch' && inputs.runner == 'sheffield' && fromJSON('["self-hosted","sheffield"]') || github.event_name == 'workflow_dispatch' && inputs.runner == 'oxford' && fromJSON('["self-hosted","oxford"]') || fromJSON('["self-hosted","any-mac"]') }}
+    # A MANUAL dispatch can pick github = macos-26, GitHub's arm64 Mac image —
+    # the cheapest hosted runner that can install this dependency set at all
+    # (Linux and Intel cannot, see above). The event check matters: on push
+    # `inputs` is empty, so the expression falls through to Sheffield.
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner == 'github' && 'macos-26' || fromJSON('["self-hosted","sheffield"]') }}
     timeout-minutes: 30
     steps:
       # Isolate git from Gin's ~/.gitconfig (core.hooksPath -> ~/.git-hooks etc.)
@@ -73,7 +69,7 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      # No astral-sh/setup-uv on Oxford: it has uv installed, and its local uv
+      # No astral-sh/setup-uv on Sheffield: it has uv installed, and its local uv
       # cache persists between runs, which does the job the GitHub Actions cache
       # (cache-dependency-glob: uv.lock) did on ephemeral hosted runners —
       # without round-tripping a multi-GB torch + mlx + pyannote cache through
@@ -81,7 +77,7 @@ jobs:
       #
       # The hosted fallback (runner=github) is such an ephemeral runner with no
       # uv, so there — and only there — it is installed, with the lock-keyed
-      # cache, exactly as this job did before it moved to Oxford.
+      # cache, exactly as this job did on hosted runners.
       - name: Install uv (GitHub-hosted fallback only)
         if: runner.environment == 'github-hosted'
         uses: astral-sh/setup-uv@v7
