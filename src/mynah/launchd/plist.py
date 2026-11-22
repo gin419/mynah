@@ -16,6 +16,15 @@ from .. import PROJECT, paths
 
 _HOMEBREW_BIN = "/opt/homebrew/bin"
 
+# The Mynah app's bundle id. Login Items (System Settings › General › Login
+# Items › Allow in the Background) otherwise names the agent after its
+# executable — "python3" — with the signing certificate's personal name as the
+# developer (TASK-254). AssociatedBundleIdentifiers (macOS 13+) tells Background
+# Task Management the agent belongs to the app, so it is listed under "Mynah"
+# with the app icon. macOS only honours it when the app and the agent's program
+# are signed by the same Team ID (both ship under the Mynah Developer ID).
+APP_BUNDLE_ID = f"ai.{PROJECT}.app"
+
 
 def label() -> str:
     return f"ai.{PROJECT}.supervisor"
@@ -52,6 +61,7 @@ def render() -> bytes:
 
     d = {
         "Label": label(),
+        "AssociatedBundleIdentifiers": [APP_BUNDLE_ID],
         "ProgramArguments": [py, "-m", f"{PROJECT}.cli", "_supervise"],
         "WorkingDirectory": str(paths.home()),
         "EnvironmentVariables": {
