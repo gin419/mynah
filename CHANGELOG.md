@@ -10,9 +10,13 @@ All notable changes to Mynah are documented here. Format loosely follows
   Background) listed Mynah's background service as "python3", with the signing
   certificate's personal name as its developer. The LaunchAgent now carries
   `AssociatedBundleIdentifiers = [ai.mynah.app]`, so macOS lists it under
-  Mynah with the app's icon (TASK-254). Existing installs pick it up on the
-  backend update itself: the app re-runs `mynah install-launchd` after every
-  backend update, which rewrites the plist and reloads the service.
+  Mynah with the app's icon (TASK-254). macOS files an agent under its app
+  only when it first records it, so on existing installs the backend update's
+  `mynah install-launchd` (the app runs it after every backend update) also
+  re-registers the agent once: it moves the plist out of LaunchAgents for
+  90 s, until macOS forgets the old record, then puts it back. The service
+  keeps running throughout; Login Items briefly shows no Mynah entry, then
+  shows it under Mynah.
 
 ## [0.4.1] - 2026-11-21
 

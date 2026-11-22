@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .. import PROJECT, paths
@@ -25,6 +27,11 @@ _HOMEBREW_BIN = "/opt/homebrew/bin"
 # are signed by the same Team ID (both ship under the Mynah Developer ID).
 APP_BUNDLE_ID = f"ai.{PROJECT}.app"
 
+# How long the plist stays out of ~/Library/LaunchAgents while Background Task
+# Management forgets the agent's old record (see btm_refile). Measured on
+# macOS 27.2: BTM drops a removed agent 61-63 s after its plist goes.
+BTM_FORGET_SECONDS = 90
+
 
 def label() -> str:
     return f"ai.{PROJECT}.supervisor"
@@ -34,8 +41,48 @@ def plist_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{label()}.plist"
 
 
+def _stash_path() -> Path:
+    """Where btm_refile parks the plist: outside LaunchAgents, so BTM sees it
+    gone; under our run dir, so uninstall and factory reset sweep it too."""
+    return paths.run_dir() / f"{label()}.plist.btm-refile"
+
+
 def is_installed() -> bool:
-    return plist_path().exists()
+    # The stash counts: during a refile the agent is installed and running,
+    # only its file is parked for a minute and a half.
+    return plist_path().exists() or _stash_path().exists()
+
+
+def _restore_stash() -> bool:
+    """Put a parked plist back (refile done, or interrupted). False if none."""
+    s, p = _stash_path(), plist_path()
+    if not s.exists():
+        return False
+    if p.exists():  # a newer install wrote the real one meanwhile; it wins
+        s.unlink(missing_ok=True)
+        return False
+    p.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(s), str(p))
+    return True
+
+
+def needs_btm_refile() -> bool:
+    """True when the agent on disk predates the app association (TASK-254).
+
+    BTM files a legacy agent under its app (AssociatedBundleIdentifiers) only
+    when it FIRST records the agent; rewriting the plist of an agent it already
+    knows bumps the record's generation but keeps it filed under the
+    certificate's personal name. So an install written before the association
+    needs its record dropped and re-made once (btm_refile).
+    """
+    for f in (plist_path(), _stash_path()):
+        if f.exists():
+            try:
+                d = plistlib.loads(f.read_bytes())
+            except Exception:  # noqa: BLE001 — unreadable: rewritten anyway
+                return False
+            return d.get("AssociatedBundleIdentifiers") != [APP_BUNDLE_ID]
+    return False
 
 
 def _domain_target() -> str:
@@ -89,6 +136,8 @@ def render() -> bytes:
 
 def install() -> Path:
     paths.ensure_dirs()
+    refile = needs_btm_refile()  # read the OLD plist before overwriting it
+    _stash_path().unlink(missing_ok=True)  # writing a fresh one; a parked copy is stale
     p = plist_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(render())
@@ -100,11 +149,44 @@ def install() -> Path:
     # a single bootstrap fails transiently (error 5) — leaving the plist on
     # disk but nothing loaded, so RunAtLoad never fires. See bootstrap().
     bootstrap()
+    if refile:
+        start_btm_refile()
     return p
+
+
+def start_btm_refile() -> None:
+    """Run btm_refile in a detached process: install-launchd (the app's step
+    after every backend update) returns at once, and quitting the app does not
+    cut the refile short."""
+    subprocess.Popen(
+        [sys.executable, "-m", f"{PROJECT}.cli", "_btm-refile"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True, cwd=str(paths.home()),
+    )
+
+
+def btm_refile(wait: float = BTM_FORGET_SECONDS) -> bool:
+    """Make BTM re-record the agent so Login Items lists it under Mynah.
+
+    Parks the plist outside LaunchAgents until BTM has forgotten the old record,
+    then puts it back; BTM records it afresh, filed under the app. The job stays
+    loaded in launchd throughout, so the running supervisor is never touched.
+    Anything that needs the file meanwhile restores it first (bootstrap,
+    install, uninstall); a logout inside the window is healed by the next
+    `mynah up` / install-launchd. True if the plist was parked and restored.
+    """
+    p, s = plist_path(), _stash_path()
+    if not p.exists():
+        return False
+    s.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(p), str(s))
+    time.sleep(wait)
+    return _restore_stash()
 
 
 def uninstall() -> None:
     subprocess.run(["launchctl", "bootout", _domain_target()], capture_output=True, text=True)
+    _stash_path().unlink(missing_ok=True)  # cancels a refile in flight
     p = plist_path()
     if p.exists():
         p.unlink()
@@ -130,7 +212,7 @@ def bootstrap() -> subprocess.CompletedProcess:
     fails transiently ("Bootstrap failed: 5: Input/output error") until the
     drain completes — `mynah restart` hits this window every time.
     """
-    import time
+    _restore_stash()  # a refile in flight (or cut short) parked the plist
     deadline = time.monotonic() + 30
     while True:
         res = subprocess.run(

@@ -1434,6 +1434,12 @@ def cmd_install_launchd(args) -> int:
     return 0
 
 
+def cmd_btm_refile(args) -> int:
+    # Spawned detached by install-launchd (TASK-254); see launchd.plist.btm_refile.
+    launchd.plist.btm_refile()
+    return 0
+
+
 def cmd_uninstall_launchd(args) -> int:
     launchd.uninstall()
     print("launchd agent unloaded + removed.")
@@ -1673,6 +1679,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("_supervise", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_supervise)
+    s = sub.add_parser("_btm-refile", help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_btm_refile)
 
     return p
 
