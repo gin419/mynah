@@ -5,6 +5,12 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-11-22
+
+Login Items now lists Mynah's background service under Mynah instead of
+"python3" (TASK-254). The only other change since 0.4.1 is internal: CI runs
+on Sheffield and no longer on branch pushes (no effect on the shipped backend).
+
 ### Fixed
 - Login Items (System Settings › General › Login Items › Allow in the
   Background) listed Mynah's background service as "python3", with the signing
