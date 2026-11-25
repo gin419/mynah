@@ -5,6 +5,18 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Security
+- The API key no longer appears on the speech engines' command lines, where
+  every account on the Mac could read it with `ps` (and where diagnostic
+  bundles, crash reports and monitoring tools picked it up). The background
+  service now hands it to each engine in the `MYNAH_API_KEY` environment
+  variable, which macOS shows only to your own account (TASK-256). The key
+  itself does not change: VoiceInk and MacWhisper keep working with no new
+  paste, and the change takes effect when the update restarts the service.
+  `mynah config repair` still recovers the running key from the engines.
+  Engines keep accepting the old `--api-key` flag for a release or two, for
+  hand-started engines and a service from an older backend.
+
 ## [0.4.2] - 2026-11-22
 
 Login Items now lists Mynah's background service under Mynah instead of

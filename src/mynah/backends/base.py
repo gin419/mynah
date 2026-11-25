@@ -16,7 +16,7 @@ from typing import Protocol, Sequence, runtime_checkable
 class ServeSpec:
     model_repo: str  # HF repo id passed to the engine's --model
     port: int
-    api_key: str
+    api_key: str  # handed to the child in $MYNAH_API_KEY, never argv (TASK-256)
     role: str
     dtype: str = "float16"
     host: str = "127.0.0.1"

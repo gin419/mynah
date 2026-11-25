@@ -27,6 +27,8 @@ from contextlib import asynccontextmanager
 from importlib import resources
 from pathlib import Path
 
+from . import engine_key
+
 
 def _watch_parent() -> None:
     """Exit if orphaned (supervisor died) so we don't hold the port as a zombie.
@@ -165,7 +167,8 @@ def _build_app(config):
 
 
 _NO_KEY_ERROR = (
-    "refusing to start without an --api-key.\n"
+    "refusing to start without an API key ($MYNAH_API_KEY, or the deprecated\n"
+    "--api-key).\n"
     "An engine with an empty key set does not mean 'auth disabled' — it rejects\n"
     "EVERY request (401 without a header, 403 with any key) while still binding\n"
     "its port and answering health checks, so its supervisor sees a 'started'\n"
@@ -179,6 +182,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mynah._engine_serve")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    # Deprecated (TASK-256): the supervisor passes the key in $MYNAH_API_KEY,
+    # because argv is world-readable. Still honoured for older supervisors and
+    # hand runs; see mynah.engine_key.
     parser.add_argument("--api-key", dest="api_key", default="")
     parser.add_argument("--model", default="Qwen/Qwen3-ASR-0.6B")
     parser.add_argument("--dtype", default="float16")
@@ -192,12 +198,12 @@ def main(argv: list[str] | None = None) -> int:
     # nobody) AND we never called it: main() builds a ServerConfig and hands it
     # straight to uvicorn.run, bypassing upstream's run_server entirely. Check
     # here, before the heavy MLX imports, so the failure is instant and loud.
-    if not args.api_key.strip():
-        raise SystemExit(f"mynah._engine_serve: {_NO_KEY_ERROR}")
     # Stored trimmed, like _fire_serve and diarize_serve (TASK-192). The
     # supervisor already passes config.load()'s trimmed key; this covers a
-    # hand-run engine, whose argv never went through config.load().
-    api_key = args.api_key.strip()
+    # hand-run engine, whose key never went through config.load().
+    api_key = engine_key.resolve(args.api_key)
+    if not api_key:
+        raise SystemExit(f"mynah._engine_serve: {_NO_KEY_ERROR}")
 
     from mlx_qwen3_asr.server import ServerConfig
     import uvicorn

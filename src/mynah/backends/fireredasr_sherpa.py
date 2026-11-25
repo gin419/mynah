@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 
+from .. import engine_key
 from . import openai_asr
 from .base import Health, ServeSpec, Transcript
 
@@ -26,13 +27,14 @@ class FireRedSherpaBackend:
             sys.executable, "-m", ENGINE_MODULE,
             "--host", spec.host,
             "--port", str(spec.port),
-            "--api-key", spec.api_key,
             "--model", spec.model_repo,
             *spec.extra_args,
         ]
         # Serving never downloads (HF_HUB_OFFLINE): weights were fetched by
-        # `mynah models download`. spec.env carries the HF_HOME pin.
-        env = {**os.environ, "HF_HUB_OFFLINE": "1", **spec.env}
+        # `mynah models download`. spec.env carries the HF_HOME pin. The key
+        # goes in the environment, never argv (TASK-256, mynah.engine_key).
+        env = engine_key.child_env({**os.environ, "HF_HUB_OFFLINE": "1", **spec.env},
+                                   spec.api_key)
         return subprocess.Popen(cmd, stdout=stdout, stderr=stderr, env=env,
                                 start_new_session=True)
 

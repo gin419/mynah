@@ -19,6 +19,14 @@ def fire_key() -> str:
 
 
 @pytest.fixture(autouse=True)
+def _no_inherited_engine_key(monkeypatch):
+    """Engines read their key from $MYNAH_API_KEY (TASK-256). A value left in
+    the shell that runs pytest would hand a key to every engine main() a test
+    expects to refuse, so no test inherits one; tests that need it set it."""
+    monkeypatch.delenv("MYNAH_API_KEY", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _smoke_test_passes(request, monkeypatch):
     """No test has real weights, so the smoke test a Mynah-built model must
     pass before it replaces earlier weights (TASK-210 F1, models/smoke.py)

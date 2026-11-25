@@ -7,7 +7,10 @@ uses. These tests pin the key's sources (running supervisor → broken file's te
 → freshly minted), the aside file, and that the JSON never carries the key.
 
 Only fake keys and temp homes here; the "supervisor" is this test process and
-its "engines" are sleeping Python children with an engine-shaped argv.
+its "engines" are sleeping Python children with an engine-shaped argv. Since
+TASK-256 the supervisor hands each engine the key in $MYNAH_API_KEY, never in
+argv, so the children carry it there by default; `via="argv"` spawns one the
+way a supervisor before 0.4.3 did (`--api-key`), which a repair still reads.
 """
 from __future__ import annotations
 
@@ -60,12 +63,15 @@ def spawn_engine(tmp_home):
     procs: list[subprocess.Popen] = []
 
     def _spawn(module: str = "mynah._engine_serve", key: str | None = SUP_KEY,
-               home: str | None = None) -> int:
+               home: str | None = None, via: str = "env") -> int:
         argv = [sys.executable, "-c", "import time; time.sleep(60)", "-m", module,
                 "--host", "127.0.0.1", "--port", "8765"]
-        if key is not None:
-            argv += ["--api-key", key]
         env = {**os.environ, "MYNAH_HOME": home or str(tmp_home)}
+        env.pop("MYNAH_API_KEY", None)
+        if key is not None and via == "argv":
+            argv += ["--api-key", key]
+        elif key is not None:
+            env["MYNAH_API_KEY"] = key
         p = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         procs.append(p)
         return p.pid
@@ -328,10 +334,15 @@ def test_a_replace_that_does_not_read_back_keeps_and_reports_the_aside(tmp_home,
 
 
 # ------------------------------------------------------------------- supervisor source guards
-def _args(key: str, home: str | None, module: str = "mynah._engine_serve"):
+def _args(key: str, home: str | None, module: str = "mynah._engine_serve", via: str = "env"):
     def args_of(pid):
         env = {} if home is None else {"MYNAH_HOME": home}
-        return (["python", "-m", module, "--api-key", key], env)
+        argv = ["python", "-m", module]
+        if via == "argv":
+            argv += ["--api-key", key]
+        else:
+            env["MYNAH_API_KEY"] = key
+        return (argv, env)
     return args_of
 
 
@@ -405,10 +416,85 @@ def test_real_child_argv_is_read_exactly(tmp_home, spawn_engine):
     """The in-process reader keeps a key with a space intact (ps would split it)."""
     from mynah import config_repair
 
-    pid = spawn_engine(key="sk spaced key")
+    pid = spawn_engine(key="sk spaced key", via="argv")
     _wait_argv(pid)
     _write_supervisor([pid])
     assert config_repair.key_from_supervisor() == "sk spaced key"
+
+
+# ------------------------------------------------------------------- TASK-256 transport
+def test_real_child_env_key_is_read_exactly(tmp_home, spawn_engine):
+    """AC#3: the key now lives in the engine's environment; read it back intact."""
+    from mynah import config_repair
+
+    pid = spawn_engine(key="sk spaced env key")
+    _wait_argv(pid)
+    assert "sk spaced env key" not in " ".join(config_repair.proc_args(pid)[0])
+    _write_supervisor([pid])
+    assert config_repair.key_from_supervisor() == "sk spaced env key"
+
+
+def test_repair_recovers_the_key_of_an_engine_from_an_older_supervisor(
+        tmp_home, spawn_engine, capsys):
+    """Across an update the running engines may still be the old generation's,
+    started with `--api-key`: a repair in that window still keeps the key."""
+    from mynah import config
+
+    _write_config(_broken())
+    engine = spawn_engine(via="argv")
+    _wait_argv(engine)
+    _write_supervisor([engine])
+
+    rc, res, out = _run_json(capsys)
+    assert rc == 0 and res["source"] == "supervisor" and res["key_kept"] is True
+    assert config.load().server.api_key == SUP_KEY
+    assert SUP_KEY not in out
+
+
+def test_old_and_new_generation_engines_with_the_same_key_agree(tmp_home, spawn_engine):
+    from mynah import config_repair
+
+    old = spawn_engine(via="argv")
+    new = spawn_engine()
+    _wait_argv(old)
+    _wait_argv(new)
+    _write_supervisor([old, new])
+    assert config_repair.key_from_supervisor() == SUP_KEY
+
+
+def test_argv_key_wins_over_env_key_as_it_does_in_the_engine(tmp_home):
+    """mynah.engine_key.resolve: an explicit --api-key beats $MYNAH_API_KEY."""
+    from mynah import config_repair
+
+    _write_supervisor([os.getpid()])
+    me = os.getpid()
+
+    def both(pid):
+        return (["python", "-m", "mynah._engine_serve", "--api-key", "sk-mynah-test-flag"],
+                {"MYNAH_HOME": str(tmp_home), "MYNAH_API_KEY": "sk-mynah-test-env"})
+
+    assert config_repair.key_from_supervisor(args_of=both, ppid_of=lambda pid: me) \
+        == "sk-mynah-test-flag"
+
+
+@pytest.mark.parametrize("via", ["env", "argv"])
+def test_fake_reader_finds_the_key_by_either_transport(tmp_home, via):
+    from mynah import config_repair
+
+    _write_supervisor([os.getpid()])
+    me = os.getpid()
+    assert config_repair.key_from_supervisor(
+        args_of=_args(SUP_KEY, str(tmp_home), via=via), ppid_of=lambda pid: me) == SUP_KEY
+
+
+def test_an_env_key_on_a_non_engine_process_is_ignored(tmp_home):
+    from mynah import config_repair
+
+    _write_supervisor([os.getpid()])
+    me = os.getpid()
+    assert config_repair.key_from_supervisor(
+        args_of=_args(SUP_KEY, str(tmp_home), module="mynah._llm_serve"),
+        ppid_of=lambda pid: me) is None
 
 
 def test_config_repair_is_published_for_feature_detection():

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 
+from .. import engine_key
 from .base import ServeSpec
 from .fireredasr_sherpa import ENGINE_MODULE, FireRedSherpaBackend
 
@@ -22,11 +23,12 @@ class FireRedMlxBackend(FireRedSherpaBackend):
             "--runtime", "mlx",
             "--host", spec.host,
             "--port", str(spec.port),
-            "--api-key", spec.api_key,
             "--model", spec.model_repo,
             "--dtype", spec.dtype,
             *spec.extra_args,
         ]
-        env = {**os.environ, "HF_HUB_OFFLINE": "1", **spec.env}
+        # The key goes in the environment, never argv (TASK-256).
+        env = engine_key.child_env({**os.environ, "HF_HUB_OFFLINE": "1", **spec.env},
+                                   spec.api_key)
         return subprocess.Popen(cmd, stdout=stdout, stderr=stderr, env=env,
                                 start_new_session=True)
