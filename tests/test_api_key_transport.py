@@ -136,7 +136,8 @@ def test_no_spawned_argv_carries_the_key_and_every_asr_engine_gets_it_in_env(
     # The three ASR engine modules were all spawned, each with the key in env.
     for module in ("mynah._engine_serve", "mynah.diarize_serve", "mynah._fire_serve"):
         assert modules[module][engine_key.ENV_VAR] == KEY, module
-    assert "mynah._llm_serve" in modules  # the Enhance child was scanned too
+    # The Enhance LLM server too (TASK-257): scanned, and keyed through its env.
+    assert modules["mynah._llm_serve"][engine_key.ENV_VAR] == KEY
     assert any("mynah.relay" in " ".join(a) for a, _ in spawned)  # and the relay
 
 

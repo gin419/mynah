@@ -5,6 +5,7 @@ one supervised service.
 Unlike the ASR backends this serves an OpenAI-compatible /v1/chat/completions
 LLM, not transcription — so `transcribe`/`supports` are inert; the supervisor
 only calls `serve`/`health`, and the app's EnhanceService talks to it over HTTP.
+Every caller sends the [server].api_key as a Bearer token (TASK-257).
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from .. import netutil
+from .. import engine_key, netutil
 from .base import Health, ServeSpec, Transcript
 
 
@@ -33,8 +34,11 @@ class MlxLmBackend:
         # use the already-cached weights and never stall on a runtime download
         # (important behind slow proxies/VPNs).
         # spec.env carries the supervisor's pins (HF_HOME) so this child
-        # resolves the same cache the model-presence gate checked.
-        env = {**os.environ, "HF_HUB_OFFLINE": "1", **spec.env}
+        # resolves the same cache the model-presence gate checked. The key
+        # goes in the environment, never argv (TASK-256): the launcher refuses
+        # every request without it except /health (TASK-257).
+        env = engine_key.child_env({**os.environ, "HF_HUB_OFFLINE": "1", **spec.env},
+                                   spec.api_key)
         cmd = [
             sys.executable, "-m", "mynah._llm_serve",
             "--model", spec.model_repo,
@@ -53,7 +57,10 @@ class MlxLmBackend:
             # netutil.urlopen: loopback targets bypass ALL proxy sources (env
             # vars + macOS system proxy — see netutil, incident 2026-08-09);
             # a non-loopback base_url keeps stock urlopen behavior.
-            req = urllib.request.Request(base_url.rstrip("/") + "/models")
+            # The key since TASK-257: /models answers 401 without it, which
+            # Health reads as auth drift, not as a dead engine.
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            req = urllib.request.Request(base_url.rstrip("/") + "/models", headers=headers)
             with netutil.urlopen(req, timeout=timeout) as resp:
                 return Health(ok=resp.status == 200, status=resp.status)
         except urllib.error.HTTPError as exc:

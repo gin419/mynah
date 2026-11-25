@@ -19,16 +19,26 @@ from ..netutil import httpx_trust_env
 
 
 class OpenAIChatCleaner:
-    def __init__(self, cfg: CleanupCfg):
+    """`api_key` is sent as a Bearer token on every request when given. Pass it
+    only for an endpoint Mynah itself serves (cleanup.cleaner_for decides):
+    the supervised Enhance server refuses requests without it (TASK-257), and
+    the key must never travel to LM Studio or a box on the LAN."""
+
+    def __init__(self, cfg: CleanupCfg, api_key: str = ""):
         self.cfg = cfg
+        self.api_key = api_key
+
+    def _auth(self) -> dict:
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     def _headers(self) -> dict:
-        return {"Content-Type": "application/json"}
+        return {"Content-Type": "application/json", **self._auth()}
 
     def available(self) -> bool:
         url = self.cfg.endpoint.rstrip("/") + "/models"
         try:
-            r = httpx.get(url, timeout=3.0, trust_env=httpx_trust_env(url))
+            r = httpx.get(url, headers=self._auth(), timeout=3.0,
+                          trust_env=httpx_trust_env(url))
             return r.status_code == 200
         except httpx.HTTPError:
             return False
@@ -38,7 +48,8 @@ class OpenAIChatCleaner:
             return self.cfg.model
         # auto-pick the first served model if the user didn't pin one
         url = self.cfg.endpoint.rstrip("/") + "/models"
-        r = httpx.get(url, timeout=5.0, trust_env=httpx_trust_env(url))
+        r = httpx.get(url, headers=self._auth(), timeout=5.0,
+                      trust_env=httpx_trust_env(url))
         r.raise_for_status()
         data = r.json().get("data", [])
         if not data:

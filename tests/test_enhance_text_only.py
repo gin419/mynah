@@ -396,7 +396,8 @@ def test_an_alias_resolves_to_the_started_model_without_a_reload(monkeypatch):
     p.load(UP_REPO, None, "default_model")
     p.load(TEXT_REPO, None, "default_model")
     assert loads == [(TEXT_REPO, None, None)], "one load, the started model"
-    # A name that is not an alias still behaves as upstream does.
+    # Aliases alone leave other names to upstream; install_model_guard (TASK-257,
+    # test_llm_serve_auth) is what refuses them.
     p.load("someone/else", None, "default_model")
     assert loads[-1] == ("someone/else", None, None)
 

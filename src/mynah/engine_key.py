@@ -18,9 +18,8 @@ recover the running key from the engine children
 
 `--api-key` stays accepted by every engine for a release or two (an older
 supervisor still running across an update, a hand-run engine); when both are
-given, the explicit flag wins. TASK-257 (the Enhance LLM server) is meant to
-take its key the same way: `resolve()` in the child, `child_env()` in the
-backend that spawns it.
+given, the explicit flag wins. The Enhance LLM server takes its key the same
+way since TASK-257 (`_llm_serve`, spawned by backends/mlxlm.py).
 """
 from __future__ import annotations
 

@@ -16,6 +16,18 @@ All notable changes to Mynah are documented here. Format loosely follows
   `mynah config repair` still recovers the running key from the engines.
   Engines keep accepting the old `--api-key` flag for a release or two, for
   hand-started engines and a service from an older backend.
+- The Enhance model server (port 8767) now requires the same API key as the
+  speech engines: every request except `/health` without it gets 401. Until
+  now any program under any account on the Mac could use the model, keep the
+  GPU busy, or make it load another model (TASK-257). It also refuses requests
+  that name a model other than the one it runs (or one of that model's other
+  names), so a request can no longer make it load a different model. The key
+  reaches the server in `MYNAH_API_KEY`, never on its command line. `mynah
+  clean`, `mynah transcribe --clean`, `mynah status` and `mynah doctor` send
+  the key; they send it only when `[cleanup].endpoint` is Mynah's own server,
+  never to LM Studio or another machine. **Needs the matching Mynah app
+  update**: an app that calls the Enhance server without the key gets 401 and
+  Enhance falls back to the unenhanced text.
 
 ## [0.4.2] - 2026-11-22
 
