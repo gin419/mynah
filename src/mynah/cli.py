@@ -1281,9 +1281,9 @@ def cmd_transcribe(args) -> int:
 
 def cmd_clean(args) -> int:
     cfg = _require_config()
-    from .cleanup import get_cleaner
+    from .cleanup import cleaner_for
     text = sys.stdin.read() if args.input == "-" else Path(args.input).expanduser().read_text(encoding="utf-8")
-    cleaner = get_cleaner(cfg.cleanup)
+    cleaner = cleaner_for(cfg)
     if not cleaner.available():
         _err(f"cleanup backend '{cfg.cleanup.backend}' not reachable at {cfg.cleanup.endpoint}")
         return 1

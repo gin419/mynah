@@ -73,7 +73,7 @@ def _stub_cleaner(monkeypatch, *, available: bool):
         def available(self) -> bool:
             return available
 
-    monkeypatch.setattr(cleanup_mod, "get_cleaner", lambda cfg: _Stub(cfg))
+    monkeypatch.setattr(cleanup_mod, "get_cleaner", lambda cfg, **kw: _Stub(cfg))
     return calls
 
 

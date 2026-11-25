@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..backends import get_backend
-from ..cleanup import get_cleaner
+from ..cleanup import cleaner_for
 from ..config import Config
 from ..models import registry, resolve_token
 
@@ -53,7 +53,7 @@ def transcribe_file(
 
     cleaned = False
     if clean or summary:
-        cleaner = get_cleaner(cfg.cleanup)
+        cleaner = cleaner_for(cfg)
         if not cleaner.available():
             raise RuntimeError(
                 f"Cleanup backend '{cfg.cleanup.backend}' not reachable at "

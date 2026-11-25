@@ -366,8 +366,8 @@ def run_checks() -> list[Check]:
         owner = managed_instance_for(cfg, cfg.cleanup.endpoint)
         if owner is not None and not owner.enabled:
             return          # served by an instance the user switched off — no row
-        from .cleanup import get_cleaner
-        ok = get_cleaner(cfg.cleanup).available()
+        from .cleanup import cleaner_for
+        ok = cleaner_for(cfg).available()
         checks.append(Check(PASS if ok else WARN, f"cleanup ({cfg.cleanup.backend})",
                             cfg.cleanup.endpoint + (" reachable" if ok else " NOT reachable (optional)")))
     if cfg.cleanup.backend != "none":
