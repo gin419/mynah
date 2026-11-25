@@ -7,7 +7,8 @@ A key pasted into config.toml with a stray space therefore worked on two engines
 and 403'd on the third.
 
 The fix trims the key ONCE, in config.load(), so the supervisor's probe and the
---api-key argv of every engine carry the same string; each engine's main() keeps
+key every engine is spawned with ($MYNAH_API_KEY since TASK-256, `--api-key`
+argv before) carry the same string; each engine's main() keeps
 its own trim for a hand-run engine; and the dictation app compares the bearer
 token trimmed (as the other two do, though not byte-for-byte: it keeps
 upstream's case-insensitive scheme), because Mynah.app sends the config value as
@@ -16,8 +17,8 @@ the same set HTTP trims, and refuses a non-string or non-ASCII key outright, so
 the probe can never pass on a key the app's requests would fail with.
 
 The end-to-end test runs the real path with a temp config: config.load() ->
-ServeInstance.start() builds each engine's argv (Popen captured) -> that argv
-goes through the engine's own main() (uvicorn captured, so the served app is
+ServeInstance.start() builds each engine's argv and environment (Popen
+captured) -> that argv, with that environment, goes through the engine's own main() (uvicorn captured, so the served app is
 the real one) -> ServeInstance.health(), the supervisor's probe, reaches each app
 over the shared openai_asr client. No model weights load; no port is bound.
 """
@@ -159,7 +160,7 @@ def test_the_trim_lets_no_other_token_in(monkeypatch, header):
 # ------------------------------------------------- AC: end to end, three engines + probe
 def test_a_padded_key_authenticates_the_same_on_all_three_engines_and_the_probe(
         tmp_home, monkeypatch):
-    from mynah import config
+    from mynah import config, engine_key
     from mynah import _engine_serve as es
     from mynah import _fire_serve as fs
     from mynah import diarize_serve as ds
@@ -170,14 +171,16 @@ def test_a_padded_key_authenticates_the_same_on_all_three_engines_and_the_probe(
     cfg = config.load()
     assert cfg.server.api_key == KEY
 
-    # 1. The supervisor spawns each engine: capture the argv instead of a process.
+    # 1. The supervisor spawns each engine: capture argv + env instead of a process.
     spawned: list[list[str]] = []
+    envs: dict[str, dict] = {}
 
     class _Proc:
         pid = 4242
 
         def __init__(self, cmd, **kw):
             spawned.append(list(cmd))
+            envs[cmd[2]] = kw["env"]
 
     monkeypatch.setattr("subprocess.Popen", _Proc)
     instances = {i.role: ServeInstance(cfg, i) for i in cfg.instances}
@@ -186,7 +189,10 @@ def test_a_padded_key_authenticates_the_same_on_all_three_engines_and_the_probe(
     argv = {cmd[2]: cmd[3:] for cmd in spawned}  # [python, -m, module, *args]
     assert set(argv) == {"mynah._engine_serve", "mynah.diarize_serve", "mynah._fire_serve"}
     for module, args in argv.items():
-        assert args[args.index("--api-key") + 1] == KEY, module
+        assert "--api-key" not in args, module  # TASK-256: never on the command line
+        assert envs[module][engine_key.ENV_VAR] == KEY, module
+    # Every engine below reads the key from the environment the supervisor gave it.
+    monkeypatch.setenv(engine_key.ENV_VAR, envs["mynah._engine_serve"][engine_key.ENV_VAR])
 
     # 2. Each engine's own main() builds the app it would serve.
     served = _capture_engine_serve(monkeypatch)

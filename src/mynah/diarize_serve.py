@@ -41,6 +41,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import engine_key
 from . import recording_pipeline as rp
 
 STATE: dict = {
@@ -624,7 +625,8 @@ async def cancel_recording(request_id: str, request: Request):
 
 
 _NO_KEY_ERROR = (
-    "refusing to start without an --api-key.\n"
+    "refusing to start without an API key ($MYNAH_API_KEY, or the deprecated\n"
+    "--api-key).\n"
     "An engine with an empty key set does not mean 'auth disabled' — it rejects\n"
     "EVERY request (401, with or without a key) while still binding\n"
     "its port and answering health checks, so its supervisor sees a 'started'\n"
@@ -639,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="mynah.diarize_serve")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8767)
-    p.add_argument("--api-key", dest="api_key", default="")
+    p.add_argument("--api-key", dest="api_key", default="")  # deprecated: $MYNAH_API_KEY (TASK-256)
     p.add_argument("--model", default=None,
                    help="repo to load (default: what the registry's Accurate model serves here)")
     p.add_argument("--dtype", default="float16")
@@ -651,7 +653,8 @@ def main(argv: list[str] | None = None) -> int:
     # reach the port. `_check_auth` now rejects everyone on an empty set (the
     # second lock, TASK-068); this check stays the first one, so a keyless engine
     # dies loudly instead of starting and refusing 100% of its traffic.
-    if not args.api_key.strip():
+    api_key = engine_key.resolve(args.api_key)
+    if not api_key:
         raise SystemExit(f"mynah.diarize_serve: {_NO_KEY_ERROR}")
 
     STATE["model"] = args.model or rp.default_model()
@@ -659,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
     # Stored stripped, because _check_auth strips the token it compares: a key
     # padded with whitespace would otherwise never match, and every request
     # would get 401 while /health stays green (the 08-18 shape again).
-    STATE["api_keys"] = {args.api_key.strip()}
+    STATE["api_keys"] = {api_key}
 
     import uvicorn
     threading.Thread(target=_watch_parent, daemon=True).start()

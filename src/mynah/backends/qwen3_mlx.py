@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 
+from .. import engine_key
 from . import openai_asr
 from .base import Health, ServeSpec, Transcript
 
@@ -39,8 +40,6 @@ class Qwen3MlxBackend:
             spec.host,
             "--port",
             str(spec.port),
-            "--api-key",
-            spec.api_key,
             "--model",
             spec.model_repo,
             "--dtype",
@@ -48,12 +47,14 @@ class Qwen3MlxBackend:
             *spec.extra_args,
         ]
         # spec.env carries the supervisor's pins (HF_HOME) so the engine child
-        # resolves the same cache the model-presence gate checked.
+        # resolves the same cache the model-presence gate checked. The key goes
+        # in the environment, never argv: argv is readable by every local
+        # account (TASK-256, mynah.engine_key).
         return subprocess.Popen(
             cmd,
             stdout=stdout,
             stderr=stderr,
-            env={**os.environ, **spec.env},
+            env=engine_key.child_env({**os.environ, **spec.env}, spec.api_key),
             start_new_session=True,  # own process group so we can signal cleanly
         )
 

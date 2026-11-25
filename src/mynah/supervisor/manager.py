@@ -359,9 +359,9 @@ def _spawn_signature(cfg: Config, inst: InstanceCfg) -> tuple:
     """Everything that, if it changes, makes a RUNNING child stale.
 
     Includes the server-level values because they are baked into the child at
-    spawn time and cannot be updated in place: the api_key becomes argv
-    (`--api-key …`), the host becomes its bind address, hf_home becomes its
-    HF_HOME. A change in any of them means "stop this child and start a new
+    spawn time and cannot be updated in place: the api_key becomes the
+    child's $MYNAH_API_KEY (TASK-256; `--api-key …` argv before that), the
+    host becomes its bind address, hf_home becomes its HF_HOME. A change in any of them means "stop this child and start a new
     one", not "keep going and hope".
     """
     return (cfg.server.host, cfg.server.api_key, str(cfg.hf_home()),

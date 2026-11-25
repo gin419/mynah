@@ -14,13 +14,17 @@ What a repair does:
        a. "supervisor" — the running supervisor's in-memory key. The supervisor
           deliberately exposes it nowhere (run/supervisor.json carries no key,
           run/control.json only flows app → supervisor). The one place it lives
-          outside that process is the argv of each ASR engine child it spawned
-          (`--api-key <key>`), which is exactly what the engines accept. The
+          outside that process is the environment of each ASR engine child it
+          spawned (`MYNAH_API_KEY`, TASK-256), which is exactly what the
+          engines serve with. Engines started by an older supervisor carry it
+          as `--api-key <key>` in argv instead; that is read too, and wins when
+          both are present, as it does in the engine (mynah.engine_key). The
           child pids come from OUR run/supervisor.json; each one must still be
           alive, a Mynah engine module, a child of that supervisor, and not
           stamped with another MYNAH_HOME. argv and environment are read
           in-process (sysctl KERN_PROCARGS2 on macOS, /proc on Linux) — nothing
-          is printed, piped through `ps`, or logged.
+          is printed, piped through `ps`, or logged. macOS hands another
+          process's environment only to its own user, which the repair is.
        b. "broken_file" — a `[server] api_key = "..."` line that still reads
           cleanly in the broken file's text.
        c. "generated" — a fresh key; `key_kept` is then false, and the app must
@@ -53,11 +57,12 @@ import tomllib
 from pathlib import Path
 from typing import Any, Callable
 
-from . import config as config_mod, paths
+from . import config as config_mod, engine_key, paths
 from .keygen import new_api_key
 
-# Engine modules that take `--api-key` on their command line (see backends/*).
-# The enhance (mlx_lm) child takes no key and is skipped naturally.
+# Engine modules that serve with the key (backends/*: $MYNAH_API_KEY, or
+# `--api-key` from an older supervisor). The enhance (mlx_lm) child is not one
+# of them and is skipped.
 _ENGINE_MODULES = ("mynah._engine_serve", "mynah.diarize_serve", "mynah._fire_serve")
 
 SOURCE_SUPERVISOR = "supervisor"
@@ -220,7 +225,7 @@ def key_from_supervisor(*, args_of: Callable[[int], ProcArgs | None] = proc_args
             continue  # not this supervisor's child — or unknown, which proves nothing
         if stamp_var in env and env[stamp_var] != home:
             continue  # another Mynah instance's engine (no stamp = older engine, still ours)
-        key = clean_key(_argv_key(argv))
+        key = clean_key(engine_key.resolve(_argv_key(argv), env))
         if key:
             found.add(key)
     return found.pop() if len(found) == 1 else None

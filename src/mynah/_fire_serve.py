@@ -43,7 +43,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from . import audio_norm
+from . import audio_norm, engine_key
 
 FALLBACK_HF_REPO = "Qwen/Qwen3-ASR-0.6B"
 PRIMARY_NAME = "fireredasr2-aed"
@@ -423,7 +423,8 @@ def create_app(service_factory: Callable[[], FireService], *, api_keys: set[str]
 
 
 _NO_KEY_ERROR = (
-    "refusing to start without an --api-key (an empty key set rejects every "
+    "refusing to start without an API key ($MYNAH_API_KEY, or the deprecated "
+    "--api-key; an empty key set rejects every "
     "request while /health stays green; see mynah._engine_serve). Fix [server].api_key in "
     "~/.mynah/config.toml (or run `mynah rotate-key`) and restart."
 )
@@ -433,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="mynah._fire_serve")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
-    p.add_argument("--api-key", dest="api_key", default="")
+    p.add_argument("--api-key", dest="api_key", default="")  # deprecated: $MYNAH_API_KEY (TASK-256)
     p.add_argument("--runtime", choices=("sherpa", "mlx"), default="sherpa")
     p.add_argument("--model", default="")
     p.add_argument("--dtype", default="float16")  # mlx runtime only; sherpa ignores it
@@ -444,12 +445,12 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     # The first lock: a keyless FireRed engine dies loudly instead of starting
     # and refusing 100% of its traffic (check_auth is the second lock, TASK-189).
-    if not args.api_key.strip():
-        raise SystemExit(f"mynah._fire_serve: {_NO_KEY_ERROR}")
     # Stored stripped, because check_auth strips the token it compares: a key
     # padded with whitespace would otherwise never match, and every request
     # would get 401 while /health stays green (the 08-18 shape again).
-    api_key = args.api_key.strip()
+    api_key = engine_key.resolve(args.api_key)
+    if not api_key:
+        raise SystemExit(f"mynah._fire_serve: {_NO_KEY_ERROR}")
 
     runtime = args.runtime
     name = PRIMARY_NAME_MLX if runtime == "mlx" else PRIMARY_NAME
