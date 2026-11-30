@@ -1,9 +1,10 @@
 ---
 id: TASK-1
 title: 发布 backend 0.4.3（含 TASK-256 / TASK-257）
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-11-30T01:55:50Z'
+updated_date: '2026-11-30T02:01:53Z'
 labels:
   - release
   - security
