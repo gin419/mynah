@@ -96,20 +96,28 @@ jobs:
       # release would ship — and this repo has already shipped one version whose
       # uv.lock lagged pyproject.toml (0.2.3, fixed in a follow-up commit).
       #
-      # `--extra diarize --extra fire` MIRRORS PKG_EXTRAS in scripts/package-backend.sh (pinned
-      # by tests/test_package_extras.py) — the extras the
-      # shipped .pkg actually installs. Not --all-extras, and the first CI run
-      # is why: --all-extras additionally pulls `aligner`, whose transitive
-      # soynlp 0.0.493 is GPL-3.0, and test_thirdparty_licenses correctly
-      # flagged strong copyleft. Nothing is wrong with the product (the pkg
-      # never installs aligner, so soynlp is never redistributed) — the CI was
-      # auditing a superset of what ships. That makes both outcomes worthless:
-      # a red run blames a package no user receives, and a green run would not
-      # have proven the shipped artifact is clean. The license inventory is a
-      # redistribution check, so it must see exactly the redistributed set.
-      # If package-backend.sh ever changes its extras, change them here too.
+      # PKG_EXTRAS in scripts/package-backend.sh is the SINGLE SOURCE for the
+      # extras the shipped .pkg installs (pinned by tests/test_package_extras.py).
+      # Not --all-extras, and the first CI run is why: --all-extras additionally
+      # pulls `aligner`, whose transitive soynlp 0.0.493 is GPL-3.0, and
+      # test_thirdparty_licenses correctly flagged strong copyleft. Nothing is
+      # wrong with the product (the pkg never installs aligner, so soynlp is
+      # never redistributed) — the CI was auditing a superset of what ships.
+      # That makes both outcomes worthless: a red run blames a package no user
+      # receives, and a green run would not have proven the shipped artifact is
+      # clean. The license inventory is a redistribution check, so it must see
+      # exactly the redistributed set.
       - name: Install dependencies (same extras the .pkg ships)
-        run: uv sync --frozen --extra diarize --extra fire --extra dev
+        run: |
+          extras="$(sed -n 's/^PKG_EXTRAS="\(.*\)"$/\1/p' scripts/package-backend.sh)"
+          [ -n "$extras" ] || { echo "could not read PKG_EXTRAS from scripts/package-backend.sh" >&2; exit 1; }
+          extra_args=()
+          for e in ${extras//,/ }; do extra_args+=(--extra "$e"); done
+          uv sync --frozen "${extra_args[@]}" --extra dev
 
       - name: pytest
-        run: uv run --frozen --extra diarize --extra fire --extra dev pytest -q
+        run: |
+          extras="$(sed -n 's/^PKG_EXTRAS="\(.*\)"$/\1/p' scripts/package-backend.sh)"
+          extra_args=()
+          for e in ${extras//,/ }; do extra_args+=(--extra "$e"); done
+          uv run --frozen "${extra_args[@]}" --extra dev pytest -q
