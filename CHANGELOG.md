@@ -5,7 +5,7 @@ All notable changes to Mynah are documented here. Format loosely follows
 
 ## [Unreleased]
 
-## [0.4.3] - 2026-11-30
+## [0.4.3] - 2026-12-01
 
 ### Security
 - The API key no longer appears on the speech engines' command lines, where
