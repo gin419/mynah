@@ -28,8 +28,8 @@ DECISIONS.md §14 指出：.github/workflows/ci.yml 与 scripts/package-backend.
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 CI 与 package-backend.sh 的 extras 来自同一个单一来源（如 package-backend.sh 导出或单独配置文件）
-- [ ] #2 tests/test_package_extras.py 仍通过，且未来改 extras 只需改一处
+- [x] #1 CI 与 package-backend.sh 的 extras 来自同一个单一来源（如 package-backend.sh 导出或单独配置文件）
+- [x] #2 tests/test_package_extras.py 仍通过，且未来改 extras 只需改一处
 <!-- AC:END -->
 
 ## Final Summary
