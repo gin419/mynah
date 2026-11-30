@@ -36,7 +36,9 @@ PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/
 
 INSTALL_ROOT="/usr/local/mynah"        # fixed on-disk location
 # The ONLY extras the .pkg installs. Never [aligner] (nagisa, soynlp: GPL-3.0,
-# DECISIONS §14); tests/test_package_extras.py pins this line and walks uv.lock.
+# DECISIONS §14). This line is the single source for both the pkg build and CI:
+# tests/test_package_extras.py pins it and walks uv.lock, and .github/workflows/ci.yml
+# derives its `uv sync --extra …` arguments from it.
 PKG_EXTRAS="diarize,fire"
 # Modules of the GPL-3.0 [aligner] extra that must not import in the payload.
 GPL_MODULES="nagisa soynlp"

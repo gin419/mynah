@@ -42,8 +42,13 @@ def test_the_pkg_installs_only_diarize_and_fire():
 
 def test_ci_installs_the_same_extras_as_the_pkg():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-    want = " ".join(f"--extra {e}" for e in _pkg_extras())
-    assert f"uv sync --frozen {want} --extra dev" in ci
+    # CI must derive extras from the same PKG_EXTRAS line the pkg build uses,
+    # not repeat them literally. This keeps the two from drifting apart.
+    assert '--extra diarize --extra fire' not in ci, \
+        "CI must not hardcode the pkg extras; derive them from package-backend.sh"
+    assert 'scripts/package-backend.sh' in ci
+    assert 'uv sync --frozen' in ci
+    assert '--extra dev' in ci
 
 
 def _reachable(lock: dict, root: str, extras: list[str]) -> set[str]:

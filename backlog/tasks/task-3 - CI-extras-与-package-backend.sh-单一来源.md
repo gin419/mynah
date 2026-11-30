@@ -1,9 +1,10 @@
 ---
 id: TASK-3
 title: CI extras 与 package-backend.sh 单一来源
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-11-30T01:55:53Z'
+updated_date: '2026-11-30T01:57:48Z'
 labels:
   - ci
   - packaging
