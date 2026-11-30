@@ -556,8 +556,13 @@
 - **实测(真 wav,本机 Apple Silicon)**:官方 test_wavs 与压到峰值 0.02 的安静副本给出
   相同文本(中英混说正确);Qwen 回落路径用真模型验证(同线程加载+推理,二次复用)。
   FireRed 输出英文为全大写、无标点,是已知特性,需要标点时靠 Enhance。
-- **未做**:镜像包(`scripts/pack_mirror.py` 需把该模型打包上传到 R2 才能走镜像下载);
-  FireRed 的 task-160 空输出 44 s 原始 wav 未复测(无该文件)。
+- **未做**:FireRed 的 task-160 空输出 44 s 原始 wav 未复测(无该文件)。
+- **镜像包已上传,本节「未做」记录过时(2026-11-30 核实)**:R2 上 `fireredasr2-aed.tar.gz`
+  的 last-modified 为 2026-10-18(与 TASK-162 同期),线上 manifest 条目齐全。
+  当日实测:从 `https://dl.mynah.ginslife.uk/fireredasr2-aed.tar.gz` 全量下载 836,920,116 字节,
+  sha256 `5f575f81c9f0618a…` 与 manifest **逐字符一致**;tarball 为单一顶层
+  `models--csukuangfj2--sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26/`(35 个文件),
+  符合 `download_from_mirror` 的解包预期。无需重新上传。
 
 ## 22. FireRedASR2 第二个引擎(MLX 版)+ 文本整理 + 实测对比(2026-10-18,TASK-162 续)
 
