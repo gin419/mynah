@@ -23,6 +23,10 @@ plus a swappable **cleanup LLM** and a **diarizing meeting endpoint** that inlin
 
 Built specifically for **Chinese ⇄ English code-switching**, where Whisper large-v3-turbo struggles.
 
+> **Companion app.** Mynah also has its own native macOS client, **Mynah.app** (SwiftUI, closed
+> source), which drives this backend directly for dictation and meeting transcription. This
+> repository is the open-source backend; it works on its own with any OpenAI-compatible client.
+
 > **Why "Mynah"?** The mynah bird mimics human speech across many languages — a fitting name for a
 > local, multilingual voice tool. The name lives in a single constant (`src/mynah/__init__.py`,
 > `PROJECT`), so it's trivial to rename.
